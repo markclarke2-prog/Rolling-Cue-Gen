@@ -4,6 +4,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   isDesktop: true,
   findLibraries: () => ipcRenderer.invoke('engine:findLibraries'),
   browseDb: (defaultPath) => ipcRenderer.invoke('engine:browseDb', defaultPath),
+  browseFolder: (defaultPath) => ipcRenderer.invoke('engine:browseFolder', defaultPath),
   readDb: (dbPath) => ipcRenderer.invoke('engine:readDb', dbPath),
   writeDb: (dbPath, bytes, backupFilename, backupBytes) =>
     ipcRenderer.invoke('engine:writeDb', {

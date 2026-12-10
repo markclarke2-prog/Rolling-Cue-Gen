@@ -26,6 +26,7 @@ import { SUPPORTED_EXTS, addFilesToLibrary } from './core/libraryImport';
 import {
   DirHandleWithPerm,
   FileHandleWithPerm,
+  FoundDesktopLibrary,
   browseDesktopDb,
   clearSavedHandles,
   findDesktopLibraries,
@@ -98,6 +99,8 @@ export default function App() {
   const [dbPath, setDbPath] = useState<string>(
     () => loadSettings().db_path || 'Engine Library/Database2/m.db (Demo Library)'
   );
+  const [desktopLocations, setDesktopLocations] = useState<FoundDesktopLibrary[]>([]);
+  const [locationView, setLocationView] = useState<'playlists' | 'all' | 'orphans'>('playlists');
   const [rows, setRows] = useState<TrackRow[]>([]);
   const [playlists, setPlaylists] = useState<PlaylistRow[]>([]);
   const [expandedPl, setExpandedPl] = useState<Set<number>>(() => new Set());
@@ -370,9 +373,12 @@ export default function App() {
 
       setLib(opened);
       setDbPath(name);
+      setLocationView('playlists');
       if (!opts?.isDemo) {
         setCfg((prev) => {
-          const next = { ...prev, db_path: name };
+          const prevRecents = Array.isArray(prev.recent_locations) ? prev.recent_locations : [];
+          const recent_locations = [name, ...prevRecents.filter((p) => p && p !== name)].slice(0, 8);
+          const next = { ...prev, db_path: name, recent_locations };
           saveSettings(next);
           return next;
         });
@@ -400,17 +406,15 @@ export default function App() {
         setTracksHeader(`${plName}  -  ${ids.length} track(s)`);
         if (ids.length) setSelectedTracks(new Set([ids[0]]));
         else setSelectedTracks(new Set());
-      } else if (allTracks.length > 0) {
-        setSelectedPlNode(null);
-        setCurrentList(null);
-        setVisibleIds(null);
-        setTracksHeader(`All Tracks  -  ${allTracks.length} track(s)`);
-        setSelectedTracks(new Set([allTracks[0].id]));
       } else {
         setSelectedPlNode(null);
         setCurrentList(null);
         setVisibleIds(new Set());
-        setTracksHeader('TRACKS - pick a playlist on the left');
+        setTracksHeader(
+          allTracks.length > 0
+            ? 'No Engine DJ playlists in this library - select another location from the dropdown'
+            : 'TRACKS - pick a playlist on the left'
+        );
         setSelectedTracks(new Set());
       }
 
@@ -443,6 +447,7 @@ export default function App() {
         }
         setLib(demoLib);
         setDbPath(demoLib.dbPath);
+        setLocationView('playlists');
         const { allTracks, allPlaylists } = refreshLibraryState(
           demoLib,
           cfg.last_playlist
@@ -549,6 +554,11 @@ export default function App() {
                 statusPrefix: 'Auto-opened',
                 rememberPlaylistId: startupCfg.last_playlist,
               });
+              findDesktopLibraries()
+                .then((allFound) => {
+                  if (!cancelled) setDesktopLocations(allFound);
+                })
+                .catch(() => {});
               return;
             }
           } catch {
@@ -558,6 +568,7 @@ export default function App() {
 
         try {
           const found = await findDesktopLibraries();
+          if (!cancelled) setDesktopLocations(found);
           if (found.length > 0 && !cancelled) {
             const best = found[0];
             const loaded = await readDesktopDb(best.dbPath);
@@ -964,12 +975,14 @@ export default function App() {
     if (!lib) return;
     setSelectedPlNode(iid);
     if (iid === 'pl-none') {
+      setLocationView('orphans');
       setCurrentList(null);
       setVisibleIds(new Set(orphanIds));
       setTracksHeader(`Tracks not in any playlist (${orphanIds.size})`);
       setSelectedTracks(new Set());
       return;
     }
+    setLocationView('playlists');
     const lid = parseInt(iid.slice(2), 10);
     const ids = lib.playlistTracks(lid);
     const name = playlists.find((p) => p.id === lid)?.title || '';
@@ -1226,7 +1239,7 @@ export default function App() {
     const winAny = window as unknown as {
       showDirectoryPicker?: (opts?: unknown) => Promise<DirHandleWithPerm>;
     };
-    if (winAny.showDirectoryPicker) {
+    if (window.self === window.top && winAny.showDirectoryPicker) {
       try {
         const pickedRoot = await winAny.showDirectoryPicker({
           id: 'engine-library',
@@ -1238,7 +1251,7 @@ export default function App() {
         if (scan.candidates.length === 0) {
           showAlert(
             'No Engine DJ library found',
-            `Could not find Database2/m.db inside "${pickedRoot.name}".\n\nSelect your Music folder, Engine Library folder, or external DJ drive — or use Browse... to pick m.db directly.`,
+            `Could not find Database2/m.db inside "${pickedRoot.name}".\n\nSelect your Music folder, Engine Library folder, or external DJ drive — or pick Browse database file (m.db)... from the dropdown.`,
             'warning'
           );
           setStatus(`No m.db found in "${pickedRoot.name}".`);
@@ -1284,47 +1297,102 @@ export default function App() {
         return;
       } catch (e) {
         if ((e as Error)?.name === 'AbortError') return;
-        // Fall back to webkitdirectory if showDirectoryPicker fails in an iframe
+        // Fall back to webkitdirectory if showDirectoryPicker fails
       }
     }
 
     locateFolderInputRef.current?.click();
   };
 
-  const handleLoadAction = async () => {
-    const trimmed = dbPath.trim();
-    if (
-      isDesktopApp() &&
-      trimmed &&
-      !trimmed.includes('(Demo Library)') &&
-      trimmed !== lib?.desktopDbPath
-    ) {
-      try {
-        const loaded = await readDesktopDb(trimmed);
-        if (loaded) {
-          await handleOpenDbBytes(loaded.bytes, loaded.dbPath, null, {
-            desktopDbPath: loaded.dbPath,
-            libraryRoot: loaded.libraryRoot,
-          });
-          return;
-        }
-      } catch (e) {
-        showAlert(
-          'Cannot load database',
-          e instanceof Error ? e.message : String(e),
-          'error'
+  const handleLocationDropdownChange = async (value: string) => {
+    if (value === '__current__' || value === '__view_playlists__') {
+      if (!lib) return;
+      setLocationView('playlists');
+      const targetLid =
+        currentList && playlists.some((p) => p.id === currentList)
+          ? currentList
+          : playlists.find((p) => p.count > 0)?.id ?? playlists[0]?.id ?? null;
+      if (targetLid !== null) {
+        selectPlaylistNode(`pl${targetLid}`);
+      } else {
+        setSelectedPlNode(null);
+        setCurrentList(null);
+        setVisibleIds(new Set());
+        setTracksHeader(
+          rows.length > 0
+            ? 'No Engine DJ playlists in this library - select another location from the dropdown'
+            : 'TRACKS - pick a playlist on the left'
         );
-        return;
+        setSelectedTracks(new Set());
       }
+      return;
     }
 
-    if (lib) {
-      refreshLibraryState(lib, currentList);
-      setStatus(
-        `Reloaded ${rows.length} tracks in ${playlists.length} playlist(s) from ${lib.dbPath}`
-      );
-    } else {
+    if (value === '__view_all__') {
+      setLocationView('all');
+      setSelectedPlNode(null);
+      setCurrentList(null);
+      setVisibleIds(null);
+      setTracksHeader(`All Tracks  -  ${rows.length} track(s)`);
+      if (rows.length > 0) setSelectedTracks(new Set([rows[0].id]));
+      else setSelectedTracks(new Set());
+      return;
+    }
+
+    if (value === '__view_orphans__') {
+      selectPlaylistNode('pl-none');
+      return;
+    }
+
+    if (value === '__pick_folder__') {
+      if (!isDesktopApp() && window.self !== window.top) {
+        locateFolderInputRef.current?.click();
+      } else {
+        await handleFindMyLibrary();
+      }
+      return;
+    }
+
+    if (value === '__pick_file__') {
+      if (!isDesktopApp() && window.self !== window.top) {
+        dbInputRef.current?.click();
+      } else {
+        await handleBrowseDb();
+      }
+      return;
+    }
+
+    if (value === '__demo__') {
       await loadDemoLibrary();
+      return;
+    }
+
+    if (value.startsWith('loc:')) {
+      const targetPath = value.slice(4);
+      if (isDesktopApp()) {
+        try {
+          const loaded = await readDesktopDb(targetPath);
+          if (loaded) {
+            await handleOpenDbBytes(loaded.bytes, loaded.dbPath, null, {
+              desktopDbPath: loaded.dbPath,
+              libraryRoot: loaded.libraryRoot,
+            });
+            return;
+          }
+        } catch (e) {
+          showAlert(
+            'Cannot load database',
+            e instanceof Error ? e.message : String(e),
+            'error'
+          );
+          return;
+        }
+      }
+      if (!isDesktopApp() && window.self !== window.top) {
+        locateFolderInputRef.current?.click();
+      } else {
+        await handleFindMyLibrary();
+      }
     }
   };
 
@@ -2647,32 +2715,76 @@ export default function App() {
               lib?.isDemo ? 'bg-[#d97706]' : 'bg-[#059669]'
             }`}
           />
-          Engine DJ database:
+          Library / folder:
         </label>
-        <input
-          type="text"
-          value={dbPath}
-          onChange={(e) => setDbPath(e.target.value)}
-          className="flex-1 min-w-[200px] bg-[#f8fafc] border border-[#cbd5e1] rounded px-2.5 py-1 text-[13px] text-[#141b26] focus:outline-none focus:border-[#0891b2]"
-        />
-        <button
-          type="button"
-          onClick={handleBrowseDb}
-          className="px-3 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+        <select
+          aria-label="Library or folder location"
+          value={
+            locationView === 'all'
+              ? '__view_all__'
+              : locationView === 'orphans'
+              ? '__view_orphans__'
+              : '__current__'
+          }
+          onChange={(e) => {
+            void handleLocationDropdownChange(e.target.value);
+          }}
+          className="flex-1 min-w-[240px] bg-[#f8fafc] border border-[#cbd5e1] rounded px-2.5 py-1 text-[13px] text-[#141b26] focus:outline-none focus:border-[#0891b2] cursor-pointer"
         >
-          Browse...
-        </button>
-        <button
-          type="button"
-          onClick={handleLoadAction}
-          className="px-3.5 py-1 rounded bg-[#0891b2] hover:bg-[#0e7490] text-white font-semibold cursor-pointer whitespace-nowrap shrink-0 transition-colors"
-        >
-          Load
-        </button>
+          <option value="__current__">
+            {dbPath} — Engine DJ playlists ({playlists.length})
+          </option>
+          {(() => {
+            const seen = new Set<string>([dbPath]);
+            const extras: string[] = [];
+            for (const item of desktopLocations) {
+              if (item.dbPath && !seen.has(item.dbPath)) {
+                seen.add(item.dbPath);
+                extras.push(item.dbPath);
+              }
+            }
+            for (const r of cfg.recent_locations || []) {
+              if (r && !r.includes('(Demo Library)') && !seen.has(r)) {
+                seen.add(r);
+                extras.push(r);
+              }
+            }
+            if (extras.length === 0) return null;
+            return (
+              <optgroup label="Detected & recent Engine DJ locations">
+                {extras.map((p) => (
+                  <option key={p} value={`loc:${p}`}>
+                    {p}
+                  </option>
+                ))}
+              </optgroup>
+            );
+          })()}
+          <optgroup label="Select another folder or library">
+            <option value="__pick_folder__">Choose another folder location...</option>
+            <option value="__pick_file__">Browse database file (m.db)...</option>
+            {!lib?.isDemo && (
+              <option value="__demo__">Load built-in demo library</option>
+            )}
+          </optgroup>
+          <optgroup label="Library views">
+            <option value="__view_playlists__">
+              Engine DJ playlists only ({playlists.length})
+            </option>
+            <option value="__view_all__">
+              All tracks in library ({rows.length})
+            </option>
+            {orphanIds.size > 0 && (
+              <option value="__view_orphans__">
+                Tracks not in any playlist ({orphanIds.size})
+              </option>
+            )}
+          </optgroup>
+        </select>
         <button
           type="button"
           onClick={handleFindMyLibrary}
-          title="Auto-locate your Engine DJ database (Engine Library/Database2/m.db)"
+          title="Scan or choose another folder location for Engine DJ (Engine Library/Database2/m.db)"
           className="px-3 py-1 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] border border-[#7dd3fc] text-[#0c4a6e] font-medium cursor-pointer whitespace-nowrap shrink-0 transition-colors"
         >
           Find my library
@@ -2940,25 +3052,11 @@ export default function App() {
             className="flex-1 min-h-0 bg-[#ffffff] border border-[#d6deea] rounded-md overflow-y-auto focus:outline-none focus:border-[#0891b2] shadow-2xs"
           >
             {playlists.length === 0 ? (
-              <div className="p-4 text-[12px] text-[#4b586e]">No playlists found.</div>
+              <div className="p-4 text-[12px] text-[#4b586e]">
+                No Engine DJ playlists found in this library.
+              </div>
             ) : (
-              <>
-                {renderPlaylistNodes(null, 0)}
-                {orphanIds.size > 0 && (
-                  <div
-                    onClick={() => selectPlaylistNode('pl-none')}
-                    className={`flex items-center justify-between px-3 py-1 text-[13px] cursor-pointer ${
-                      selectedPlNode === 'pl-none'
-                        ? 'bg-[#e0f2fe] text-[#0c2432] font-medium'
-                        : 'hover:bg-[#f1f5f9] text-[#4b586e]'
-                    }`}
-                  >
-                    <span className="truncate">
-                      Not in any playlist ({orphanIds.size})
-                    </span>
-                  </div>
-                )}
-              </>
+              renderPlaylistNodes(null, 0)
             )}
           </div>
         </div>
@@ -2985,20 +3083,6 @@ export default function App() {
                 <span className="text-[11px] text-[#64748b] hidden sm:inline">
                   Camelot matches highlighted ({keyName(selectedTrackKey)})
                 </span>
-              )}
-              {visibleIds !== null && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedPlNode(null);
-                    setCurrentList(null);
-                    setVisibleIds(null);
-                    setTracksHeader(`All Tracks  -  ${rows.length} track(s)`);
-                  }}
-                  className="text-[11px] text-[#0891b2] hover:underline cursor-pointer whitespace-nowrap font-medium"
-                >
-                  Show entire library ({rows.length})
-                </button>
               )}
             </div>
           </div>

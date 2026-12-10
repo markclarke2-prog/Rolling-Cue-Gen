@@ -1,10 +1,14 @@
 Rollin Cue Generator — Local / USB Update Folder
 ================================================
 
-Place update packages in this folder:
+Ready-to-use manual update files live in this folder:
   1. update.json
-  2. Rollin Cue Generator Setup <version>.exe
+  2. Rollin-Cue-Generator-<version>.zip (or Rollin Cue Generator Setup <version>.exe)
 
-When you choose "Update > Update from a USB stick / folder..." in Rollin Cue Generator,
-or configure this path under "Settings > Updates > Update folder path", the app checks
-this folder automatically and verifies the SHA-256 checksum before launching the setup.
+How to update manually:
+  - Copy this folder (or any .zip / .exe / .msi file from it) to your USB stick or
+    "Documents/Rollin Cue Generator Updates" folder.
+  - In Rollin Cue Generator, click "Update > Update from a USB stick / folder..."
+    (or configure this folder under "Settings > Updates > Update folder path").
+  - The app verifies the SHA-256 checksum automatically before launching or opening it.
+

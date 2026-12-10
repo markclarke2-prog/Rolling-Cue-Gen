@@ -1,5 +1,7 @@
 {
-  "version": "1.8.1",
-  "url": "Rollin Cue Generator Setup 1.8.1.exe",
-  "notes": "Rollin Cue Generator v1.8.1 — Rekordbox-inspired Learn my style (Settings > Cue generation), crisp Light UI theme, and dedicated update folder path in Settings."
+  "version": "1.8.2",
+  "url": "Rollin-Cue-Generator-1.8.2.zip",
+  "sha256": "55ec02b77852aa58ccfdc4cc637eec82495f614111eb4571c72db18e95eede37",
+  "size": 610359,
+  "notes": "Rollin Cue Generator v1.8.2 — Startup now displays only Engine DJ playlists from your library, with a Library / folder dropdown to switch locations or views."
 }

@@ -1,6 +1,7 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import {execSync} from 'child_process';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
@@ -131,7 +132,7 @@ export default defineConfig(() => {
           }
         },
       },
-      // Packages the standalone Windows .exe builder folder + built app into /installer-kit.zip
+      // Packages the standalone Windows .exe builder folder + built app into /installer-kit.zip and manual update folders
       {
         name: 'installer-kit-zip',
         closeBundle(error?: Error): void {
@@ -139,9 +140,71 @@ export default defineConfig(() => {
             return;
           }
           const distDir = path.resolve(__dirname, 'dist');
-          if (fs.existsSync(distDir)) {
-            const zipBuf = buildInstallerKitZip(__dirname, distDir);
-            fs.writeFileSync(path.join(distDir, 'installer-kit.zip'), zipBuf);
+          if (!fs.existsSync(distDir)) return;
+
+          const zipBuf = buildInstallerKitZip(__dirname, distDir);
+          fs.writeFileSync(path.join(distDir, 'installer-kit.zip'), zipBuf);
+
+          const sha256 = crypto.createHash('sha256').update(zipBuf).digest('hex');
+          const zipName = `Rollin-Cue-Generator-${appVersion}.zip`;
+          const exeName = `Rollin Cue Generator Setup ${appVersion}.exe`;
+
+          for (const relDir of [
+            'updates',
+            'public/updates',
+            'windows-installer/updates',
+            'dist/updates',
+          ]) {
+            const targetDir = path.resolve(__dirname, relDir);
+            fs.mkdirSync(targetDir, {recursive: true});
+
+            // Remove stale manual zip archives while preserving any .exe installers
+            for (const entry of fs.readdirSync(targetDir)) {
+              if (/^Rollin-Cue-Generator-.*\.zip$/i.test(entry) && entry !== zipName) {
+                try {
+                  fs.unlinkSync(path.join(targetDir, entry));
+                } catch {
+                  // ignore
+                }
+              }
+            }
+
+            fs.writeFileSync(path.join(targetDir, zipName), zipBuf);
+
+            // Only update update.json to point at the .zip if a Windows .exe installer isn't already present here
+            const hasExe = fs.existsSync(path.join(targetDir, exeName));
+            const manifestPath = path.join(targetDir, 'update.json');
+            let existingNotes = `Rollin Cue Generator v${appVersion} — Startup now displays only Engine DJ playlists from your library, with a Library / folder dropdown to switch locations or views.`;
+            let existingReleasePage =
+              'https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases';
+            if (fs.existsSync(manifestPath)) {
+              try {
+                const prev = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+                if (prev?.notes) existingNotes = String(prev.notes);
+                if (
+                  prev?.releasePage &&
+                  !String(prev.releasePage).includes('Rollout-Cue-Generator-')
+                ) {
+                  existingReleasePage = String(prev.releasePage);
+                }
+              } catch {
+                // ignore
+              }
+            }
+
+            if (!hasExe) {
+              const manifest: Record<string, unknown> = {
+                version: appVersion,
+                url: zipName,
+                sha256,
+                size: zipBuf.length,
+              };
+              if (relDir !== 'windows-installer/updates') {
+                manifest.releasePage = existingReleasePage;
+              }
+              manifest.notes = existingNotes;
+              fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+            }
           }
         },
         configureServer(server) {

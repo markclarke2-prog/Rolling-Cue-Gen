@@ -142,7 +142,7 @@ export function buildInstallerKitZip(rootDir: string, distDir: string): Buffer {
   collectFiles(
     installerDir,
     topFolder,
-    new Set(['node_modules', 'output', 'app-dist']),
+    new Set(['node_modules', 'output', 'app-dist', 'updates']),
     [],
     entries
   );
@@ -151,7 +151,7 @@ export function buildInstallerKitZip(rootDir: string, distDir: string): Buffer {
     distDir,
     `${topFolder}/app-dist`,
     new Set(),
-    ['/app-dist/assets/aistudio'],
+    ['/app-dist/assets/aistudio', '/app-dist/updates'],
     entries
   );
 

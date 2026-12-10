@@ -209,6 +209,53 @@ function registerEngineIpc() {
     };
   });
 
+  ipcMain.handle('engine:browseFolder', async (_event, defaultPath) => {
+    const musicDir = path.join(os.homedir(), 'Music');
+    let initialDir = fs.existsSync(musicDir) ? musicDir : os.homedir();
+    if (typeof defaultPath === 'string' && defaultPath.trim() && fs.existsSync(defaultPath.trim())) {
+      const p = path.resolve(defaultPath.trim());
+      initialDir = fs.statSync(p).isDirectory() ? p : path.dirname(p);
+    }
+
+    const res = await dialog.showOpenDialog(mainWindow || undefined, {
+      title: 'Select Engine Library or music folder location',
+      defaultPath: initialDir,
+      properties: ['openDirectory'],
+    });
+    if (res.canceled || !res.filePaths.length) {
+      return null;
+    }
+
+    const chosenDir = path.resolve(res.filePaths[0]);
+    const dbCandidates = [
+      path.join(chosenDir, 'm.db'),
+      path.join(chosenDir, 'Database2', 'm.db'),
+      path.join(chosenDir, 'Engine Library', 'Database2', 'm.db'),
+      path.join(chosenDir, 'Music', 'Engine Library', 'Database2', 'm.db'),
+    ];
+    for (const cand of dbCandidates) {
+      try {
+        if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+          const buf = await fs.promises.readFile(cand);
+          return {
+            kind: 'library',
+            folderPath: chosenDir,
+            dbPath: path.resolve(cand),
+            libraryRoot: libraryRootFromDb(cand),
+            bytes: new Uint8Array(buf),
+          };
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+
+    return {
+      kind: 'folder',
+      folderPath: chosenDir,
+    };
+  });
+
   ipcMain.handle('engine:readDb', async (_event, dbPath) => {
     const abs = path.resolve(String(dbPath || ''));
     const buf = await fs.promises.readFile(abs);
@@ -284,7 +331,7 @@ function registerEngineIpc() {
   }
 
   function readAppVersionString() {
-    let appVersion = '1.8.1';
+    let appVersion = '1.8.2';
     try {
       const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
       if (pkg && pkg.version) appVersion = String(pkg.version);
@@ -387,14 +434,39 @@ function registerEngineIpc() {
           '================================================',
           '',
           'Place any update package in this folder:',
-          `  - Rollin Cue Generator Setup ${appVersion}.exe (or a newer setup .exe / .msi / .zip)`,
-          '  - Optionally include update.json alongside the setup file',
+          `  - Rollin-Cue-Generator-${appVersion}.zip or Rollin Cue Generator Setup ${appVersion}.exe`,
+          '  - Optionally include update.json alongside the update file',
           '',
           'When you use "Update > Update from a USB stick / folder...", Rollin Cue Generator',
-          'scans this folder automatically and verifies any installer file before launching.',
+          'scans this folder automatically and verifies any update file before launching.',
           '',
         ].join('\r\n')
       );
+    }
+
+    // Seed bundled update files (e.g. Rollin-Cue-Generator-<ver>.zip & update.json) if missing in user folder
+    const seedDirs = [
+      path.join(__dirname, 'updates'),
+      path.resolve(__dirname, '..', 'updates'),
+    ];
+    for (const seedDir of seedDirs) {
+      if (!fs.existsSync(seedDir)) continue;
+      if (path.resolve(seedDir).toLowerCase() === path.resolve(dir).toLowerCase()) continue;
+      try {
+        for (const entry of fs.readdirSync(seedDir, { withFileTypes: true })) {
+          if (!entry.isFile()) continue;
+          const low = entry.name.toLowerCase();
+          if (!isUpdatePkgExt(entry.name) && low !== 'update.json') continue;
+          const srcFile = path.join(seedDir, entry.name);
+          const dstFile = path.join(dir, entry.name);
+          if (!fs.existsSync(dstFile)) {
+            fs.copyFileSync(srcFile, dstFile);
+          }
+        }
+      } catch {
+        // ignore read/copy issues on seed dir
+      }
+      break;
     }
 
     return { folderPath: dir, created: !existed };
@@ -505,6 +577,7 @@ function registerEngineIpc() {
       if (parsed && parsed.version) {
         tryNames.push(`Rollin Cue Generator Setup ${parsed.version}.exe`);
         tryNames.push(`Rollin-Cue-Generator-Setup-${parsed.version}.exe`);
+        tryNames.push(`Rollin-Cue-Generator-${parsed.version}.zip`);
         tryNames.push(`AutoCue-EngineDJ-Setup-${parsed.version}.exe`);
       }
       for (const nm of tryNames) {
@@ -634,6 +707,7 @@ function registerEngineIpc() {
           if (parsed && parsed.version) {
             tryNames.push(`Rollin Cue Generator Setup ${parsed.version}.exe`);
             tryNames.push(`Rollin-Cue-Generator-Setup-${parsed.version}.exe`);
+            tryNames.push(`Rollin-Cue-Generator-${parsed.version}.zip`);
             tryNames.push(`AutoCue-EngineDJ-Setup-${parsed.version}.exe`);
             tryNames.push(`Rollin Cue Generator Setup ${parsed.version}.msi`);
           }

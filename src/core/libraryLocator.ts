@@ -26,10 +26,24 @@ export interface DesktopTrackAudioResult {
   fullPath: string;
 }
 
+export type DesktopFolderBrowseResult =
+  | {
+      kind: 'library';
+      folderPath: string;
+      dbPath: string;
+      libraryRoot: string;
+      bytes: Uint8Array;
+    }
+  | {
+      kind: 'folder';
+      folderPath: string;
+    };
+
 export interface ElectronEngineAPI {
   isDesktop: boolean;
   findLibraries: () => Promise<FoundDesktopLibrary[]>;
   browseDb: (defaultPath?: string) => Promise<DesktopDbReadResult | null>;
+  browseFolder?: (defaultPath?: string) => Promise<DesktopFolderBrowseResult | null>;
   readDb: (dbPath: string) => Promise<DesktopDbReadResult>;
   writeDb: (
     dbPath: string,
@@ -92,6 +106,13 @@ export async function browseDesktopDb(
 ): Promise<DesktopDbReadResult | null> {
   if (!window.electronAPI) return null;
   return window.electronAPI.browseDb(defaultPath);
+}
+
+export async function browseDesktopFolder(
+  defaultPath?: string
+): Promise<DesktopFolderBrowseResult | null> {
+  if (!window.electronAPI?.browseFolder) return null;
+  return window.electronAPI.browseFolder(defaultPath);
 }
 
 export async function readDesktopDb(

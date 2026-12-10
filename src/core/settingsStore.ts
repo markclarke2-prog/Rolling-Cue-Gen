@@ -6,7 +6,7 @@
 
 export const APP_NAME = 'Rollin Cue Generator';
 export const APP_VERSION =
-  typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.8.1';
+  typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.8.2';
 export const SETTINGS_KEY = 'AutoCueEngineDJ_settings_v1';
 
 export interface TemplateItem {
@@ -74,6 +74,7 @@ export interface AppSettings {
   last_update_check: number;
   last_dir: string;
   last_playlist: number | null;
+  recent_locations: string[];
   window: string;
 }
 
@@ -81,7 +82,7 @@ export const GITHUB_REPO = 'markclarke2-prog/Rolling-Cue-Gen';
 export const GITHUB_URL = `https://github.com/${GITHUB_REPO}`;
 export const GITHUB_RELEASES_URL = `${GITHUB_URL}/releases`;
 export const DEFAULT_UPDATE_URL = `https://raw.githubusercontent.com/${GITHUB_REPO}/main/updates/update.json`;
-const UPDATE_URL_WIRED_KEY = 'RollinCue_github_wired_v1';
+const UPDATE_URL_WIRED_KEY = 'RollinCue_github_wired_v3';
 
 export const DEFAULTS: AppSettings = {
   db_path: 'Engine Library/Database2/m.db (Demo Library)',
@@ -108,6 +109,7 @@ export const DEFAULTS: AppSettings = {
   last_update_check: 0,
   last_dir: '',
   last_playlist: null,
+  recent_locations: [],
   window: '',
 };
 
@@ -141,7 +143,11 @@ export function loadSettings(): AppSettings {
       }
     }
     if (!localStorage.getItem(UPDATE_URL_WIRED_KEY)) {
-      if (!data.update_url || !String(data.update_url).trim()) {
+      const curUrl = String(data.update_url || '').trim();
+      if (
+        !curUrl ||
+        curUrl.includes('markclarke2-prog/Rollout-Cue-Generator-')
+      ) {
         data.update_url = DEFAULT_UPDATE_URL;
       }
       localStorage.setItem(UPDATE_URL_WIRED_KEY, '1');
