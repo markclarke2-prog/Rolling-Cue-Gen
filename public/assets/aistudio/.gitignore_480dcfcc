@@ -1,0 +1,7 @@
+# AutoCue build output - the releases are on the Releases page
+dist/
+build/
+*.spec
+__pycache__/
+*.pyc
+ffmpeg/

@@ -1,0 +1,11 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+windows-installer/node_modules/
+windows-installer/app-dist/
+windows-installer/output/

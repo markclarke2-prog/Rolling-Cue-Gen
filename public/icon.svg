@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="96" fill="#12151c"/>
+  <rect x="40" y="40" width="432" height="432" rx="68" fill="#1a1f29" stroke="#2a3140" stroke-width="8"/>
+  <!-- Waveform / Cue Bar -->
+  <rect x="84" y="136" width="344" height="124" rx="20" fill="#12151c" stroke="#2a3140" stroke-width="4"/>
+  <!-- Cyan waveform bars -->
+  <rect x="108" y="180" width="16" height="36" rx="6" fill="#37d0e0" opacity="0.55"/>
+  <rect x="136" y="162" width="16" height="72" rx="6" fill="#37d0e0" opacity="0.8"/>
+  <rect x="164" y="148" width="16" height="100" rx="6" fill="#37d0e0"/>
+  <rect x="192" y="170" width="16" height="56" rx="6" fill="#37d0e0" opacity="0.7"/>
+  <rect x="220" y="156" width="16" height="84" rx="6" fill="#37d0e0"/>
+  <rect x="248" y="144" width="16" height="108" rx="6" fill="#37d0e0"/>
+  <rect x="276" y="168" width="16" height="60" rx="6" fill="#37d0e0" opacity="0.75"/>
+  <rect x="304" y="152" width="16" height="92" rx="6" fill="#37d0e0"/>
+  <rect x="332" y="164" width="16" height="68" rx="6" fill="#37d0e0" opacity="0.85"/>
+  <rect x="360" y="178" width="16" height="40" rx="6" fill="#37d0e0" opacity="0.6"/>
+  <rect x="388" y="186" width="16" height="24" rx="6" fill="#37d0e0" opacity="0.45"/>
+  <!-- 4 Engine DJ Hot Cue Pads -->
+  <rect x="84" y="294" width="74" height="74" rx="14" fill="#2ec44b"/>
+  <rect x="174" y="294" width="74" height="74" rx="14" fill="#eac532"/>
+  <rect x="264" y="294" width="74" height="74" rx="14" fill="#e53a2e"/>
+  <rect x="354" y="294" width="74" height="74" rx="14" fill="#a055bf"/>
+  <!-- Playhead needle -->
+  <rect x="253" y="122" width="6" height="152" rx="3" fill="#e8ecf4"/>
+</svg>

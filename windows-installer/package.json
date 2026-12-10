@@ -1,0 +1,58 @@
+{
+  "name": "rollin-cue-generator-desktop",
+  "productName": "Rollin Cue Generator",
+  "version": "1.7.1",
+  "description": "Engine DJ 5.x Hot-Cue Generator & Library Tool",
+  "author": "Rollin Cue Generator",
+  "main": "main.cjs",
+  "private": true,
+  "scripts": {
+    "prepare-dist": "node prepare-dist.cjs",
+    "start": "node prepare-dist.cjs && electron .",
+    "build:exe": "node prepare-dist.cjs && electron-builder --win nsis",
+    "build:portable": "node prepare-dist.cjs && electron-builder --win portable"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.rollincue.generator",
+    "productName": "Rollin Cue Generator",
+    "copyright": "Copyright © 2026 Rollin Cue Generator",
+    "directories": {
+      "output": "output",
+      "buildResources": "assets"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "app-dist/**/*",
+      "assets/**/*"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/icon.ico",
+      "artifactName": "${productName} Setup ${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Rollin Cue Generator",
+      "installerIcon": "assets/icon.ico",
+      "uninstallerIcon": "assets/icon.ico",
+      "installerHeaderIcon": "assets/icon.ico",
+      "deleteAppDataOnUninstall": false
+    }
+  }
+}

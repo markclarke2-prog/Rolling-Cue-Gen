@@ -1,0 +1,2676 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronRight,
+  Download,
+  FolderOpen,
+  Music2,
+  Pause,
+  Play,
+  Square,
+} from 'lucide-react';
+import * as autocue from './core/autocue';
+import { createDemoLibrary } from './core/demoLibrary';
+import {
+  EngineLibrary,
+  PlaylistRow,
+  TrackRow,
+} from './core/engineLib';
+import { SUPPORTED_EXTS, addFilesToLibrary } from './core/libraryImport';
+import {
+  FileHandleWithPerm,
+  browseDesktopDb,
+  clearSavedHandles,
+  findDesktopLibraries,
+  grantAndLoadSavedLibrary,
+  indexAudioHandles,
+  isDesktopApp,
+  locateFromFileList,
+  readDesktopDb,
+  readDesktopTrackAudio,
+  saveLocatedHandles,
+  scanDirectoryForEngineDbs,
+  tryAutoReconnectBrowserDb,
+  DirHandleWithPerm,
+} from './core/libraryLocator';
+import {
+  MODE_LABELS,
+  MODES,
+  PreviewPlanItem,
+  buildPlan,
+  existingCueCount,
+  fmtTime,
+  keyName,
+  trackCuePreview,
+} from './core/planRunner';
+import {
+  APP_NAME,
+  APP_VERSION,
+  AppSettings,
+  loadSettings,
+  saveSettings,
+} from './core/settingsStore';
+import { checkUpdatesOnline, parseUpdateJson } from './core/updater';
+import { ConfirmModal, DialogState } from './components/ConfirmModal';
+import { CueCanvas } from './components/CueCanvas';
+import { CuePreviewDialog } from './components/CuePreviewDialog';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
+import { AUDIO_TYPES, SettingsModal } from './components/SettingsModal';
+
+interface TrackViewState {
+  cueCount?: number;
+  status?: string;
+}
+
+export default function App() {
+  const [cfg, setCfg] = useState<AppSettings>(() => loadSettings());
+  const [lib, setLib] = useState<EngineLibrary | null>(null);
+  const [dbPath, setDbPath] = useState<string>(
+    () => loadSettings().db_path || 'Engine Library/Database2/m.db (Demo Library)'
+  );
+  const [rows, setRows] = useState<TrackRow[]>([]);
+  const [playlists, setPlaylists] = useState<PlaylistRow[]>([]);
+  const [expandedPl, setExpandedPl] = useState<Set<number>>(() => new Set());
+  const [plTicks, setPlTicks] = useState<Set<number>>(() => new Set());
+  const [selectedPlNode, setSelectedPlNode] = useState<string | null>(null);
+  const [currentList, setCurrentList] = useState<number | null>(null);
+  const [visibleIds, setVisibleIds] = useState<Set<number> | null>(() => new Set());
+  const [tracksHeader, setTracksHeader] = useState<string>(
+    'TRACKS - pick a playlist on the left'
+  );
+  const [filterText, setFilterText] = useState<string>('');
+  const [selectedTracks, setSelectedTracks] = useState<Set<number>>(() => new Set());
+  const lastClickedTrackRef = useRef<number | null>(null);
+  const [trackViewMap, setTrackViewMap] = useState<Map<number, TrackViewState>>(
+    () => new Map()
+  );
+
+  // Audio attachments: trackId / normalized path -> Blob & object URL & optional AudioBuffer
+  const audioMapRef = useRef<
+    Map<number, { blob: Blob; url: string; buffer?: AudioBuffer }>
+  >(new Map());
+  const audioByNameRef = useRef<
+    Map<string, { blob: Blob; url: string; buffer?: AudioBuffer }>
+  >(new Map());
+  const audioHandleByRelRef = useRef<Map<string, FileHandleWithPerm>>(new Map());
+  const audioHandleByNameRef = useRef<Map<string, FileHandleWithPerm>>(new Map());
+
+  // Controls
+  const [modeKey, setModeKey] = useState<string>(cfg.mode || 'arrangement');
+  const [phraseBars, setPhraseBars] = useState<number>(
+    Number(cfg.phrase_bars || 8)
+  );
+  const [overwrite, setOverwrite] = useState<boolean>(Boolean(cfg.overwrite));
+  const [flatImport, setFlatImport] = useState<boolean>(Boolean(cfg.flat_import));
+  const [fullScreen, setFullScreen] = useState<boolean>(false);
+
+  // Split pane width
+  const [leftWidthPct, setLeftWidthPct] = useState<number>(27);
+  const draggingSplitRef = useRef(false);
+
+  // Status & Progress
+  const [status, setStatus] = useState<string>(
+    'Loading Engine DJ database...'
+  );
+  const [progressState, setProgressState] = useState<{
+    active: boolean;
+    label: string;
+    done: number;
+    total: number;
+    detail: string;
+  }>({ active: false, label: '', done: 0, total: 100, detail: '' });
+  const cancelFlagRef = useRef<boolean>(false);
+  const [busy, setBusy] = useState<boolean>(false);
+
+  // Audio Player state
+  const audioElRef = useRef<HTMLAudioElement | null>(null);
+  const [playingTrackId, setPlayingTrackId] = useState<number | null>(null);
+  const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [playPosMs, setPlayPosMs] = useState<number>(0);
+  const [playLenMs, setPlayLenMs] = useState<number>(0);
+  const [nowPlayingText, setNowPlayingText] = useState<string>(
+    'Double-click a track to preview'
+  );
+  const seekDraggingRef = useRef<boolean>(false);
+
+  // Dialogs & Menus
+  const [dialog, setDialog] = useState<DialogState | null>(null);
+  const [showSettings, setShowSettings] = useState<boolean>(false);
+  const [showUpdateMenu, setShowUpdateMenu] = useState<boolean>(false);
+  const [plContextMenu, setPlContextMenu] = useState<{
+    x: number;
+    y: number;
+    lid: number;
+  } | null>(null);
+  const [previewModal, setPreviewModal] = useState<{
+    updates: Map<number, Uint8Array>;
+    previews: Map<number, PreviewPlanItem>;
+    skipped: number;
+    resolve: (approved: Set<number> | null) => void;
+  } | null>(null);
+  const [libraryPickerModal, setLibraryPickerModal] = useState<{
+    title: string;
+    subtitle: string;
+    items: { label: string; detail: string; onPick: () => Promise<void> }[];
+  } | null>(null);
+  const [pendingReconnect, setPendingReconnect] = useState<{
+    displayPath: string;
+    reconnect: () => Promise<void>;
+  } | null>(null);
+
+  // Hidden file inputs for universal browser compatibility
+  const dbInputRef = useRef<HTMLInputElement | null>(null);
+  const locateFolderInputRef = useRef<HTMLInputElement | null>(null);
+  const addFilesInputRef = useRef<HTMLInputElement | null>(null);
+  const addFolderInputRef = useRef<HTMLInputElement | null>(null);
+  const attachAudioInputRef = useRef<HTMLInputElement | null>(null);
+  const usbUpdateInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Helper to show modal alerts/confirms
+  const showAlert = useCallback(
+    (title: string, message: string, kind: 'info' | 'warning' | 'error' = 'info') => {
+      setDialog({ title, message, kind });
+    },
+    []
+  );
+
+  const askConfirm = useCallback(
+    (
+      title: string,
+      message: string,
+      options?: { confirmLabel?: string; danger?: boolean }
+    ): Promise<boolean> => {
+      return new Promise((resolve) => {
+        setDialog({
+          title,
+          message,
+          kind: 'confirm',
+          confirmLabel: options?.confirmLabel || 'Yes',
+          danger: options?.danger,
+          onConfirm: () => resolve(true),
+          onCancel: () => resolve(false),
+        });
+      });
+    },
+    []
+  );
+
+  // Resolve audio source for a TrackRow (sync lookup first, then async disk/handle fallback)
+  const getAudioForTrack = useCallback((track: TrackRow) => {
+    const byId = audioMapRef.current.get(track.id);
+    if (byId) return byId;
+    const base = (track.path || '').split(/[\\/]/).pop()?.toLowerCase() || '';
+    if (base && audioByNameRef.current.has(base)) {
+      return audioByNameRef.current.get(base)!;
+    }
+    return null;
+  }, []);
+
+  const resolveAudioForTrack = useCallback(
+    async (track: TrackRow) => {
+      const existing = getAudioForTrack(track);
+      if (existing) return existing;
+
+      // 1. Electron Desktop: read directly from Engine Library folder on disk
+      if (lib?.libraryRoot && track.path && isDesktopApp()) {
+        try {
+          const res = await readDesktopTrackAudio(lib.libraryRoot, track.path);
+          if (res && res.bytes) {
+            const blob = new Blob([new Uint8Array(res.bytes)], {
+              type: res.mimeType || 'audio/mpeg',
+            });
+            const url = URL.createObjectURL(blob);
+            const item = { blob, url };
+            audioMapRef.current.set(track.id, item);
+            const base = (track.path || '').split(/[\\/]/).pop()?.toLowerCase() || '';
+            if (base) audioByNameRef.current.set(base, item);
+            return item;
+          }
+        } catch {
+          // ignore disk audio read failures
+        }
+      }
+
+      // 2. Browser File System Access: read from indexed FileSystemFileHandle
+      if (track.path) {
+        const cleanRel = track.path
+          .replace(/\\/g, '/')
+          .replace(/^(\.\.\/)+/, '')
+          .replace(/^\/+/, '')
+          .toLowerCase();
+        const base = cleanRel.split('/').pop() || '';
+        const handle =
+          audioHandleByRelRef.current.get(cleanRel) ||
+          (base ? audioHandleByNameRef.current.get(base) : undefined);
+
+        if (handle) {
+          try {
+            const file = await handle.getFile();
+            const url = URL.createObjectURL(file);
+            const item = { blob: file, url };
+            audioMapRef.current.set(track.id, item);
+            if (base) audioByNameRef.current.set(base, item);
+            return item;
+          } catch {
+            // permission denied or missing file
+          }
+        }
+      }
+
+      return null;
+    },
+    [getAudioForTrack, lib]
+  );
+
+  const refreshLibraryState = useCallback(
+    (library: EngineLibrary, rememberPlaylistId?: number | null) => {
+      const allTracks = library.tracks();
+      const allPlaylists = library.playlists();
+      setRows(allTracks);
+      setPlaylists(allPlaylists);
+      setPlTicks((prev) => {
+        const valid = new Set(allPlaylists.map((p) => p.id));
+        const next = new Set<number>();
+        for (const id of prev) if (valid.has(id)) next.add(id);
+        return next;
+      });
+
+      if (rememberPlaylistId && allPlaylists.some((p) => p.id === rememberPlaylistId)) {
+        // Reveal parent chain if nested
+        const byId = new Map(allPlaylists.map((p) => [p.id, p]));
+        const toExpand = new Set<number>();
+        let cur = byId.get(rememberPlaylistId);
+        while (cur && cur.parent !== null) {
+          toExpand.add(cur.parent);
+          cur = byId.get(cur.parent);
+        }
+        setExpandedPl((prev) => new Set([...prev, ...toExpand]));
+      }
+
+      return { allTracks, allPlaylists };
+    },
+    []
+  );
+
+  const openLibraryBytes = useCallback(
+    async (
+      bytes: Uint8Array,
+      name: string,
+      opts?: {
+        fileHandle?: FileSystemFileHandle | null;
+        dbDirHandle?: FileSystemDirectoryHandle | null;
+        desktopDbPath?: string | null;
+        libraryRoot?: string | null;
+        isDemo?: boolean;
+        audioByRelPath?: Map<string, FileHandleWithPerm>;
+        audioByName?: Map<string, FileHandleWithPerm>;
+        statusPrefix?: string;
+        rememberPlaylistId?: number | null;
+      }
+    ) => {
+      const opened = await EngineLibrary.fromBytes(
+        bytes,
+        name,
+        opts?.fileHandle ?? null
+      );
+      opened.dbDirHandle = opts?.dbDirHandle ?? null;
+      opened.desktopDbPath = opts?.desktopDbPath ?? null;
+      opened.libraryRoot = opts?.libraryRoot ?? null;
+      opened.isDemo = Boolean(opts?.isDemo);
+
+      audioMapRef.current.clear();
+      audioHandleByRelRef.current = opts?.audioByRelPath || new Map();
+      audioHandleByNameRef.current = opts?.audioByName || new Map();
+
+      setLib(opened);
+      setDbPath(name);
+      if (!opts?.isDemo) {
+        setCfg((prev) => {
+          const next = { ...prev, db_path: name };
+          saveSettings(next);
+          return next;
+        });
+      }
+
+      const targetPl = opts?.rememberPlaylistId ?? cfg.last_playlist;
+      const { allTracks, allPlaylists } = refreshLibraryState(opened, targetPl);
+
+      if (targetPl && allPlaylists.some((p) => p.id === targetPl)) {
+        const ids = opened.playlistTracks(targetPl);
+        const plName = allPlaylists.find((p) => p.id === targetPl)?.title || '';
+        setSelectedPlNode(`pl${targetPl}`);
+        setCurrentList(targetPl);
+        setVisibleIds(new Set(ids));
+        setTracksHeader(`${plName}  -  ${ids.length} track(s)`);
+        if (ids.length) setSelectedTracks(new Set([ids[0]]));
+        else setSelectedTracks(new Set());
+      } else {
+        setSelectedPlNode(null);
+        setCurrentList(null);
+        setVisibleIds(new Set());
+        setTracksHeader('TRACKS - pick a playlist on the left');
+        setSelectedTracks(new Set());
+      }
+
+      setTrackViewMap(new Map());
+      setPendingReconnect(null);
+      const prefix = opts?.statusPrefix ? `${opts.statusPrefix} ` : '';
+      setStatus(
+        `${prefix}Loaded ${allTracks.length} tracks in ${allPlaylists.length} playlist(s) from ${name}`
+      );
+      return opened;
+    },
+    [cfg.last_playlist, refreshLibraryState]
+  );
+
+  const loadDemoLibrary = useCallback(
+    async (customStatusPrefix?: string) => {
+      setStatus('Building Engine DJ demo library...');
+      try {
+        const { lib: demoLib, demoBuffers } = await createDemoLibrary();
+        demoLib.isDemo = true;
+        audioMapRef.current.clear();
+        audioHandleByRelRef.current.clear();
+        audioHandleByNameRef.current.clear();
+        for (const [tid, item] of demoBuffers.entries()) {
+          audioMapRef.current.set(tid, {
+            blob: item.blob,
+            url: item.wavUrl,
+            buffer: item.buffer,
+          });
+        }
+        setLib(demoLib);
+        setDbPath(demoLib.dbPath);
+        const { allTracks, allPlaylists } = refreshLibraryState(
+          demoLib,
+          cfg.last_playlist
+        );
+
+        const targetLid =
+          cfg.last_playlist && allPlaylists.some((p) => p.id === cfg.last_playlist)
+            ? cfg.last_playlist
+            : 2; // Peak Hour Tech House
+        if (targetLid) {
+          const ids = demoLib.playlistTracks(targetLid);
+          const plName = allPlaylists.find((p) => p.id === targetLid)?.title || '';
+          setSelectedPlNode(`pl${targetLid}`);
+          setCurrentList(targetLid);
+          setVisibleIds(new Set(ids));
+          setTracksHeader(`${plName}  -  ${ids.length} track(s)`);
+          setExpandedPl(new Set([1]));
+          if (ids.length) setSelectedTracks(new Set([ids[0]]));
+        } else {
+          setCurrentList(null);
+          setVisibleIds(new Set());
+          setTracksHeader('TRACKS - pick a playlist on the left');
+        }
+
+        setTrackViewMap(new Map());
+        setStatus(
+          customStatusPrefix ||
+            `Loaded ${allTracks.length} tracks in ${allPlaylists.length} playlist(s) from ${demoLib.dbPath}`
+        );
+      } catch (e) {
+        setStatus(`Could not load library: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    },
+    [cfg.last_playlist, refreshLibraryState]
+  );
+
+  // Auto-locate Engine DJ database on startup
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const startupCfg = loadSettings();
+
+      // 1. Desktop Electron: open remembered DB or auto-scan Music / OneDrive / drives
+      if (isDesktopApp()) {
+        setStatus('Auto-locating Engine DJ library...');
+        if (
+          startupCfg.remember_db &&
+          startupCfg.db_path &&
+          !startupCfg.db_path.includes('(Demo Library)')
+        ) {
+          try {
+            const loaded = await readDesktopDb(startupCfg.db_path);
+            if (loaded && !cancelled) {
+              await openLibraryBytes(loaded.bytes, loaded.dbPath, {
+                desktopDbPath: loaded.dbPath,
+                libraryRoot: loaded.libraryRoot,
+                statusPrefix: 'Auto-opened',
+                rememberPlaylistId: startupCfg.last_playlist,
+              });
+              return;
+            }
+          } catch {
+            // Saved path moved or removed -> fall through to auto-scan
+          }
+        }
+
+        try {
+          const found = await findDesktopLibraries();
+          if (found.length > 0 && !cancelled) {
+            const best = found[0];
+            const loaded = await readDesktopDb(best.dbPath);
+            if (loaded && !cancelled) {
+              await openLibraryBytes(loaded.bytes, loaded.dbPath, {
+                desktopDbPath: loaded.dbPath,
+                libraryRoot: loaded.libraryRoot,
+                statusPrefix:
+                  found.length > 1
+                    ? `Auto-located (${found.length} libraries found):`
+                    : 'Auto-located:',
+                rememberPlaylistId: startupCfg.last_playlist,
+              });
+              return;
+            }
+          }
+        } catch {
+          // fall back to demo
+        }
+
+        if (!cancelled) {
+          await loadDemoLibrary(
+            'No local Engine Library/Database2/m.db found - loaded Demo Library. Click Find my library or Browse... to open m.db.'
+          );
+        }
+        return;
+      }
+
+      // 2. Web Browser / PWA: try auto-reconnecting saved File System Access handle
+      if (startupCfg.remember_db) {
+        const reconn = await tryAutoReconnectBrowserDb();
+        if (reconn.status === 'ready' && !cancelled) {
+          await openLibraryBytes(reconn.bytes, reconn.located.displayPath, {
+            fileHandle: reconn.located.dbHandle,
+            dbDirHandle: reconn.located.dbDirHandle,
+            audioByRelPath: reconn.located.audioByRelPath,
+            audioByName: reconn.located.audioByName,
+            statusPrefix: 'Auto-reconnected:',
+            rememberPlaylistId: startupCfg.last_playlist,
+          });
+          return;
+        }
+        if (reconn.status === 'needs-permission' && !cancelled) {
+          await loadDemoLibrary();
+          setPendingReconnect({
+            displayPath: reconn.displayPath,
+            reconnect: async () => {
+              try {
+                const granted = await grantAndLoadSavedLibrary(reconn.record);
+                await openLibraryBytes(granted.bytes, granted.located.displayPath, {
+                  fileHandle: granted.located.dbHandle,
+                  dbDirHandle: granted.located.dbDirHandle,
+                  audioByRelPath: granted.located.audioByRelPath,
+                  audioByName: granted.located.audioByName,
+                  statusPrefix: 'Reconnected:',
+                  rememberPlaylistId: loadSettings().last_playlist,
+                });
+              } catch (err) {
+                showAlert(
+                  APP_NAME,
+                  err instanceof Error ? err.message : String(err),
+                  'warning'
+                );
+              }
+            },
+          });
+          return;
+        }
+      }
+
+      if (!cancelled) {
+        await loadDemoLibrary();
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []); // run once on mount
+
+  // Persist setting changes
+  const persistConfig = useCallback(
+    (patch: Partial<AppSettings>) => {
+      setCfg((prev) => {
+        const next = { ...prev, ...patch };
+        saveSettings(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  // Audio element setup
+  useEffect(() => {
+    const audio = new Audio();
+    audioElRef.current = audio;
+
+    const onTimeUpdate = () => {
+      if (!seekDraggingRef.current) {
+        setPlayPosMs(audio.currentTime * 1000);
+      }
+      if (audio.duration && !Number.isNaN(audio.duration)) {
+        setPlayLenMs(audio.duration * 1000);
+      }
+    };
+    const onEnded = () => {
+      setIsPlaying(false);
+      setPlayPosMs(0);
+    };
+    const onLoadedMetadata = () => {
+      if (audio.duration && !Number.isNaN(audio.duration)) {
+        setPlayLenMs(audio.duration * 1000);
+      }
+    };
+
+    audio.addEventListener('timeupdate', onTimeUpdate);
+    audio.addEventListener('ended', onEnded);
+    audio.addEventListener('loadedmetadata', onLoadedMetadata);
+    return () => {
+      audio.pause();
+      audio.removeEventListener('timeupdate', onTimeUpdate);
+      audio.removeEventListener('ended', onEnded);
+      audio.removeEventListener('loadedmetadata', onLoadedMetadata);
+    };
+  }, []);
+
+  // Split pane dragging
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      if (!draggingSplitRef.current) return;
+      const pct = (e.clientX / window.innerWidth) * 100;
+      setLeftWidthPct(Math.max(16, Math.min(48, pct)));
+    };
+    const onUp = () => {
+      draggingSplitRef.current = false;
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, []);
+
+  // Close menus on outside click
+  useEffect(() => {
+    const closeMenus = () => {
+      setShowUpdateMenu(false);
+      setPlContextMenu(null);
+    };
+    window.addEventListener('click', closeMenus);
+    return () => window.removeEventListener('click', closeMenus);
+  }, []);
+
+  // Fullscreen sync
+  const toggleFullScreen = useCallback(() => {
+    if (!document.fullscreenElement) {
+      document.documentElement
+        .requestFullscreen?.()
+        .then(() => {
+          setFullScreen(true);
+          setStatus('Full screen - press Esc or F11 to go back.');
+        })
+        .catch(() => {
+          setFullScreen((v) => !v);
+        });
+    } else {
+      document.exitFullscreen?.().then(() => {
+        setFullScreen(false);
+        setStatus('Back to the window.');
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      setFullScreen(Boolean(document.fullscreenElement));
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'F11') {
+        e.preventDefault();
+        toggleFullScreen();
+      }
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [toggleFullScreen]);
+
+  // ------------------------------------------------------------- Player
+
+  const stopPlay = useCallback(() => {
+    const audio = audioElRef.current;
+    if (audio) {
+      audio.pause();
+      audio.currentTime = 0;
+    }
+    setPlayingTrackId(null);
+    setIsPlaying(false);
+    setPlayPosMs(0);
+    setPlayLenMs(0);
+    setNowPlayingText('Double-click a track to preview');
+  }, []);
+
+  const playTrackAt = useCallback(
+    async (track: TrackRow, seekSec?: number): Promise<boolean> => {
+      const audio = audioElRef.current;
+      if (!audio) return false;
+
+      const src = await resolveAudioForTrack(track);
+      if (!src) {
+        setNowPlayingText('Audio file not attached');
+        setStatus(
+          `Cannot preview ${track.title || 'this track'}: attach the audio file or locate your Engine Library folder.`
+        );
+        return false;
+      }
+
+      if (playingTrackId !== track.id || audio.src !== src.url) {
+        audio.src = src.url;
+        await new Promise<void>((resolve) => {
+          if (audio.readyState >= 1) resolve();
+          else {
+            const onReady = () => {
+              audio.removeEventListener('loadedmetadata', onReady);
+              resolve();
+            };
+            audio.addEventListener('loadedmetadata', onReady);
+          }
+        });
+      }
+
+      if (seekSec !== undefined) {
+        audio.currentTime = Math.max(0, seekSec);
+      }
+
+      try {
+        await audio.play();
+        setPlayingTrackId(track.id);
+        setIsPlaying(true);
+        setNowPlayingText(
+          `${track.title || track.path}${track.artist ? `  -  ${track.artist}` : ''}`
+        );
+        setStatus(`Previewing ${track.path.split(/[\\/]/).pop() || track.title}`);
+        return true;
+      } catch (e) {
+        setStatus(`Cannot preview: ${e instanceof Error ? e.message : String(e)}`);
+        return false;
+      }
+    },
+    [playingTrackId, resolveAudioForTrack]
+  );
+
+  const togglePlay = useCallback(async () => {
+    const firstId = Array.from(selectedTracks)[0];
+    const track = rows.find((r) => r.id === firstId);
+    if (!track) {
+      setStatus('Select a track first, then press Play.');
+      return;
+    }
+    const audio = audioElRef.current;
+    if (audio && playingTrackId === track.id && audio.src) {
+      if (isPlaying) {
+        audio.pause();
+        setIsPlaying(false);
+      } else {
+        await audio.play().catch(() => {});
+        setIsPlaying(true);
+      }
+      return;
+    }
+    await playTrackAt(track);
+  }, [isPlaying, playTrackAt, playingTrackId, rows, selectedTracks]);
+
+  // ------------------------------------------------------------- Derived lists
+
+  const orphanIds = useMemo(() => {
+    if (!lib) return new Set<number>();
+    const assigned = new Set<number>();
+    for (const p of playlists) {
+      if (p.count) {
+        for (const tid of lib.playlistTracks(p.id)) assigned.add(tid);
+      }
+    }
+    return new Set(rows.filter((t) => !assigned.has(t.id)).map((t) => t.id));
+  }, [lib, playlists, rows]);
+
+  const visibleTracks = useMemo(() => {
+    const q = filterText.toLowerCase().trim();
+    let list = rows;
+    if (visibleIds !== null) {
+      if (currentList !== null && lib) {
+        const order = new Map<number, number>();
+        lib.playlistTracks(currentList).forEach((tid, idx) => order.set(tid, idx));
+        list = rows
+          .filter((t) => visibleIds.has(t.id))
+          .sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
+      } else {
+        list = rows.filter((t) => visibleIds.has(t.id));
+      }
+    }
+    if (!q) return list;
+    return list.filter((t) => {
+      const hay = `${t.title || ''} ${t.artist || ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [currentList, filterText, lib, rows, visibleIds]);
+
+  const selectedTrackCuePreview = useMemo(() => {
+    if (!lib || selectedTracks.size === 0) {
+      return {
+        cues: [],
+        total: 0,
+        message: 'Select a track to see its cue points',
+      };
+    }
+    const tid = Array.from(selectedTracks)[0];
+    const track = rows.find((r) => r.id === tid) || null;
+    const { cues, length } = trackCuePreview(lib, track);
+    if (!cues.length) {
+      const pd = lib.performanceData(tid);
+      const msg = existingCueCount(pd)
+        ? 'Cues stored in a form this app does not read'
+        : 'No cue points yet - press Generate cues';
+      return { cues: [], total: length, message: msg };
+    }
+    return { cues, total: length, message: '' };
+  }, [lib, rows, selectedTracks, trackViewMap]);
+
+  // ------------------------------------------------------------- Playlist Tree
+
+  const playlistsByParent = useMemo(() => {
+    const map = new Map<number | null, PlaylistRow[]>();
+    for (const p of playlists) {
+      const list = map.get(p.parent) || [];
+      list.push(p);
+      map.set(p.parent, list);
+    }
+    return map;
+  }, [playlists]);
+
+  const selectPlaylistNode = (iid: string) => {
+    if (!lib) return;
+    setSelectedPlNode(iid);
+    if (iid === 'pl-none') {
+      setCurrentList(null);
+      setVisibleIds(new Set(orphanIds));
+      setTracksHeader(`Tracks not in any playlist (${orphanIds.size})`);
+      setSelectedTracks(new Set());
+      return;
+    }
+    const lid = parseInt(iid.slice(2), 10);
+    const ids = lib.playlistTracks(lid);
+    const name = playlists.find((p) => p.id === lid)?.title || '';
+    setCurrentList(lid);
+    setVisibleIds(new Set(ids));
+    setTracksHeader(`${name}  -  ${ids.length} track(s)`);
+    setSelectedTracks(new Set());
+    persistConfig({ last_playlist: lid });
+  };
+
+  const togglePlTick = (lid: number, force?: boolean) => {
+    setPlTicks((prev) => {
+      const next = new Set(prev);
+      const on = force !== undefined ? force : !next.has(lid);
+      if (on) next.add(lid);
+      else next.delete(lid);
+      return next;
+    });
+  };
+
+  const renderPlaylistNodes = (parentId: number | null, depth = 0): React.ReactNode => {
+    const children = playlistsByParent.get(parentId) || [];
+    return children.map((p) => {
+      const subKids = playlistsByParent.get(p.id) || [];
+      const hasKids = subKids.length > 0;
+      const isExpanded = expandedPl.has(p.id);
+      const iid = `pl${p.id}`;
+      const isSelected = selectedPlNode === iid;
+      const isTicked = plTicks.has(p.id);
+
+      return (
+        <React.Fragment key={p.id}>
+          <div
+            onClick={(e) => {
+              if (e.ctrlKey || e.metaKey) {
+                togglePlTick(p.id);
+              } else {
+                selectPlaylistNode(iid);
+              }
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              selectPlaylistNode(iid);
+              setPlContextMenu({ x: e.clientX, y: e.clientY, lid: p.id });
+            }}
+            className={`flex items-center justify-between pr-2 py-1 text-[13px] cursor-pointer select-none transition-colors ${
+              isSelected
+                ? 'bg-[#2b4a55] text-white'
+                : 'hover:bg-[#1e2430] text-[#e8ecf4]'
+            }`}
+            style={{
+              paddingLeft: `${8 + depth * 16}px`,
+              fontSize: cfg.cue_font_size ? `${cfg.cue_font_size + 2}px` : undefined,
+            }}
+          >
+            <div className="flex items-center gap-1 min-w-0 flex-1">
+              {hasKids ? (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setExpandedPl((prev) => {
+                      const next = new Set(prev);
+                      if (next.has(p.id)) next.delete(p.id);
+                      else next.add(p.id);
+                      return next;
+                    });
+                  }}
+                  className="p-0.5 text-[#8b96a8] hover:text-[#e8ecf4] shrink-0 cursor-pointer"
+                >
+                  {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                </button>
+              ) : (
+                <span className="w-[17px] shrink-0" />
+              )}
+              <span className="truncate">
+                {p.title}
+                {p.count > 0 && (
+                  <span className="text-[#8b96a8] ml-1.5 font-mono-num text-[11px]">
+                    ({p.count})
+                  </span>
+                )}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                togglePlTick(p.id);
+              }}
+              title="Tick playlist for batch actions"
+              className={`ml-1.5 w-6 text-center font-mono-num text-[11px] shrink-0 cursor-pointer ${
+                isTicked ? 'text-[#37d0e0] font-bold' : 'text-[#8b96a8]/50 hover:text-[#8b96a8]'
+              }`}
+            >
+              {isTicked ? '[x]' : '[ ]'}
+            </button>
+          </div>
+          {hasKids && isExpanded && renderPlaylistNodes(p.id, depth + 1)}
+        </React.Fragment>
+      );
+    });
+  };
+
+  // ------------------------------------------------------------- DB Load / Export
+
+  const handleOpenDbBytes = async (
+    bytes: Uint8Array,
+    name: string,
+    fileHandle: FileSystemFileHandle | null = null,
+    extra?: {
+      desktopDbPath?: string | null;
+      libraryRoot?: string | null;
+      dbDirHandle?: DirHandleWithPerm | null;
+      audioByRelPath?: Map<string, FileHandleWithPerm>;
+      audioByName?: Map<string, FileHandleWithPerm>;
+      statusPrefix?: string;
+    }
+  ) => {
+    try {
+      await openLibraryBytes(bytes, name, {
+        fileHandle,
+        dbDirHandle: extra?.dbDirHandle ?? null,
+        desktopDbPath: extra?.desktopDbPath ?? null,
+        libraryRoot: extra?.libraryRoot ?? null,
+        audioByRelPath: extra?.audioByRelPath,
+        audioByName: extra?.audioByName,
+        statusPrefix: extra?.statusPrefix,
+        rememberPlaylistId: null,
+      });
+    } catch (e) {
+      showAlert(
+        'Cannot open database',
+        e instanceof Error ? e.message : String(e),
+        'error'
+      );
+    }
+  };
+
+  const handleBrowseDb = async () => {
+    if (isDesktopApp()) {
+      try {
+        const res = await browseDesktopDb(dbPath);
+        if (!res) return;
+        await handleOpenDbBytes(res.bytes, res.dbPath, null, {
+          desktopDbPath: res.dbPath,
+          libraryRoot: res.libraryRoot,
+        });
+      } catch (e) {
+        showAlert(
+          'Cannot open database',
+          e instanceof Error ? e.message : String(e),
+          'error'
+        );
+      }
+      return;
+    }
+
+    const winAny = window as unknown as {
+      showOpenFilePicker?: (opts: unknown) => Promise<FileSystemFileHandle[]>;
+    };
+    if (winAny.showOpenFilePicker) {
+      try {
+        const [handle] = await winAny.showOpenFilePicker({
+          types: [
+            {
+              description: 'Engine DJ database',
+              accept: { 'application/x-sqlite3': ['.db'] },
+            },
+          ],
+        });
+        const file = await handle.getFile();
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        await saveLocatedHandles({
+          displayPath: file.name,
+          dbHandle: handle,
+        });
+        await handleOpenDbBytes(bytes, file.name, handle);
+        return;
+      } catch (e) {
+        if ((e as Error)?.name === 'AbortError') return;
+      }
+    }
+    dbInputRef.current?.click();
+  };
+
+  const handleFindMyLibrary = async () => {
+    // 1. Desktop Electron: scan standard Music / OneDrive / Documents / C:..Z: drives
+    if (isDesktopApp()) {
+      setStatus('Searching PC & connected drives for Engine DJ libraries...');
+      try {
+        const found = await findDesktopLibraries();
+        if (found.length === 0) {
+          const ok = await askConfirm(
+            'Engine DJ library not found',
+            'Could not find Engine Library\\Database2\\m.db in Music, OneDrive, Documents, or connected drives (C:-Z:).\n\nWould you like to browse for m.db manually?',
+            { confirmLabel: 'Browse for m.db...' }
+          );
+          if (ok) await handleBrowseDb();
+          else setStatus('No Engine DJ database found.');
+          return;
+        }
+
+        const openPicked = async (item: (typeof found)[0]) => {
+          const loaded = await readDesktopDb(item.dbPath);
+          if (loaded) {
+            await handleOpenDbBytes(loaded.bytes, loaded.dbPath, null, {
+              desktopDbPath: loaded.dbPath,
+              libraryRoot: loaded.libraryRoot,
+              statusPrefix: 'Located:',
+            });
+          }
+        };
+
+        if (found.length === 1) {
+          await openPicked(found[0]);
+          return;
+        }
+
+        setLibraryPickerModal({
+          title: `Found ${found.length} Engine DJ libraries`,
+          subtitle: 'Pick which Engine DJ database to open:',
+          items: found.map((f) => ({
+            label: f.dbPath,
+            detail: `${(f.size / (1024 * 1024)).toFixed(2)} MB`,
+            onPick: () => openPicked(f),
+          })),
+        });
+      } catch (e) {
+        showAlert(
+          'Find my library',
+          e instanceof Error ? e.message : String(e),
+          'error'
+        );
+      }
+      return;
+    }
+
+    // 2. Web Browser / PWA: pick Music or Engine Library folder & auto-locate m.db + audio
+    const winAny = window as unknown as {
+      showDirectoryPicker?: (opts?: unknown) => Promise<DirHandleWithPerm>;
+    };
+    if (winAny.showDirectoryPicker) {
+      try {
+        const pickedRoot = await winAny.showDirectoryPicker({
+          id: 'engine-library',
+          mode: 'readwrite',
+          startIn: 'music',
+        });
+        setStatus(`Scanning "${pickedRoot.name}" for Engine Library/Database2/m.db...`);
+        const scan = await scanDirectoryForEngineDbs(pickedRoot);
+        if (scan.candidates.length === 0) {
+          showAlert(
+            'No Engine DJ library found',
+            `Could not find Database2/m.db inside "${pickedRoot.name}".\n\nSelect your Music folder, Engine Library folder, or external DJ drive — or use Browse... to pick m.db directly.`,
+            'warning'
+          );
+          setStatus(`No m.db found in "${pickedRoot.name}".`);
+          return;
+        }
+
+        const openBrowserCandidate = async (
+          cand: (typeof scan.candidates)[0]
+        ) => {
+          const file = await cand.dbHandle.getFile();
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          const { audioByRelPath, audioByName } = await indexAudioHandles(
+            cand.libraryDirHandle
+          );
+          await saveLocatedHandles({
+            displayPath: cand.displayPath,
+            dbHandle: cand.dbHandle,
+            dbDirHandle: cand.dbDirHandle,
+            libraryDirHandle: cand.libraryDirHandle,
+          });
+          await handleOpenDbBytes(bytes, cand.displayPath, cand.dbHandle, {
+            dbDirHandle: cand.dbDirHandle,
+            audioByRelPath,
+            audioByName,
+            statusPrefix: `Located (${audioByName.size} audio file(s) indexed):`,
+          });
+        };
+
+        if (scan.candidates.length === 1) {
+          await openBrowserCandidate(scan.candidates[0]);
+          return;
+        }
+
+        setLibraryPickerModal({
+          title: `Found ${scan.candidates.length} Engine DJ libraries`,
+          subtitle: `Pick which database inside "${pickedRoot.name}" to open:`,
+          items: scan.candidates.map((c) => ({
+            label: c.displayPath,
+            detail: 'Engine DJ Database2/m.db',
+            onPick: () => openBrowserCandidate(c),
+          })),
+        });
+        return;
+      } catch (e) {
+        if ((e as Error)?.name === 'AbortError') return;
+        // Fall back to webkitdirectory if showDirectoryPicker fails in an iframe
+      }
+    }
+
+    locateFolderInputRef.current?.click();
+  };
+
+  const handleLoadAction = async () => {
+    const trimmed = dbPath.trim();
+    if (
+      isDesktopApp() &&
+      trimmed &&
+      !trimmed.includes('(Demo Library)') &&
+      trimmed !== lib?.desktopDbPath
+    ) {
+      try {
+        const loaded = await readDesktopDb(trimmed);
+        if (loaded) {
+          await handleOpenDbBytes(loaded.bytes, loaded.dbPath, null, {
+            desktopDbPath: loaded.dbPath,
+            libraryRoot: loaded.libraryRoot,
+          });
+          return;
+        }
+      } catch (e) {
+        showAlert(
+          'Cannot load database',
+          e instanceof Error ? e.message : String(e),
+          'error'
+        );
+        return;
+      }
+    }
+
+    if (lib) {
+      refreshLibraryState(lib, currentList);
+      setStatus(
+        `Reloaded ${rows.length} tracks in ${playlists.length} playlist(s) from ${lib.dbPath}`
+      );
+    } else {
+      await loadDemoLibrary();
+    }
+  };
+
+  const handleExportDb = async () => {
+    if (!lib) return;
+    const diskRes = await lib.saveToDisk();
+    if (diskRes.saved) {
+      setStatus(`Saved changes directly to ${lib.dbPath}`);
+      showAlert('Saved', `Wrote Engine DJ database directly to ${lib.dbPath}.`, 'info');
+      return;
+    }
+
+    const bytes = lib.exportBytes();
+    const blob = new Blob([new Uint8Array(bytes)], { type: 'application/x-sqlite3' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'm.db';
+    a.click();
+    URL.revokeObjectURL(url);
+    lib.dirty = false;
+    setStatus('Exported m.db - replace your Engine Library/Database2/m.db (with Engine DJ closed).');
+  };
+
+  const handleDownloadBackup = (idx: number) => {
+    if (!lib || !lib.backups[idx]) return;
+    const b = lib.backups[idx];
+    const blob = new Blob([new Uint8Array(b.bytes)], { type: 'application/x-sqlite3' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = b.filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  // ------------------------------------------------------------- Mode & Options
+
+  const handleModeChange = (labelOrKey: string) => {
+    const idx = MODE_LABELS.indexOf(labelOrKey as (typeof MODE_LABELS)[number]);
+    const key = idx >= 0 ? MODES[idx] : labelOrKey;
+    setModeKey(key);
+    const current = loadSettings();
+    if (key in autocue.PRESETS) {
+      current.preset = key;
+      current.mode = key;
+      current.mik = { ...(current.mik || {}), ...autocue.PRESETS[key].opts };
+      saveSettings(current);
+      setCfg(current);
+      setStatus(
+        `${autocue.PRESETS[key].label} preset loaded - see Settings for the cue template.`
+      );
+    } else {
+      current.mode = key;
+      saveSettings(current);
+      setCfg(current);
+    }
+  };
+
+  // ------------------------------------------------------------- Track Selection
+
+  const handleRowClick = (tid: number, index: number, e: React.MouseEvent) => {
+    if (e.shiftKey && lastClickedTrackRef.current !== null) {
+      const lastIdx = visibleTracks.findIndex((t) => t.id === lastClickedTrackRef.current);
+      if (lastIdx >= 0) {
+        const [lo, hi] = [Math.min(lastIdx, index), Math.max(lastIdx, index)];
+        const rangeIds = visibleTracks.slice(lo, hi + 1).map((t) => t.id);
+        setSelectedTracks((prev) => {
+          const next = e.ctrlKey || e.metaKey ? new Set(prev) : new Set<number>();
+          for (const id of rangeIds) next.add(id);
+          return next;
+        });
+        return;
+      }
+    }
+    if (e.ctrlKey || e.metaKey) {
+      setSelectedTracks((prev) => {
+        const next = new Set(prev);
+        if (next.has(tid)) next.delete(tid);
+        else next.add(tid);
+        return next;
+      });
+    } else {
+      setSelectedTracks(new Set([tid]));
+    }
+    lastClickedTrackRef.current = tid;
+  };
+
+  const selectAll = () => setSelectedTracks(new Set(visibleTracks.map((t) => t.id)));
+  const selectNone = () => setSelectedTracks(new Set());
+  const selectWithoutCues = () => {
+    if (!lib) {
+      showAlert(APP_NAME, 'Load your Engine DJ database first.');
+      return;
+    }
+    const picks = visibleTracks
+      .filter((t) => existingCueCount(lib.performanceData(t.id)) === 0)
+      .map((t) => t.id);
+    setSelectedTracks(new Set(picks));
+    const where = tracksHeader.split('  -  ')[0] || 'this view';
+    setStatus(`Selected ${picks.length} track(s) with no cues in ${where}.`);
+  };
+
+  const selectWholePlaylist = () => {
+    if (!lib || currentList === null) {
+      showAlert(APP_NAME, 'Pick a playlist on the left first.');
+      return;
+    }
+    const ids = new Set(lib.playlistTracks(currentList));
+    const kids = playlists.filter((p) => p.parent === currentList).map((p) => p.id);
+    while (kids.length) {
+      const lid = kids.pop()!;
+      for (const tid of lib.playlistTracks(lid)) ids.add(tid);
+      for (const p of playlists) if (p.parent === lid) kids.push(p.id);
+    }
+    const picks = visibleTracks.filter((t) => ids.has(t.id)).map((t) => t.id);
+    setSelectedTracks(new Set(picks));
+    setStatus(`Selected all ${picks.length} track(s) in this playlist.`);
+  };
+
+  // ------------------------------------------------------------- Cue Generation
+
+  const runCuePipeline = async (targetTracks: TrackRow[]) => {
+    if (!lib || busy) return { written: 0, skipped: 0 };
+    if (!targetTracks.length) return { written: 0, skipped: 0 };
+
+    cancelFlagRef.current = false;
+    setBusy(true);
+    setProgressState({
+      active: true,
+      label: 'Analysing',
+      done: 0,
+      total: targetTracks.length,
+      detail: '',
+    });
+
+    let updates: Map<number, Uint8Array>;
+    let report: Awaited<ReturnType<typeof buildPlan>>['report'];
+    let previews: Map<number, PreviewPlanItem>;
+    try {
+      const res = await buildPlan(
+        lib,
+        targetTracks,
+        modeKey,
+        phraseBars,
+        overwrite,
+        cfg,
+        { getAudioForTrack, resolveAudioForTrack },
+        (done, total, detail) => {
+          setProgressState({
+            active: true,
+            label: 'Analysing',
+            done,
+            total,
+            detail,
+          });
+        },
+        () => cancelFlagRef.current
+      );
+      updates = res.updates;
+      report = res.report;
+      previews = res.previews;
+    } finally {
+      setBusy(false);
+      setProgressState((p) => ({ ...p, active: false }));
+    }
+
+    if (cancelFlagRef.current) {
+      setStatus('Cancelled - nothing was written.');
+      return { written: 0, skipped: 0 };
+    }
+
+    let skipped = 0;
+    setTrackViewMap((prev) => {
+      const next = new Map(prev);
+      for (const r of report) {
+        if (r.status.startsWith('skipped')) skipped++;
+        next.set(r.trackId, {
+          cueCount: r.cueCount || r.existingCount || undefined,
+          status: r.status,
+        });
+      }
+      return next;
+    });
+
+    if (updates.size === 0) {
+      setStatus(
+        `Nothing to write - ${skipped} track(s) skipped because they already have cues. Tick 'Overwrite existing cues' to replace them.`
+      );
+      return { written: 0, skipped };
+    }
+
+    // Confirm / Preview before writing
+    if (previews.size > 0 && cfg.preview_before_write) {
+      const approved = await new Promise<Set<number> | null>((resolve) => {
+        setPreviewModal({ updates, previews, skipped, resolve });
+      });
+      setPreviewModal(null);
+      if (!approved) {
+        setStatus('Cancelled - nothing written.');
+        return { written: 0, skipped };
+      }
+      for (const tid of Array.from(updates.keys())) {
+        if (!approved.has(tid)) updates.delete(tid);
+      }
+      if (updates.size === 0) {
+        setStatus('No tracks ticked - nothing written.');
+        return { written: 0, skipped };
+      }
+    } else {
+      let msg = `${updates.size} track(s) will get new hot cues.`;
+      if (skipped) msg += `\n${skipped} track(s) already have cues and will be skipped.`;
+      msg += `\n\nA backup of m.db is made first.\nEngine DJ must be closed for this to work.\n\nWrite now?`;
+      const ok = await askConfirm('Write to Engine DJ database?', msg);
+      if (!ok) {
+        setStatus('Cancelled - nothing written.');
+        return { written: 0, skipped };
+      }
+    }
+
+    // Write updates with backup
+    cancelFlagRef.current = false;
+    setProgressState({
+      active: true,
+      label: 'Writing cues',
+      done: 0,
+      total: updates.size,
+      detail: '',
+    });
+    const bak = lib.backup();
+    const written = lib.writeQuickCues(
+      updates,
+      (done, total) => {
+        setProgressState({
+          active: true,
+          label: 'Writing cues',
+          done,
+          total,
+          detail: '',
+        });
+      },
+      () => cancelFlagRef.current
+    );
+    setProgressState((p) => ({ ...p, active: false }));
+    const diskRes = await lib.saveToDisk(bak);
+    refreshLibraryState(lib, currentList);
+
+    const tail = skipped ? ` (${skipped} skipped)` : '';
+    const savedNote = diskRes.saved
+      ? `Saved directly to ${lib.dbPath}.`
+      : `Use Export m.db in the Update menu to save to disk.`;
+    setStatus(
+      diskRes.saved
+        ? `Wrote cues to ${written} track(s)${tail} and saved m.db. Backup: ${diskRes.backupPath || bak}`
+        : `Wrote cues to ${written} track(s)${tail}. Backup: ${bak}`
+    );
+    if (written === updates.size) {
+      showAlert(
+        APP_NAME,
+        `Wrote hot cues to ${written} track(s)${tail}.\n\nBackup created: ${diskRes.backupPath || bak}\n${savedNote}`
+      );
+    }
+    return { written, skipped };
+  };
+
+  const handleGenerate = async () => {
+    if (busy) return;
+    if (!lib) {
+      showAlert(APP_NAME, 'Load your Engine DJ database first.');
+      return;
+    }
+    if (selectedTracks.size === 0) {
+      showAlert(APP_NAME, 'Select one or more tracks first.');
+      return;
+    }
+    const target = rows.filter((r) => selectedTracks.has(r.id));
+    await runCuePipeline(target);
+  };
+
+  // ------------------------------------------------------------- Import Audio
+
+  const handleImportFiles = async (rawFiles: FileList | null) => {
+    if (!lib || !rawFiles || !rawFiles.length) return;
+    const allowedExts =
+      cfg.import_exts && cfg.import_exts.length ? cfg.import_exts : SUPPORTED_EXTS;
+    const files = Array.from(rawFiles).filter((f) => {
+      const lower = f.name.toLowerCase();
+      if (flatImport && f.webkitRelativePath && f.webkitRelativePath.split('/').length > 2) {
+        return false;
+      }
+      return allowedExts.some((ext) => lower.endsWith(ext));
+    });
+
+    if (!files.length) {
+      showAlert(
+        'No audio files',
+        `No matching audio files (${allowedExts.join(', ')}) found.`
+      );
+      return;
+    }
+
+    const ok = await askConfirm(
+      'Add and auto-cue',
+      `${files.length} audio file(s) will be added to your Engine DJ library.\n\nA full backup of m.db is made first, then hot cues are put on the new tracks (${MODE_LABELS[MODES.indexOf(modeKey as (typeof MODES)[number])] || modeKey} mode).\n\nGo ahead?`
+    );
+    if (!ok) {
+      setStatus('Cancelled - nothing added.');
+      return;
+    }
+
+    cancelFlagRef.current = false;
+    setBusy(true);
+    setProgressState({
+      active: true,
+      label: 'Adding files',
+      done: 0,
+      total: files.length,
+      detail: '',
+    });
+
+    const { results, backup } = await addFilesToLibrary(
+      lib,
+      files,
+      cfg.default_bpm || 128,
+      (done, total, name) => {
+        setProgressState({
+          active: true,
+          label: 'Adding files',
+          done,
+          total,
+          detail: name,
+        });
+      },
+      () => cancelFlagRef.current
+    );
+
+    setBusy(false);
+    setProgressState((p) => ({ ...p, active: false }));
+
+    const added = results.filter((r) => r.status === 'added');
+    const failed = results.filter((r) => r.status.startsWith('failed'));
+    const present = results.filter((r) => r.status === 'already in library');
+
+    for (const item of added) {
+      if (item.trackId && item.file) {
+        const url = URL.createObjectURL(item.file);
+        audioMapRef.current.set(item.trackId, { blob: item.file, url });
+        audioByNameRef.current.set(item.file.name.toLowerCase(), {
+          blob: item.file,
+          url,
+        });
+      }
+    }
+
+    const { allTracks } = refreshLibraryState(lib, currentList);
+    // Show whole library if current view has none of the new tracks
+    const newIds = added.map((r) => r.trackId!).filter(Boolean);
+    if (!newIds.length) {
+      let msg = 'Nothing new added';
+      if (present.length) msg += ` - ${present.length} file(s) were already in the library`;
+      if (failed.length) msg += `, ${failed.length} failed`;
+      setStatus(`${msg}.`);
+      showAlert(APP_NAME, `${msg}.`);
+      return;
+    }
+
+    setCurrentList(null);
+    setVisibleIds(null);
+    setTracksHeader(`All Tracks  -  ${allTracks.length} track(s)`);
+    setSelectedTracks(new Set(newIds));
+    await lib.saveToDisk(backup);
+
+    const newTracks = allTracks.filter((t) => newIds.includes(t.id));
+    const { written, skipped } = await runCuePipeline(newTracks);
+
+    const lines = [`Added ${added.length} file(s) to the library.`];
+    if (present.length) lines.push(`${present.length} were already in the library (skipped).`);
+    if (failed.length) lines.push(`${failed.length} could not be read and were skipped.`);
+    lines.push('');
+    lines.push(
+      `Wrote hot cues to ${written} track(s)${skipped ? ` (${skipped} already had cues)` : ''}.`
+    );
+    if (backup) lines.push(`Backup: ${backup}`);
+    showAlert(APP_NAME, lines.join('\n'));
+  };
+
+  // Attach audio files to existing m.db tracks by filename
+  const handleAttachAudio = (rawFiles: FileList | null) => {
+    if (!rawFiles || !rawFiles.length) return;
+    let count = 0;
+    for (const f of Array.from(rawFiles)) {
+      const url = URL.createObjectURL(f);
+      audioByNameRef.current.set(f.name.toLowerCase(), { blob: f, url });
+      count++;
+    }
+    setStatus(`Attached ${count} audio file(s) for Web Audio analysis and preview playback.`);
+  };
+
+  // ------------------------------------------------------------- Delete Tracks / Playlists / Duplicates
+
+  const handleDeleteTracks = async () => {
+    if (!lib) {
+      showAlert(APP_NAME, 'Load your Engine DJ database first.');
+      return;
+    }
+    if (selectedTracks.size === 0) {
+      showAlert(APP_NAME, 'Select the tracks to delete first.');
+      return;
+    }
+    const picks = rows.filter((r) => selectedTracks.has(r.id));
+    const lines = [`${picks.length} track(s) will be REMOVED from your Engine DJ library:`, ''];
+    for (const t of picks.slice(0, 15)) {
+      lines.push(`   ${t.title || '?'} - ${t.artist || 'unknown artist'}`);
+    }
+    if (picks.length > 15) lines.push(`   ... and ${picks.length - 15} more`);
+    lines.push(
+      '',
+      'The audio files on your hard drive are NOT deleted.',
+      'A full backup of m.db is made first.',
+      '',
+      `Delete these ${picks.length} track(s)?`
+    );
+
+    const ok = await askConfirm('Delete tracks from Engine DJ?', lines.join('\n'), {
+      confirmLabel: 'Delete',
+      danger: true,
+    });
+    if (!ok) {
+      setStatus('Cancelled - nothing deleted.');
+      return;
+    }
+
+    const { deleted, backup } = lib.deleteTracks(picks.map((p) => p.id));
+    const diskRes = await lib.saveToDisk(backup);
+    setSelectedTracks(new Set());
+    refreshLibraryState(lib, currentList);
+    setStatus(
+      diskRes.saved
+        ? `Deleted ${deleted} track(s) and saved m.db. Backup: ${diskRes.backupPath || backup}`
+        : `Deleted ${deleted} track(s) from the library. Backup: ${backup}`
+    );
+    showAlert(
+      APP_NAME,
+      `Deleted ${deleted} track(s) from the library.\n\nYour audio files were not touched.\nBackup: ${diskRes.backupPath || backup}`
+    );
+  };
+
+  const handleDeletePlaylists = async (specificIds?: number[]) => {
+    if (!lib) {
+      showAlert(APP_NAME, 'Load your Engine DJ database first.');
+      return;
+    }
+    const ids =
+      specificIds ||
+      (plTicks.size > 0
+        ? Array.from(plTicks)
+        : currentList !== null
+        ? [currentList]
+        : []);
+
+    if (!ids.length) {
+      showAlert(APP_NAME, 'Pick or tick a playlist on the left first.');
+      return;
+    }
+
+    // Expand nested sub-playlists
+    const chosen = new Set<number>();
+    const stack = [...ids];
+    while (stack.length) {
+      const lid = stack.pop()!;
+      if (chosen.has(lid)) continue;
+      chosen.add(lid);
+      for (const p of playlists) if (p.parent === lid) stack.push(p.id);
+    }
+
+    const lines = [`${chosen.size} playlist(s) will be REMOVED from Engine DJ:`, ''];
+    for (const lid of chosen) {
+      const p = playlists.find((x) => x.id === lid);
+      lines.push(
+        `   ${p?.title || '?'}  (${p?.count || 0} track${p?.count === 1 ? '' : 's'})`
+      );
+    }
+    lines.push(
+      '',
+      'The tracks themselves stay in your library, and the audio files are NOT deleted.',
+      'A backup of m.db is made first.',
+      '',
+      `Remove these ${chosen.size} playlist(s)?`
+    );
+
+    const ok = await askConfirm('Remove playlists from Engine DJ?', lines.join('\n'), {
+      confirmLabel: 'Remove',
+      danger: true,
+    });
+    if (!ok) {
+      setStatus('Cancelled - nothing removed.');
+      return;
+    }
+
+    const { deleted, backup } = lib.deletePlaylists(Array.from(chosen));
+    const diskRes = await lib.saveToDisk(backup);
+    setPlTicks(new Set());
+    setSelectedPlNode(null);
+    setCurrentList(null);
+    setVisibleIds(new Set());
+    setTracksHeader('TRACKS - pick a playlist on the left');
+    persistConfig({ last_playlist: null });
+    refreshLibraryState(lib, null);
+    setStatus(
+      diskRes.saved
+        ? `Removed ${deleted} playlist(s) and saved m.db. Backup: ${diskRes.backupPath || backup}`
+        : `Removed ${deleted} playlist(s). Backup: ${backup}`
+    );
+    showAlert(
+      APP_NAME,
+      `Removed ${deleted} playlist(s) from Engine DJ.\n\nYour tracks and audio files were not touched.\nBackup: ${diskRes.backupPath || backup}`
+    );
+  };
+
+  const handleFindDuplicates = async (scopeIds?: number[]) => {
+    if (!lib) {
+      showAlert(APP_NAME, 'Load your Engine DJ database first.');
+      return;
+    }
+    const scope =
+      scopeIds || (plTicks.size > 0 ? Array.from(plTicks) : null);
+    const dups = lib.playlistDuplicates(scope);
+    if (dups.size === 0) {
+      const msg = scope
+        ? 'No duplicate tracks found in the ticked playlists.'
+        : 'No duplicate tracks found in any playlist.';
+      setStatus(msg);
+      showAlert('Duplicates', msg);
+      return;
+    }
+
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    let totalEntries = 0;
+    const lines = [`${dups.size} playlist(s) hold the same track more than once:`, ''];
+    const sorted = Array.from(dups.entries()).sort(
+      (a, b) =>
+        b[1].reduce((s, x) => s + x[1], 0) - a[1].reduce((s, x) => s + x[1], 0)
+    );
+    for (const [lid, items] of sorted.slice(0, 12)) {
+      const plTitle = playlists.find((p) => p.id === lid)?.title || '?';
+      const extra = items.reduce((s, x) => s + x[1], 0);
+      totalEntries += extra;
+      lines.push(
+        `   ${plTitle}  -  ${extra} extra entr${extra === 1 ? 'y' : 'ies'}`
+      );
+      for (const [tid, n] of items.slice(0, 3)) {
+        const t = byId.get(tid);
+        lines.push(`       ${t?.title || '?'} - ${t?.artist || '?'}  (x${n + 1})`);
+      }
+      if (items.length > 3) lines.push(`       ... and ${items.length - 3} more track(s)`);
+    }
+    if (sorted.length > 12) lines.push(`   ... and ${sorted.length - 12} more playlist(s)`);
+
+    lines.push(
+      '',
+      `${totalEntries} extra playlist entr${totalEntries === 1 ? 'y' : 'ies'} in all. Each track stays once, in its place in the list.`,
+      'Nothing is removed from your library, and your audio files are not touched.',
+      'A backup of m.db is made first.',
+      '',
+      'Remove the duplicates?'
+    );
+
+    const ok = await askConfirm('Duplicates in playlists', lines.join('\n'), {
+      confirmLabel: 'Remove duplicates',
+    });
+    if (!ok) {
+      setStatus('Cancelled - nothing removed.');
+      return;
+    }
+
+    const { removed, playlists: touched, backup } = lib.removePlaylistDuplicates(scope);
+    const diskRes = await lib.saveToDisk(backup);
+    refreshLibraryState(lib, currentList);
+    if (currentList !== null) {
+      setVisibleIds(new Set(lib.playlistTracks(currentList)));
+    }
+    setStatus(
+      diskRes.saved
+        ? `Removed ${removed} duplicate entr${removed === 1 ? 'y' : 'ies'} from ${touched} playlist(s) and saved m.db. Backup: ${diskRes.backupPath || backup}`
+        : `Removed ${removed} duplicate entr${removed === 1 ? 'y' : 'ies'} from ${touched} playlist(s). Backup: ${backup}`
+    );
+    showAlert(
+      'Duplicates',
+      `Removed ${removed} duplicate playlist entr${removed === 1 ? 'y' : 'ies'} from ${touched} playlist(s).\n\nYour library and audio files were not touched.\nBackup: ${diskRes.backupPath || backup}`
+    );
+  };
+
+  // ------------------------------------------------------------- Updates
+
+  const handleCheckUpdatesOnline = async () => {
+    const url = (cfg.update_url || '').trim();
+    if (!url) {
+      showAlert(
+        'Updates',
+        `This build has no update address set, so it cannot look for new versions.\n\nSet one in Settings > Updates (the address of the update.json file).\n\nYou are running version ${APP_VERSION}.`
+      );
+      return;
+    }
+    setStatus('Checking for updates ...');
+    const res = await checkUpdatesOnline(url);
+    if (!res.ok) {
+      showAlert('Updates', res.error || 'Could not check for updates.', 'warning');
+      setStatus('Update check failed.');
+      return;
+    }
+    if (!res.newer) {
+      showAlert('Updates', `You have the latest version (${APP_VERSION}).`);
+      setStatus(`Up to date - version ${APP_VERSION}.`);
+      return;
+    }
+    showAlert(
+      'Update available',
+      `A newer version is available: ${res.version}\nYou have ${APP_VERSION}.\n\n${res.notes || ''}`
+    );
+  };
+
+  const handleUsbUpdateFile = async (files: FileList | null) => {
+    if (!files || !files.length) return;
+    const f = files[0];
+    const text = await f.text();
+    const res = parseUpdateJson(text, f.name);
+    if (!res.ok) {
+      showAlert('Update from USB', res.error || 'Could not read update file.', 'warning');
+      return;
+    }
+    showAlert(
+      'Update from USB',
+      `Update file found: ${f.name}\n\nVersion ${res.version} (you have ${APP_VERSION}).${res.newer ? '\n\nThis version is newer.' : '\n\nThat is not newer than the version you have.'}${res.notes ? `\n\nWhat's new:\n${res.notes}` : ''}`
+    );
+  };
+
+  const listFontSize = cfg.cue_font_size ? `${cfg.cue_font_size + 2}px` : undefined;
+  const currentModeLabel =
+    MODES.indexOf(modeKey as (typeof MODES)[number]) >= 0
+      ? MODE_LABELS[MODES.indexOf(modeKey as (typeof MODES)[number])]
+      : modeKey;
+
+  return (
+    <div className="h-screen w-screen bg-[#12151c] text-[#e8ecf4] flex flex-col overflow-hidden select-none">
+      {/* Hidden native inputs */}
+      <input
+        ref={dbInputRef}
+        type="file"
+        accept=".db,.sqlite"
+        className="hidden"
+        onChange={async (e) => {
+          const f = e.target.files?.[0];
+          if (f) {
+            const bytes = new Uint8Array(await f.arrayBuffer());
+            await clearSavedHandles();
+            await handleOpenDbBytes(bytes, f.name, null);
+          }
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={locateFolderInputRef}
+        type="file"
+        multiple
+        webkitdirectory=""
+        className="hidden"
+        onChange={async (e) => {
+          const files = e.target.files;
+          if (files && files.length) {
+            const located = locateFromFileList(files);
+            if (!located.dbFile) {
+              showAlert(
+                'No Engine DJ library found',
+                'Could not find Database2/m.db inside that folder. Select your Music or Engine Library folder, or click Browse... to pick m.db directly.',
+                'warning'
+              );
+            } else {
+              const bytes = new Uint8Array(await located.dbFile.arrayBuffer());
+              await handleOpenDbBytes(bytes, located.displayPath, null, {
+                statusPrefix: `Located (${located.audioFiles.length} audio file(s) attached):`,
+              });
+              for (const af of located.audioFiles) {
+                const url = URL.createObjectURL(af);
+                audioByNameRef.current.set(af.name.toLowerCase(), { blob: af, url });
+              }
+            }
+          }
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={addFilesInputRef}
+        type="file"
+        multiple
+        accept={AUDIO_TYPES.map(([, ext]) => ext).join(',')}
+        className="hidden"
+        onChange={(e) => {
+          handleImportFiles(e.target.files);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={addFolderInputRef}
+        type="file"
+        multiple
+        webkitdirectory=""
+        className="hidden"
+        onChange={(e) => {
+          handleImportFiles(e.target.files);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={attachAudioInputRef}
+        type="file"
+        multiple
+        accept="audio/*"
+        className="hidden"
+        onChange={(e) => {
+          handleAttachAudio(e.target.files);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={usbUpdateInputRef}
+        type="file"
+        accept=".json"
+        className="hidden"
+        onChange={(e) => {
+          handleUsbUpdateFile(e.target.files);
+          e.target.value = '';
+        }}
+      />
+
+      {/* Header */}
+      <header className="px-4 pt-3 pb-1 flex items-baseline justify-between shrink-0">
+        <div className="flex items-baseline gap-3 min-w-0">
+          <h1 className="text-[18px] font-semibold tracking-tight text-[#e8ecf4] whitespace-nowrap">
+            {APP_NAME}
+          </h1>
+          <span className="text-[12px] text-[#8b96a8] truncate">
+            hot cues straight into your Engine DJ library
+          </span>
+        </div>
+        <div className="flex items-center gap-3 shrink-0">
+          <PWAInstallButton />
+          <div className="text-[12px] text-[#8b96a8] font-mono-num shrink-0">
+            v{APP_VERSION}
+          </div>
+        </div>
+      </header>
+
+      {/* Top Database Bar */}
+      <div className="px-4 py-1.5 flex flex-wrap items-center gap-2 shrink-0 text-[13px]">
+        <label className="text-[#e8ecf4] whitespace-nowrap shrink-0">
+          Engine DJ database:
+        </label>
+        <input
+          type="text"
+          value={dbPath}
+          onChange={(e) => setDbPath(e.target.value)}
+          className="flex-1 min-w-[200px] bg-[#222836] border border-[#2a3140] rounded px-2.5 py-1 text-[13px] text-[#e8ecf4] focus:outline-none focus:border-[#37d0e0]"
+        />
+        <button
+          type="button"
+          onClick={handleBrowseDb}
+          className="px-3 py-1 rounded bg-[#222836] hover:bg-[#2c3444] text-[#e8ecf4] cursor-pointer whitespace-nowrap shrink-0"
+        >
+          Browse...
+        </button>
+        <button
+          type="button"
+          onClick={handleLoadAction}
+          className="px-3.5 py-1 rounded bg-[#37d0e0] hover:bg-[#1d9aa8] text-[#06232a] font-semibold cursor-pointer whitespace-nowrap shrink-0"
+        >
+          Load
+        </button>
+        <button
+          type="button"
+          onClick={handleFindMyLibrary}
+          title="Auto-locate your Engine DJ database (Engine Library/Database2/m.db)"
+          className="px-3 py-1 rounded bg-[#222836] hover:bg-[#2c3444] text-[#e8ecf4] cursor-pointer whitespace-nowrap shrink-0"
+        >
+          Find my library
+        </button>
+        <button
+          type="button"
+          onClick={() => setShowSettings(true)}
+          className="px-3 py-1 rounded bg-[#222836] hover:bg-[#2c3444] text-[#e8ecf4] cursor-pointer whitespace-nowrap shrink-0"
+        >
+          Settings...
+        </button>
+        <div className="relative shrink-0">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setShowUpdateMenu((v) => !v);
+            }}
+            className="px-3 py-1 rounded bg-[#222836] hover:bg-[#2c3444] text-[#e8ecf4] cursor-pointer whitespace-nowrap"
+          >
+            Update ▾
+          </button>
+          {showUpdateMenu && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="absolute right-0 top-full mt-1 w-64 bg-[#222836] border border-[#2a3140] rounded shadow-xl py-1 z-40 text-[13px]"
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setShowUpdateMenu(false);
+                  handleCheckUpdatesOnline();
+                }}
+                className="w-full text-left px-3 py-1.5 hover:bg-[#37d0e0] hover:text-[#06232a] cursor-pointer"
+              >
+                Check for updates online...
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowUpdateMenu(false);
+                  usbUpdateInputRef.current?.click();
+                }}
+                className="w-full text-left px-3 py-1.5 hover:bg-[#37d0e0] hover:text-[#06232a] cursor-pointer"
+              >
+                Update from a USB stick / folder...
+              </button>
+              <div className="my-1 h-px bg-[#2a3140]" />
+              <button
+                type="button"
+                onClick={() => {
+                  setShowUpdateMenu(false);
+                  handleExportDb();
+                }}
+                className="w-full text-left px-3 py-1.5 hover:bg-[#37d0e0] hover:text-[#06232a] flex items-center gap-2 cursor-pointer"
+              >
+                <Download size={13} />
+                Save / Export m.db...
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowUpdateMenu(false);
+                  loadDemoLibrary();
+                }}
+                className="w-full text-left px-3 py-1.5 hover:bg-[#37d0e0] hover:text-[#06232a] cursor-pointer"
+              >
+                Load built-in demo library
+              </button>
+              {lib && lib.backups.length > 0 && (
+                <>
+                  <div className="my-1 h-px bg-[#2a3140]" />
+                  <div className="px-3 py-1 text-[11px] text-[#8b96a8]">
+                    Session backups ({lib.backups.length})
+                  </div>
+                  {lib.backups.slice(0, 3).map((b, idx) => (
+                    <button
+                      key={b.filename}
+                      type="button"
+                      onClick={() => {
+                        setShowUpdateMenu(false);
+                        handleDownloadBackup(idx);
+                      }}
+                      className="w-full text-left px-3 py-1 text-[12px] hover:bg-[#37d0e0] hover:text-[#06232a] truncate cursor-pointer"
+                    >
+                      Save {b.filename}
+                    </button>
+                  ))}
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Options Row */}
+      <div className="px-4 py-1 flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 shrink-0 text-[13px]">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+          <div className="flex items-center gap-2">
+            <label className="text-[#e8ecf4] whitespace-nowrap">Mode:</label>
+            <select
+              value={currentModeLabel}
+              onChange={(e) => handleModeChange(e.target.value)}
+              className="bg-[#222836] border border-[#2a3140] rounded px-2.5 py-1 text-[13px] text-[#e8ecf4] focus:outline-none focus:border-[#37d0e0]"
+            >
+              {MODE_LABELS.map((lbl) => (
+                <option key={lbl} value={lbl}>
+                  {lbl}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <label className="text-[#e8ecf4] whitespace-nowrap">
+              Phrase length (bars):
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={64}
+              value={phraseBars}
+              onChange={(e) => {
+                const v = Math.max(1, Math.min(64, parseInt(e.target.value || '8', 10)));
+                setPhraseBars(v);
+                persistConfig({ phrase_bars: v });
+              }}
+              className="w-14 bg-[#222836] border border-[#2a3140] rounded px-2 py-1 text-[#e8ecf4] font-mono-num"
+            />
+          </div>
+
+          <label className="flex items-center gap-1.5 cursor-pointer whitespace-nowrap">
+            <input
+              type="checkbox"
+              checked={overwrite}
+              onChange={(e) => {
+                setOverwrite(e.target.checked);
+                persistConfig({ overwrite: e.target.checked });
+              }}
+              className="accent-[#37d0e0]"
+            />
+            <span>Overwrite existing cues</span>
+          </label>
+
+          <div className="flex items-center gap-2">
+            <label className="text-[#e8ecf4] whitespace-nowrap">Filter:</label>
+            <input
+              type="text"
+              value={filterText}
+              onChange={(e) => setFilterText(e.target.value)}
+              placeholder="Title or artist..."
+              className="w-40 bg-[#222836] border border-[#2a3140] rounded px-2.5 py-1 text-[13px] text-[#e8ecf4] focus:outline-none focus:border-[#37d0e0]"
+            />
+          </div>
+        </div>
+
+        <label className="flex items-center gap-1.5 cursor-pointer whitespace-nowrap text-[13px]">
+          <input
+            type="checkbox"
+            checked={fullScreen}
+            onChange={toggleFullScreen}
+            className="accent-[#37d0e0]"
+          />
+          <span>Full screen</span>
+        </label>
+      </div>
+
+      <div className="px-4 pb-1.5 flex items-center justify-between text-[12px] shrink-0">
+        <label className="flex items-center gap-1.5 cursor-pointer text-[#e8ecf4]">
+          <input
+            type="checkbox"
+            checked={flatImport}
+            onChange={(e) => {
+              setFlatImport(e.target.checked);
+              persistConfig({ flat_import: e.target.checked });
+            }}
+            className="accent-[#37d0e0]"
+          />
+          <span>Add folder: this folder only (no subfolders)</span>
+        </label>
+
+        <div className="flex items-center gap-3">
+          {lib?.dirty && (
+            <button
+              type="button"
+              onClick={handleExportDb}
+              className="text-[#37d0e0] hover:underline flex items-center gap-1 cursor-pointer"
+            >
+              <Download size={12} />
+              Save / Export updated m.db
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => attachAudioInputRef.current?.click()}
+            className="text-[#8b96a8] hover:text-[#e8ecf4] flex items-center gap-1 cursor-pointer"
+            title="Attach local audio files matching tracks in an external m.db for Web Audio analysis and playback"
+          >
+            <Music2 size={12} />
+            Attach audio files...
+          </button>
+        </div>
+      </div>
+
+      {/* Main Split Panes */}
+      <div className="flex-1 min-h-0 px-4 pb-1.5 flex overflow-hidden">
+        {/* Left: Playlists */}
+        <div
+          className="flex flex-col min-w-[200px] h-full overflow-hidden"
+          style={{ width: `${leftWidthPct}%` }}
+        >
+          <div className="flex items-center justify-between pb-1 gap-1">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-[11px] font-semibold tracking-wider text-[#8b96a8] whitespace-nowrap">
+                PLAYLISTS
+              </span>
+              <span className="text-[11px] text-[#8b96a8] truncate">
+                {plTicks.size > 0 ? `${plTicks.size} ticked` : 'Ctrl+click to tick'}
+              </span>
+            </div>
+            <div className="flex items-center gap-1 shrink-0 text-[12px]">
+              <button
+                type="button"
+                onClick={() => setPlTicks(new Set())}
+                className="px-2 py-0.5 rounded bg-[#222836] hover:bg-[#2c3444] text-[#e8ecf4] cursor-pointer"
+              >
+                None
+              </button>
+              <button
+                type="button"
+                onClick={() => setPlTicks(new Set(playlists.map((p) => p.id)))}
+                className="px-2 py-0.5 rounded bg-[#222836] hover:bg-[#2c3444] text-[#e8ecf4] cursor-pointer"
+              >
+                All
+              </button>
+              <button
+                type="button"
+                onClick={() => handleFindDuplicates()}
+                className="px-2 py-0.5 rounded bg-[#222836] hover:bg-[#2c3444] text-[#e8ecf4] cursor-pointer"
+              >
+                Duplicates
+              </button>
+            </div>
+          </div>
+
+          <div
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === 'Delete') {
+                e.preventDefault();
+                handleDeletePlaylists();
+              }
+            }}
+            className="flex-1 min-h-0 bg-[#1a1f29] border border-[#2a3140] rounded overflow-y-auto focus:outline-none focus:border-[#37d0e0]"
+          >
+            {playlists.length === 0 ? (
+              <div className="p-4 text-[12px] text-[#8b96a8]">No playlists found.</div>
+            ) : (
+              <>
+                {renderPlaylistNodes(null, 0)}
+                {orphanIds.size > 0 && (
+                  <div
+                    onClick={() => selectPlaylistNode('pl-none')}
+                    className={`flex items-center justify-between px-3 py-1 text-[13px] cursor-pointer ${
+                      selectedPlNode === 'pl-none'
+                        ? 'bg-[#2b4a55] text-white'
+                        : 'hover:bg-[#1e2430] text-[#8b96a8]'
+                    }`}
+                  >
+                    <span className="truncate">
+                      Not in any playlist ({orphanIds.size})
+                    </span>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* Sash */}
+        <div
+          onMouseDown={() => {
+            draggingSplitRef.current = true;
+          }}
+          className="w-2.5 cursor-col-resize flex items-center justify-center group shrink-0"
+          title="Drag to resize panes"
+        >
+          <div className="w-px h-10 bg-[#2a3140] group-hover:bg-[#37d0e0] transition-colors" />
+        </div>
+
+        {/* Right: Tracks */}
+        <div className="flex-1 min-w-0 flex flex-col h-full overflow-hidden">
+          <div className="flex items-center justify-between pb-1">
+            <span className="text-[11px] font-semibold tracking-wider text-[#8b96a8] truncate">
+              {tracksHeader}
+            </span>
+            {visibleIds !== null && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedPlNode(null);
+                  setCurrentList(null);
+                  setVisibleIds(null);
+                  setTracksHeader(`All Tracks  -  ${rows.length} track(s)`);
+                }}
+                className="text-[11px] text-[#37d0e0] hover:underline cursor-pointer whitespace-nowrap ml-2"
+              >
+                Show entire library ({rows.length})
+              </button>
+            )}
+          </div>
+
+          <div
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === ' ') {
+                e.preventDefault();
+                togglePlay();
+              } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                if (!visibleTracks.length) return;
+                e.preventDefault();
+                const firstSel = Array.from(selectedTracks)[0];
+                const curIdx = visibleTracks.findIndex((t) => t.id === firstSel);
+                const nextIdx =
+                  e.key === 'ArrowDown'
+                    ? Math.min(visibleTracks.length - 1, curIdx + 1)
+                    : Math.max(0, curIdx <= 0 ? 0 : curIdx - 1);
+                const nextTrack = visibleTracks[nextIdx];
+                if (nextTrack) {
+                  setSelectedTracks(new Set([nextTrack.id]));
+                  if (playingTrackId !== null) {
+                    playTrackAt(nextTrack);
+                  }
+                }
+              }
+            }}
+            className="flex-1 min-h-0 bg-[#1a1f29] border border-[#2a3140] rounded flex flex-col overflow-hidden focus:outline-none focus:border-[#37d0e0]"
+          >
+            {/* Headings */}
+            <div className="grid grid-cols-[46px_1.4fr_1fr_64px_52px_50px_180px] bg-[#222836] text-[#8b96a8] text-[12px] font-semibold border-b border-[#2a3140] px-2 py-1.5 shrink-0">
+              <div>ID</div>
+              <div>Title</div>
+              <div>Artist</div>
+              <div className="text-right pr-2">BPM</div>
+              <div className="text-center">Key</div>
+              <div className="text-center">Cues</div>
+              <div>Status</div>
+            </div>
+
+            {/* Rows */}
+            <div className="flex-1 overflow-y-auto divide-y divide-[#222836]/40">
+              {visibleTracks.length === 0 ? (
+                <div className="p-6 text-[13px] text-[#8b96a8]">
+                  {visibleIds !== null && visibleIds.size === 0
+                    ? 'Pick a playlist on the left to list its tracks.'
+                    : 'No tracks match the filter.'}
+                </div>
+              ) : (
+                visibleTracks.map((t, idx) => {
+                  const isSelected = selectedTracks.has(t.id);
+                  const view = trackViewMap.get(t.id);
+                  const dbCueCnt = lib ? existingCueCount(lib.performanceData(t.id)) : 0;
+                  const cueCol = view?.cueCount ?? (dbCueCnt > 0 ? dbCueCnt : '');
+                  const statusCol = view?.status || '';
+                  const bpmVal = t.bpmAnalyzed ? Math.round(t.bpmAnalyzed * 10) / 10 : '';
+                  return (
+                    <div
+                      key={t.id}
+                      onClick={(e) => handleRowClick(t.id, idx, e)}
+                      onDoubleClick={() => playTrackAt(t)}
+                      className={`grid grid-cols-[46px_1.4fr_1fr_64px_52px_50px_180px] items-center px-2 py-1 text-[13px] cursor-pointer transition-colors ${
+                        isSelected
+                          ? 'bg-[#2b4a55] text-white'
+                          : idx % 2 === 1
+                          ? 'bg-[#1e2430]/50 hover:bg-[#1e2430]'
+                          : 'hover:bg-[#1e2430]'
+                      }`}
+                      style={{ fontSize: listFontSize }}
+                    >
+                      <div className="font-mono-num text-[#8b96a8] text-[12px]">{t.id}</div>
+                      <div className="truncate pr-2 font-medium">{t.title}</div>
+                      <div className="truncate pr-2 text-[#e8ecf4]/85">{t.artist}</div>
+                      <div className="text-right pr-2 font-mono-num">{bpmVal}</div>
+                      <div className="text-center font-mono-num text-[#37d0e0]">
+                        {keyName(t.key)}
+                      </div>
+                      <div className="text-center font-mono-num">{cueCol}</div>
+                      <div className="truncate text-[12px] text-[#8b96a8]">{statusCol}</div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Action Buttons Row */}
+      <div className="px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 shrink-0 text-[13px]">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={selectAll}
+            className="px-2.5 py-1 rounded bg-[#222836] hover:bg-[#2c3444] cursor-pointer"
+          >
+            Select all
+          </button>
+          <button
+            type="button"
+            onClick={selectNone}
+            className="px-2.5 py-1 rounded bg-[#222836] hover:bg-[#2c3444] cursor-pointer"
+          >
+            Select none
+          </button>
+          <button
+            type="button"
+            onClick={selectWithoutCues}
+            className="px-2.5 py-1 rounded bg-[#222836] hover:bg-[#2c3444] cursor-pointer"
+          >
+            Without cues
+          </button>
+          <button
+            type="button"
+            onClick={selectWholePlaylist}
+            className="px-2.5 py-1 rounded bg-[#222836] hover:bg-[#2c3444] cursor-pointer"
+          >
+            Whole playlist
+          </button>
+          <button
+            type="button"
+            onClick={() => addFilesInputRef.current?.click()}
+            className="px-2.5 py-1 rounded bg-[#222836] hover:bg-[#2c3444] cursor-pointer ml-1"
+          >
+            Add files...
+          </button>
+          <button
+            type="button"
+            onClick={() => addFolderInputRef.current?.click()}
+            className="px-2.5 py-1 rounded bg-[#222836] hover:bg-[#2c3444] flex items-center gap-1 cursor-pointer"
+          >
+            <FolderOpen size={13} />
+            Add folder...
+          </button>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => handleDeletePlaylists()}
+            className="px-2.5 py-1 rounded bg-[#222836] hover:bg-[#2c3444] cursor-pointer"
+          >
+            Remove playlists...
+          </button>
+          <button
+            type="button"
+            onClick={handleDeleteTracks}
+            className="px-2.5 py-1 rounded bg-[#222836] hover:bg-[#3a2a2e] text-[#ff8f8f] cursor-pointer"
+          >
+            Delete selected...
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={handleGenerate}
+            className="px-4 py-1.5 rounded bg-[#37d0e0] hover:bg-[#1d9aa8] disabled:bg-[#2c3444] disabled:text-[#8b96a8] text-[#06232a] font-semibold cursor-pointer"
+          >
+            Generate cues
+          </button>
+        </div>
+      </div>
+
+      {/* Preview Player Bar */}
+      <div className="px-4 py-1 flex items-center gap-2.5 shrink-0 text-[13px]">
+        <button
+          type="button"
+          onClick={togglePlay}
+          className="px-3 py-1 rounded bg-[#37d0e0] hover:bg-[#1d9aa8] text-[#06232a] font-semibold flex items-center gap-1.5 cursor-pointer w-[84px] justify-center shrink-0"
+        >
+          {isPlaying ? <Pause size={13} /> : <Play size={13} />}
+          {isPlaying ? 'Pause' : 'Play'}
+        </button>
+        <button
+          type="button"
+          onClick={stopPlay}
+          className="px-3 py-1 rounded bg-[#222836] hover:bg-[#2c3444] text-[#e8ecf4] flex items-center gap-1.5 cursor-pointer shrink-0"
+        >
+          <Square size={12} />
+          Stop
+        </button>
+
+        <input
+          type="range"
+          min={0}
+          max={Math.max(1, playLenMs)}
+          value={Math.min(playPosMs, Math.max(1, playLenMs))}
+          onMouseDown={() => {
+            seekDraggingRef.current = true;
+          }}
+          onMouseUp={() => {
+            seekDraggingRef.current = false;
+            if (audioElRef.current && playingTrackId !== null) {
+              audioElRef.current.currentTime = playPosMs / 1000;
+            }
+          }}
+          onChange={(e) => {
+            const v = Number(e.target.value);
+            setPlayPosMs(v);
+            if (!seekDraggingRef.current && audioElRef.current && playingTrackId !== null) {
+              audioElRef.current.currentTime = v / 1000;
+            }
+          }}
+          className="rcg-slider flex-1"
+        />
+
+        <span className="font-mono-num text-[12px] text-[#8b96a8] w-[96px] text-center shrink-0">
+          {fmtTime(playPosMs)} / {fmtTime(playLenMs)}
+        </span>
+        <span className="text-[12px] text-[#8b96a8] truncate max-w-[280px]">
+          {nowPlayingText}
+        </span>
+      </div>
+
+      {/* Cue Points Strip */}
+      <div className="px-4 py-1 shrink-0">
+        <CueCanvas
+          cues={selectedTrackCuePreview.cues}
+          total={selectedTrackCuePreview.total}
+          message={selectedTrackCuePreview.message}
+          fontSize={cfg.cue_font_size}
+          playheadSec={
+            playingTrackId !== null && selectedTracks.has(playingTrackId)
+              ? playPosMs / 1000
+              : null
+          }
+          onCueClick={(secs) => {
+            const firstId = Array.from(selectedTracks)[0];
+            const track = rows.find((r) => r.id === firstId);
+            if (track) playTrackAt(track, secs);
+          }}
+        />
+      </div>
+
+      {/* Progress Row */}
+      {progressState.active && (
+        <div className="px-4 py-1 flex items-center gap-3 shrink-0">
+          <div className="flex-1 h-2.5 bg-[#222836] rounded overflow-hidden border border-[#2a3140]">
+            <div
+              className="h-full bg-[#37d0e0] transition-all duration-75"
+              style={{
+                width: `${Math.min(
+                  100,
+                  Math.round((progressState.done / Math.max(1, progressState.total)) * 100)
+                )}%`,
+              }}
+            />
+          </div>
+          <span className="text-[12px] font-mono-num text-[#8b96a8] shrink-0">
+            {progressState.label} {progressState.done}/{progressState.total}
+            {progressState.detail ? ` - ${progressState.detail}` : ''}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              cancelFlagRef.current = true;
+              setStatus('Cancelling ...');
+            }}
+            className="px-3 py-1 rounded bg-[#222836] hover:bg-[#3a2a2e] text-[#ff8f8f] text-[12px] cursor-pointer shrink-0"
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+
+      {/* Status Bar */}
+      <footer className="px-4 pb-2 pt-0.5 text-[12px] text-[#8b96a8] truncate shrink-0">
+        {status}
+      </footer>
+
+      {/* Playlist Context Menu */}
+      {plContextMenu && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          style={{ left: plContextMenu.x, top: plContextMenu.y }}
+          className="fixed z-50 w-64 bg-[#222836] border border-[#2a3140] rounded shadow-xl py-1 text-[13px]"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              const lid = plContextMenu.lid;
+              setPlContextMenu(null);
+              handleFindDuplicates([lid]);
+            }}
+            className="w-full text-left px-3 py-1.5 hover:bg-[#37d0e0] hover:text-[#06232a] cursor-pointer"
+          >
+            Remove duplicates in this playlist...
+          </button>
+          <div className="my-1 h-px bg-[#2a3140]" />
+          <button
+            type="button"
+            onClick={() => {
+              togglePlTick(plContextMenu.lid);
+              setPlContextMenu(null);
+            }}
+            className="w-full text-left px-3 py-1.5 hover:bg-[#37d0e0] hover:text-[#06232a] cursor-pointer"
+          >
+            {plTicks.has(plContextMenu.lid) ? 'Untick this playlist' : 'Tick this playlist'}
+          </button>
+          <div className="my-1 h-px bg-[#2a3140]" />
+          <button
+            type="button"
+            onClick={() => {
+              const lid = plContextMenu.lid;
+              setPlContextMenu(null);
+              handleDeletePlaylists([lid]);
+            }}
+            className="w-full text-left px-3 py-1.5 hover:bg-[#37d0e0] hover:text-[#06232a] cursor-pointer"
+          >
+            Remove this playlist...
+          </button>
+          {plTicks.size > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setPlContextMenu(null);
+                handleDeletePlaylists(Array.from(plTicks));
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-[#37d0e0] hover:text-[#06232a] cursor-pointer"
+            >
+              Remove the {plTicks.size} ticked playlist(s)...
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Modals */}
+      {previewModal && (
+        <CuePreviewDialog
+          updates={previewModal.updates}
+          previews={previewModal.previews}
+          skipped={previewModal.skipped}
+          isPlayingTrackId={playingTrackId}
+          onPlayCue={async (tid, secs) => {
+            const t = rows.find((r) => r.id === tid);
+            if (!t) return false;
+            return await playTrackAt(t, secs);
+          }}
+          onStopPlay={stopPlay}
+          onApprove={(ids) => previewModal.resolve(ids)}
+          onCancel={() => previewModal.resolve(null)}
+        />
+      )}
+
+      {showSettings && (
+        <SettingsModal
+          onClose={() => setShowSettings(false)}
+          onBrowseDb={() => {
+            setShowSettings(false);
+            handleBrowseDb();
+          }}
+          onUsbUpdate={() => usbUpdateInputRef.current?.click()}
+          onNotify={(title, message, tone) => showAlert(title, message, tone)}
+          onSaved={(newCfg) => {
+            setCfg(newCfg);
+            if (newCfg.db_path) setDbPath(newCfg.db_path);
+            setModeKey(newCfg.mode || 'arrangement');
+            setPhraseBars(Number(newCfg.phrase_bars || 8));
+            setOverwrite(Boolean(newCfg.overwrite));
+            setStatus('Settings saved.');
+          }}
+        />
+      )}
+
+      {libraryPickerModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="w-full max-w-lg rounded-md bg-[#1a1f29] border border-[#2a3140] shadow-2xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-[#222836]">
+              <h2 className="text-[15px] font-semibold text-[#e8ecf4]">
+                {libraryPickerModal.title}
+              </h2>
+              <p className="text-[12px] text-[#8b96a8] mt-0.5">
+                {libraryPickerModal.subtitle}
+              </p>
+            </div>
+            <div className="max-h-[320px] overflow-y-auto divide-y divide-[#222836]">
+              {libraryPickerModal.items.map((item) => (
+                <button
+                  key={item.label}
+                  type="button"
+                  onClick={async () => {
+                    const pick = item.onPick;
+                    setLibraryPickerModal(null);
+                    await pick();
+                  }}
+                  className="w-full text-left px-5 py-2.5 hover:bg-[#222836] flex items-center justify-between gap-3 cursor-pointer"
+                >
+                  <span className="text-[13px] text-[#e8ecf4] truncate font-mono-num">
+                    {item.label}
+                  </span>
+                  <span className="text-[11px] text-[#8b96a8] shrink-0 font-mono-num">
+                    {item.detail}
+                  </span>
+                </button>
+              ))}
+            </div>
+            <div className="px-5 py-3 bg-[#161a23] border-t border-[#222836] flex justify-end">
+              <button
+                type="button"
+                onClick={() => setLibraryPickerModal(null)}
+                className="px-4 py-1.5 rounded text-[13px] font-medium bg-[#222836] hover:bg-[#2c3444] text-[#e8ecf4] cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingReconnect && (
+        <div className="fixed bottom-9 left-4 z-40 flex items-center gap-3 rounded border border-[#37d0e0]/50 bg-[#1a1f29] px-3.5 py-2 text-[12px] shadow-xl">
+          <span className="text-[#e8ecf4]">
+            Saved library ready:{' '}
+            <strong className="font-mono-num text-[#37d0e0]">
+              {pendingReconnect.displayPath}
+            </strong>
+          </span>
+          <button
+            type="button"
+            onClick={() => pendingReconnect.reconnect()}
+            className="rounded bg-[#37d0e0] hover:bg-[#1d9aa8] px-2.5 py-1 font-semibold text-[#06232a] cursor-pointer"
+          >
+            Reconnect
+          </button>
+          <button
+            type="button"
+            onClick={() => setPendingReconnect(null)}
+            className="text-[#8b96a8] hover:text-[#e8ecf4] cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      <ConfirmModal dialog={dialog} onClose={() => setDialog(null)} />
+      <OfflineIndicator />
+    </div>
+  );
+}

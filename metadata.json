@@ -1,0 +1,6 @@
+{
+  "name": "Rollin Cue Generator",
+  "description": "Automatic hot cues straight into your Denon Engine DJ library database with full audio structure analysis and cue preview.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

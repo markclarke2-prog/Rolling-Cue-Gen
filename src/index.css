@@ -1,0 +1,89 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --rcg-bg: #12151c;
+    --rcg-panel: #1a1f29;
+    --rcg-field: #222836;
+    --rcg-text: #e8ecf4;
+    --rcg-muted: #8b96a8;
+    --rcg-accent: #37d0e0;
+    --rcg-accent-dark: #1d9aa8;
+    --rcg-accent-text: #06232a;
+    --rcg-select: #2b4a55;
+    --rcg-stripe: #1e2430;
+    --rcg-border: #2a3140;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    background-color: var(--rcg-bg);
+    color: var(--rcg-text);
+    font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+}
+
+.font-mono-num {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom dark scrollbars matching the Engine DJ / Rollin Cue Generator dark theme */
+::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+
+::-webkit-scrollbar-track {
+  background: #12151c;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #222836;
+  border-radius: 4px;
+  border: 2px solid #12151c;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #2f384c;
+}
+
+/* Range slider matching ttk.Scale Player.Horizontal.TScale */
+input[type="range"].rcg-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 6px;
+  background: #2a3342;
+  border-radius: 3px;
+  outline: none;
+  cursor: pointer;
+}
+
+input[type="range"].rcg-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #37d0e0;
+  border: 2px solid #06232a;
+  cursor: pointer;
+  transition: transform 0.15s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+input[type="range"].rcg-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.15);
+}
+
+input[type="range"].rcg-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #37d0e0;
+  border: 2px solid #06232a;
+  cursor: pointer;
+}
