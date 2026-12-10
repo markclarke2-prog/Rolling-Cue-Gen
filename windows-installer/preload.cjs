@@ -14,4 +14,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
     }),
   readTrackAudio: (libraryRoot, trackPath) =>
     ipcRenderer.invoke('engine:readTrackAudio', { libraryRoot, trackPath }),
+  browseUpdateFolder: (defaultPath) =>
+    ipcRenderer.invoke('updater:browseFolder', defaultPath),
+  browseUpdateFile: (defaultPath) =>
+    ipcRenderer.invoke('updater:browseFile', defaultPath),
+  ensureDefaultUpdateFolder: () =>
+    ipcRenderer.invoke('updater:ensureDefaultFolder'),
+  createUpdateFolder: (targetPath) =>
+    ipcRenderer.invoke('updater:createFolder', targetPath),
+  findUpdateInFolder: (folderPath) =>
+    ipcRenderer.invoke('updater:findInFolder', folderPath),
+  runUpdateInstaller: (installerPath) =>
+    ipcRenderer.invoke('updater:runInstaller', installerPath),
 });

@@ -1,12 +1,33 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import {execSync} from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
+import {buildInstallerKitZip} from './scripts/installerZip';
 
 export default defineConfig(() => {
+  const rootPkgPath = path.resolve(__dirname, 'package.json');
+  const rootPkg = JSON.parse(fs.readFileSync(rootPkgPath, 'utf8'));
+  const appVersion = String(rootPkg.version || '1.7.2');
+
+  const syncInstallerVersion = () => {
+    const instPkgPath = path.resolve(__dirname, 'windows-installer/package.json');
+    if (fs.existsSync(instPkgPath)) {
+      const instPkg = JSON.parse(fs.readFileSync(instPkgPath, 'utf8'));
+      if (instPkg.version !== appVersion) {
+        instPkg.version = appVersion;
+        fs.writeFileSync(instPkgPath, JSON.stringify(instPkg, null, 2) + '\n');
+      }
+    }
+  };
+  syncInstallerVersion();
+
   return {
+    define: {
+      __APP_VERSION__: JSON.stringify(appVersion),
+    },
     plugins: [
       react(),
       tailwindcss(),
@@ -26,8 +47,8 @@ export default defineConfig(() => {
           short_name: 'Rollin Cue',
           description:
             'Automatic hot cues straight into your Denon Engine DJ library database with full audio structure analysis and cue preview.',
-          theme_color: '#12151c',
-          background_color: '#12151c',
+          theme_color: '#f4f6fa',
+          background_color: '#f4f6fa',
           display: 'standalone',
           start_url: '/',
           scope: '/',
@@ -54,6 +75,7 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,wasm}'],
+          globIgnores: ['**/installer-kit.zip', '**/assets/aistudio/**'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           runtimeCaching: [
             {
@@ -107,6 +129,42 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+        },
+      },
+      // Packages the standalone Windows .exe builder folder + built app into /installer-kit.zip
+      {
+        name: 'installer-kit-zip',
+        closeBundle(error?: Error): void {
+          if (error) {
+            return;
+          }
+          const distDir = path.resolve(__dirname, 'dist');
+          if (fs.existsSync(distDir)) {
+            const zipBuf = buildInstallerKitZip(__dirname, distDir);
+            fs.writeFileSync(path.join(distDir, 'installer-kit.zip'), zipBuf);
+          }
+        },
+        configureServer(server) {
+          server.middlewares.use('/installer-kit.zip', (_req, res, next) => {
+            try {
+              const distDir = path.resolve(__dirname, 'dist');
+              const zipPath = path.join(distDir, 'installer-kit.zip');
+              if (!fs.existsSync(path.join(distDir, 'index.html'))) {
+                execSync('npm run build', {cwd: __dirname, stdio: 'ignore'});
+              }
+              const zipBuf = fs.existsSync(zipPath)
+                ? fs.readFileSync(zipPath)
+                : buildInstallerKitZip(__dirname, distDir);
+              res.setHeader('Content-Type', 'application/zip');
+              res.setHeader(
+                'Content-Disposition',
+                'attachment; filename="Rollin-Cue-Generator-Installer.zip"'
+              );
+              res.end(zipBuf);
+            } catch (err) {
+              next(err);
+            }
+          });
         },
       },
     ],

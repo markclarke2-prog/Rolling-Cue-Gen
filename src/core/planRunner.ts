@@ -14,6 +14,7 @@ import {
 import * as autocue from './autocue';
 import * as energy from './energy';
 import { AppSettings } from './settingsStore';
+import { styleCues } from './styleLearner';
 
 export const MODES = [
   'arrangement',
@@ -55,6 +56,66 @@ export function keyName(value: number | null | undefined): string {
   return '';
 }
 
+export type CamelotMatchKind = 'exact' | 'harmonic' | 'relative';
+
+export function camelotRelation(
+  keyA: number | null | undefined,
+  keyB: number | null | undefined
+): CamelotMatchKind | null {
+  if (
+    keyA === null ||
+    keyA === undefined ||
+    keyB === null ||
+    keyB === undefined ||
+    Number.isNaN(Number(keyA)) ||
+    Number.isNaN(Number(keyB))
+  ) {
+    return null;
+  }
+  const a = Math.trunc(Number(keyA));
+  const b = Math.trunc(Number(keyB));
+  if (a < 0 || a >= 24 || b < 0 || b >= 24) return null;
+  if (a === b) return 'exact';
+
+  const numA = Math.floor(a / 2) + 1;
+  const letA = a % 2;
+  const numB = Math.floor(b / 2) + 1;
+  const letB = b % 2;
+
+  if (numA === numB && letA !== letB) return 'relative';
+  if (letA === letB) {
+    const diff = (numA - numB + 12) % 12;
+    if (diff === 1 || diff === 11) return 'harmonic';
+  }
+  return null;
+}
+
+export function trackEnergyRating(bands?: energy.BandCurves | null): number | null {
+  if (!bands || !bands.full.length) return null;
+  const n = bands.full.length;
+  const peak = Math.max(...bands.full);
+  if (peak <= 0) return null;
+  const normFull = bands.full.map((v) => v / peak);
+  const lowPeak = bands.low.length ? Math.max(...bands.low) : 0;
+  const highPeak = bands.high.length ? Math.max(...bands.high) : 0;
+  const normLow = lowPeak > 0 ? bands.low.map((v) => v / lowPeak) : [];
+  const normHigh = highPeak > 0 ? bands.high.map((v) => v / highPeak) : [];
+
+  let sum = 0;
+  let lowSum = 0;
+  let highSum = 0;
+  for (let i = 0; i < n; i++) {
+    sum += normFull[i];
+    if (normLow.length) lowSum += normLow[i];
+    if (normHigh.length) highSum += normHigh[i];
+  }
+  const avgFull = sum / n;
+  const avgLow = normLow.length ? lowSum / normLow.length : avgFull;
+  const avgHigh = normHigh.length ? highSum / normHigh.length : avgFull;
+  const score = avgFull * 0.45 + avgLow * 0.35 + avgHigh * 0.2;
+  return Math.max(1, Math.min(10, Math.round(score * 14)));
+}
+
 export function fmtTime(ms: number): string {
   if (!ms || ms < 0) return '0:00';
   const s = Math.floor(ms / 1000);
@@ -84,8 +145,8 @@ export type CuePreviewTuple = [string, number, [number, number, number, number],
 export function trackCuePreview(
   lib: EngineLibrary | null,
   track: TrackRow | null
-): { cues: CuePreviewTuple[]; length: number } {
-  if (!lib || !track) return { cues: [], length: 0.0 };
+): { cues: CuePreviewTuple[]; length: number; bars: (number | null)[] } {
+  if (!lib || !track) return { cues: [], length: 0.0, bars: [] };
   const pd = lib.performanceData(track.id);
   let sr = track.sample_rate || 44100.0;
   let length = 0.0;
@@ -104,26 +165,38 @@ export function trackCuePreview(
   if (!length && track.length) {
     length = track.length > 1e5 ? track.length / 1e7 : track.length;
   }
-  if (!pd || !pd.quickCues) return { cues: [], length };
+  if (!pd || !pd.quickCues) return { cues: [], length, bars: [] };
 
   try {
     const { cues } = decodeQuickCues(pd.quickCues);
-    const out: CuePreviewTuple[] = [];
+    const bt = beat ? autocue.beatTimes(beat) : [];
+    const stepB = bt.length > 1 ? bt[1][0] - bt[0][0] : 0;
+    const org = beat && stepB ? autocue.gridOrigin(beat) : 0;
+
+    const rawList: { tuple: CuePreviewTuple; bar: number | null }[] = [];
     for (const c of cues) {
       if (c.pos === undefined || c.pos === null || c.pos < 0) continue;
       const rgba: [number, number, number, number] =
         c.colour && c.colour.length === 4
           ? [c.colour[0], c.colour[1], c.colour[2], c.colour[3]]
           : [0xff, 0xea, 0xc5, 0x32];
-      out.push([c.label || '', c.pos / sr, rgba, 0]);
+      const barNum = stepB ? Math.round((c.pos - org) / (stepB * 4)) + 1 : null;
+      rawList.push({
+        tuple: [c.label || '', c.pos / sr, rgba, 0],
+        bar: barNum,
+      });
     }
-    out.sort((a, b) => a[1] - b[1]);
-    if (!length && out.length) {
-      length = out[out.length - 1][1];
+    rawList.sort((a, b) => a.tuple[1] - b.tuple[1]);
+    if (!length && rawList.length) {
+      length = rawList[rawList.length - 1].tuple[1];
     }
-    return { cues: out, length };
+    return {
+      cues: rawList.map((r) => r.tuple),
+      length,
+      bars: rawList.map((r) => r.bar),
+    };
   } catch {
-    return { cues: [], length };
+    return { cues: [], length, bars: [] };
   }
 }
 
@@ -253,21 +326,35 @@ export async function buildPlan(
       audioNote = 'beat grid only (audio could not be read)';
     }
 
-    const cues = autocue.generateCues(
-      beat,
-      mode,
-      phraseBars,
-      8,
-      0,
-      1,
-      samples,
-      mikOpts,
-      bands
+    const useLearnedStyle = Boolean(
+      cfg.use_style && cfg.learned_style && cfg.learned_style.pads && cfg.learned_style.pads.length
     );
+
+    const cues = useLearnedStyle
+      ? styleCues(beat, cfg.learned_style!, phraseBars, mikOpts.snap === 'beat' ? 'beat' : 'bar')
+      : autocue.generateCues(
+          beat,
+          mode,
+          phraseBars,
+          8,
+          0,
+          1,
+          samples,
+          mikOpts,
+          bands
+        );
+
+    if (useLearnedStyle) {
+      audioNote = `my style (${cfg.learned_style!.tracksUsed} track profile)`;
+    }
 
     if (progress) progress(idx + 1, total, title);
 
-    if (!cues.length) {
+    const activeCues = cues.filter(
+      (c) => c.pos !== undefined && c.pos !== null && c.pos >= 0 && !Number.isNaN(c.pos)
+    );
+
+    if (!activeCues.length) {
       report.push({
         trackId: tid,
         title,
@@ -279,7 +366,11 @@ export async function buildPlan(
     }
 
     const { main: oldMain, overridden } = decodeQuickCues(pd.quickCues);
-    let mc = autocue.mainCueFrom(beat, cues, (mikOpts.main_cue as 'first' | 'start') || 'first');
+    let mc = autocue.mainCueFrom(
+      beat,
+      activeCues,
+      (mikOpts.main_cue as 'first' | 'start') || 'first'
+    );
     if (mc < 0) mc = oldMain;
     const blob = encodeQuickCues(cues, mc, overridden);
     updates.set(tid, blob);
@@ -287,8 +378,8 @@ export async function buildPlan(
     const bt = autocue.beatTimes(beat);
     const stepB = bt.length > 1 ? bt[1][0] - bt[0][0] : 0;
     const org = stepB ? autocue.gridOrigin(beat) : 0;
-    const bars = cues.map((c) =>
-      stepB ? Math.round((c.pos - org) / (stepB * 4)) : null
+    const bars = activeCues.map((c) =>
+      stepB ? Math.round((c.pos - org) / (stepB * 4)) + 1 : null
     );
 
     previews.set(tid, {
@@ -298,7 +389,7 @@ export async function buildPlan(
       length: lengthS,
       cover,
       audio: audioNote,
-      cues: cues.map((c) => [
+      cues: activeCues.map((c) => [
         c.label || '',
         c.pos / sr,
         c.colour && c.colour.length === 4
@@ -311,8 +402,8 @@ export async function buildPlan(
     report.push({
       trackId: tid,
       title,
-      status: `queued ${cues.length} cues - ${audioNote}`,
-      cueCount: cues.length,
+      status: `queued ${activeCues.length} cues - ${audioNote}`,
+      cueCount: activeCues.length,
       existingCount: existingN,
     });
 

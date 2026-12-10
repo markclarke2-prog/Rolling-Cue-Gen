@@ -2,15 +2,21 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ChevronDown,
   ChevronRight,
+  Disc3,
   Download,
+  Folder,
   FolderOpen,
+  ListMusic,
   Music2,
   Pause,
   Play,
+  Sparkles,
   Square,
+  Trash2,
 } from 'lucide-react';
 import * as autocue from './core/autocue';
 import { createDemoLibrary } from './core/demoLibrary';
+import * as energy from './core/energy';
 import {
   EngineLibrary,
   PlaylistRow,
@@ -18,6 +24,7 @@ import {
 } from './core/engineLib';
 import { SUPPORTED_EXTS, addFilesToLibrary } from './core/libraryImport';
 import {
+  DirHandleWithPerm,
   FileHandleWithPerm,
   browseDesktopDb,
   clearSavedHandles,
@@ -25,32 +32,54 @@ import {
   grantAndLoadSavedLibrary,
   indexAudioHandles,
   isDesktopApp,
+  loadUpdateFolderHandle,
   locateFromFileList,
   readDesktopDb,
   readDesktopTrackAudio,
   saveLocatedHandles,
+  saveUpdateFolderHandle,
   scanDirectoryForEngineDbs,
   tryAutoReconnectBrowserDb,
-  DirHandleWithPerm,
 } from './core/libraryLocator';
 import {
   MODE_LABELS,
   MODES,
   PreviewPlanItem,
   buildPlan,
+  camelotRelation,
   existingCueCount,
   fmtTime,
   keyName,
   trackCuePreview,
+  trackEnergyRating,
 } from './core/planRunner';
 import {
   APP_NAME,
   APP_VERSION,
   AppSettings,
+  DEFAULTS,
+  LearnedStyleProfile,
   loadSettings,
   saveSettings,
 } from './core/settingsStore';
-import { checkUpdatesOnline, parseUpdateJson } from './core/updater';
+import { learnStyleFromLibrary } from './core/styleLearner';
+import {
+  DesktopUpdateCandidate,
+  FolderUpdateCandidate,
+  browseDesktopUpdateFile,
+  browseDesktopUpdateFolder,
+  buildUpdateFolderReadme,
+  candidateFromStandaloneFile,
+  checkUpdatesOnline,
+  createDesktopUpdateFolder,
+  ensureDesktopDefaultUpdateFolder,
+  findDesktopUpdatesInFolder,
+  isUpdatePackageFilename,
+  parseUpdateJson,
+  runDesktopUpdateInstaller,
+  scanDirectoryForUpdates,
+  scanFileListForUpdates,
+} from './core/updater';
 import { ConfirmModal, DialogState } from './components/ConfirmModal';
 import { CueCanvas } from './components/CueCanvas';
 import { CuePreviewDialog } from './components/CuePreviewDialog';
@@ -157,6 +186,8 @@ export default function App() {
     displayPath: string;
     reconnect: () => Promise<void>;
   } | null>(null);
+  const [showFolderUpdateModal, setShowFolderUpdateModal] = useState<boolean>(false);
+  const [savedBrowserUpdateName, setSavedBrowserUpdateName] = useState<string>('');
 
   // Hidden file inputs for universal browser compatibility
   const dbInputRef = useRef<HTMLInputElement | null>(null);
@@ -165,6 +196,8 @@ export default function App() {
   const addFolderInputRef = useRef<HTMLInputElement | null>(null);
   const attachAudioInputRef = useRef<HTMLInputElement | null>(null);
   const usbUpdateInputRef = useRef<HTMLInputElement | null>(null);
+  const usbUpdateFolderInputRef = useRef<HTMLInputElement | null>(null);
+  const [bandVersion, setBandVersion] = useState<number>(0);
 
   // Helper to show modal alerts/confirms
   const showAlert = useCallback(
@@ -207,7 +240,9 @@ export default function App() {
   }, []);
 
   const resolveAudioForTrack = useCallback(
-    async (track: TrackRow) => {
+    async (
+      track: TrackRow
+    ): Promise<{ blob: Blob; url: string; buffer?: AudioBuffer } | null> => {
       const existing = getAudioForTrack(track);
       if (existing) return existing;
 
@@ -262,6 +297,14 @@ export default function App() {
     [getAudioForTrack, lib]
   );
 
+  const expandAllParentPlaylists = useCallback((allPlaylists: PlaylistRow[]) => {
+    const parentIds = new Set<number>();
+    for (const p of allPlaylists) {
+      if (p.parent !== null) parentIds.add(p.parent);
+    }
+    setExpandedPl((prev) => new Set([...prev, ...parentIds]));
+  }, []);
+
   const refreshLibraryState = useCallback(
     (library: EngineLibrary, rememberPlaylistId?: number | null) => {
       const allTracks = library.tracks();
@@ -275,8 +318,10 @@ export default function App() {
         return next;
       });
 
+      // Always reveal all Engine DJ playlist folders so playlists are visible immediately
+      expandAllParentPlaylists(allPlaylists);
+
       if (rememberPlaylistId && allPlaylists.some((p) => p.id === rememberPlaylistId)) {
-        // Reveal parent chain if nested
         const byId = new Map(allPlaylists.map((p) => [p.id, p]));
         const toExpand = new Set<number>();
         let cur = byId.get(rememberPlaylistId);
@@ -289,7 +334,7 @@ export default function App() {
 
       return { allTracks, allPlaylists };
     },
-    []
+    [expandAllParentPlaylists]
   );
 
   const openLibraryBytes = useCallback(
@@ -335,15 +380,31 @@ export default function App() {
       const targetPl = opts?.rememberPlaylistId ?? cfg.last_playlist;
       const { allTracks, allPlaylists } = refreshLibraryState(opened, targetPl);
 
-      if (targetPl && allPlaylists.some((p) => p.id === targetPl)) {
-        const ids = opened.playlistTracks(targetPl);
-        const plName = allPlaylists.find((p) => p.id === targetPl)?.title || '';
-        setSelectedPlNode(`pl${targetPl}`);
-        setCurrentList(targetPl);
+      // Show Engine DJ playlists immediately on startup: remembered playlist -> first populated -> first playlist
+      const fallbackPl =
+        allPlaylists.find((p) => p.count > 0)?.id ??
+        allPlaylists[0]?.id ??
+        null;
+      const effectivePl =
+        targetPl && allPlaylists.some((p) => p.id === targetPl)
+          ? targetPl
+          : fallbackPl;
+
+      if (effectivePl !== null) {
+        const ids = opened.playlistTracks(effectivePl);
+        const plName = allPlaylists.find((p) => p.id === effectivePl)?.title || '';
+        setSelectedPlNode(`pl${effectivePl}`);
+        setCurrentList(effectivePl);
         setVisibleIds(new Set(ids));
         setTracksHeader(`${plName}  -  ${ids.length} track(s)`);
         if (ids.length) setSelectedTracks(new Set([ids[0]]));
         else setSelectedTracks(new Set());
+      } else if (allTracks.length > 0) {
+        setSelectedPlNode(null);
+        setCurrentList(null);
+        setVisibleIds(null);
+        setTracksHeader(`All Tracks  -  ${allTracks.length} track(s)`);
+        setSelectedTracks(new Set([allTracks[0].id]));
       } else {
         setSelectedPlNode(null);
         setCurrentList(null);
@@ -389,7 +450,7 @@ export default function App() {
         const targetLid =
           cfg.last_playlist && allPlaylists.some((p) => p.id === cfg.last_playlist)
             ? cfg.last_playlist
-            : 2; // Peak Hour Tech House
+            : (allPlaylists.find((p) => p.count > 0)?.id ?? 2);
         if (targetLid) {
           const ids = demoLib.playlistTracks(targetLid);
           const plName = allPlaylists.find((p) => p.id === targetLid)?.title || '';
@@ -397,7 +458,7 @@ export default function App() {
           setCurrentList(targetLid);
           setVisibleIds(new Set(ids));
           setTracksHeader(`${plName}  -  ${ids.length} track(s)`);
-          setExpandedPl(new Set([1]));
+          expandAllParentPlaylists(allPlaylists);
           if (ids.length) setSelectedTracks(new Set([ids[0]]));
         } else {
           setCurrentList(null);
@@ -414,7 +475,7 @@ export default function App() {
         setStatus(`Could not load library: ${e instanceof Error ? e.message : String(e)}`);
       }
     },
-    [cfg.last_playlist, refreshLibraryState]
+    [cfg.last_playlist, expandAllParentPlaylists, refreshLibraryState]
   );
 
   // Auto-locate Engine DJ database on startup
@@ -423,8 +484,21 @@ export default function App() {
     (async () => {
       const startupCfg = loadSettings();
 
-      // 1. Desktop Electron: open remembered DB or auto-scan Music / OneDrive / drives
+      // 1. Desktop Electron: ensure update folder + open remembered DB or auto-scan
       if (isDesktopApp()) {
+        ensureDesktopDefaultUpdateFolder()
+          .then((res) => {
+            if (res?.folderPath && !cancelled) {
+              const latest = loadSettings();
+              if (!latest.update_folder || latest.update_folder === DEFAULTS.update_folder) {
+                const updated = { ...latest, update_folder: res.folderPath };
+                saveSettings(updated);
+                setCfg(updated);
+              }
+            }
+          })
+          .catch(() => {});
+
         setStatus('Auto-locating Engine DJ library...');
         if (
           startupCfg.remember_db &&
@@ -477,7 +551,15 @@ export default function App() {
         return;
       }
 
-      // 2. Web Browser / PWA: try auto-reconnecting saved File System Access handle
+      // 2. Web Browser / PWA: load saved update folder name & try auto-reconnecting saved DB handle
+      loadUpdateFolderHandle()
+        .then((rec) => {
+          if (rec && !cancelled) {
+            setSavedBrowserUpdateName(rec.displayPath || rec.dirHandle?.name || '');
+          }
+        })
+        .catch(() => {});
+
       if (startupCfg.remember_db) {
         const reconn = await tryAutoReconnectBrowserDb();
         if (reconn.status === 'ready' && !cancelled) {
@@ -765,21 +847,71 @@ export default function App() {
       return {
         cues: [],
         total: 0,
+        bars: [] as (number | null)[],
+        bands: null as energy.BandCurves | null,
+        energyRating: null as number | null,
         message: 'Select a track to see its cue points',
       };
     }
     const tid = Array.from(selectedTracks)[0];
     const track = rows.find((r) => r.id === tid) || null;
-    const { cues, length } = trackCuePreview(lib, track);
+    const { cues, length, bars } = trackCuePreview(lib, track);
+    const cacheKey = track ? `track_${track.id}_${track.path}` : '';
+    const bands = cacheKey ? energy.bandsForTrack(cacheKey) || null : null;
+    const energyRating = trackEnergyRating(bands);
     if (!cues.length) {
       const pd = lib.performanceData(tid);
       const msg = existingCueCount(pd)
         ? 'Cues stored in a form this app does not read'
         : 'No cue points yet - press Generate cues';
-      return { cues: [], total: length, message: msg };
+      return {
+        cues: [],
+        total: length,
+        bars: [],
+        bands,
+        energyRating,
+        message: msg,
+      };
     }
-    return { cues, total: length, message: '' };
-  }, [lib, rows, selectedTracks, trackViewMap]);
+    return { cues, total: length, bars, bands, energyRating, message: '' };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lib, rows, selectedTracks, trackViewMap, bandVersion]);
+
+  const selectedTrackKey = useMemo(() => {
+    if (selectedTracks.size === 0) return null;
+    const tid = Array.from(selectedTracks)[0];
+    return rows.find((r) => r.id === tid)?.key ?? null;
+  }, [rows, selectedTracks]);
+
+  // Background audio band computation for RGB waveform preview & energy meter on selected track
+  useEffect(() => {
+    if (!lib || selectedTracks.size === 0) return;
+    const tid = Array.from(selectedTracks)[0];
+    const track = rows.find((r) => r.id === tid);
+    if (!track) return;
+    const cacheKey = `track_${track.id}_${track.path}`;
+    if (energy.bandsForTrack(cacheKey)) return;
+
+    let cancelled = false;
+    (async () => {
+      const src = await resolveAudioForTrack(track);
+      if (!src || cancelled) return;
+      try {
+        if (src.buffer) {
+          await energy.curveFromAudioBuffer(cacheKey, src.buffer);
+        } else if (src.blob) {
+          await energy.readBandsFromBlob(cacheKey, src.blob);
+        }
+        if (!cancelled) setBandVersion((v) => v + 1);
+      } catch {
+        // ignore audio decode error during passive preview
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [lib, rows, selectedTracks, resolveAudioForTrack]);
 
   // ------------------------------------------------------------- Playlist Tree
 
@@ -851,15 +983,15 @@ export default function App() {
             }}
             className={`flex items-center justify-between pr-2 py-1 text-[13px] cursor-pointer select-none transition-colors ${
               isSelected
-                ? 'bg-[#2b4a55] text-white'
-                : 'hover:bg-[#1e2430] text-[#e8ecf4]'
+                ? 'bg-[#e0f2fe] text-[#0c2432] font-medium'
+                : 'hover:bg-[#f1f5f9] text-[#141b26]'
             }`}
             style={{
               paddingLeft: `${8 + depth * 16}px`,
               fontSize: cfg.cue_font_size ? `${cfg.cue_font_size + 2}px` : undefined,
             }}
           >
-            <div className="flex items-center gap-1 min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 min-w-0 flex-1">
               {hasKids ? (
                 <button
                   type="button"
@@ -872,17 +1004,29 @@ export default function App() {
                       return next;
                     });
                   }}
-                  className="p-0.5 text-[#8b96a8] hover:text-[#e8ecf4] shrink-0 cursor-pointer"
+                  className="p-0.5 text-[#4b586e] hover:text-[#0891b2] shrink-0 cursor-pointer"
                 >
                   {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                 </button>
               ) : (
-                <span className="w-[17px] shrink-0" />
+                <span className="w-[15px] shrink-0" />
+              )}
+              {hasKids ? (
+                isExpanded ? (
+                  <FolderOpen size={13} className="text-[#0891b2] shrink-0" />
+                ) : (
+                  <Folder size={13} className="text-[#d97706] shrink-0" />
+                )
+              ) : (
+                <ListMusic
+                  size={13}
+                  className={isSelected ? 'text-[#0891b2] shrink-0' : 'text-[#64748b] shrink-0'}
+                />
               )}
               <span className="truncate">
                 {p.title}
                 {p.count > 0 && (
-                  <span className="text-[#8b96a8] ml-1.5 font-mono-num text-[11px]">
+                  <span className="text-[#4b586e] ml-1.5 font-mono-num text-[11px]">
                     ({p.count})
                   </span>
                 )}
@@ -897,7 +1041,7 @@ export default function App() {
               }}
               title="Tick playlist for batch actions"
               className={`ml-1.5 w-6 text-center font-mono-num text-[11px] shrink-0 cursor-pointer ${
-                isTicked ? 'text-[#37d0e0] font-bold' : 'text-[#8b96a8]/50 hover:text-[#8b96a8]'
+                isTicked ? 'text-[#0891b2] font-bold' : 'text-[#64748b]/60 hover:text-[#141b26]'
               }`}
             >
               {isTicked ? '[x]' : '[ ]'}
@@ -1767,18 +1911,547 @@ export default function App() {
     );
   };
 
-  const handleUsbUpdateFile = async (files: FileList | null) => {
-    if (!files || !files.length) return;
-    const f = files[0];
-    const text = await f.text();
-    const res = parseUpdateJson(text, f.name);
-    if (!res.ok) {
-      showAlert('Update from USB', res.error || 'Could not read update file.', 'warning');
+  const handleBrowseUpdateFolder = async (
+    currentPath: string
+  ): Promise<string | null> => {
+    if (isDesktopApp()) {
+      const picked = await browseDesktopUpdateFolder(currentPath || cfg.update_folder);
+      if (picked) {
+        persistConfig({ update_folder: picked });
+        setStatus(`Update folder path set to: ${picked}`);
+      }
+      return picked;
+    }
+
+    const inIframe = typeof window !== 'undefined' && window.self !== window.top;
+    const winAny = window as unknown as {
+      showDirectoryPicker?: (opts?: unknown) => Promise<DirHandleWithPerm>;
+    };
+    if (!inIframe && winAny.showDirectoryPicker) {
+      try {
+        const dirHandle = await winAny.showDirectoryPicker({
+          id: 'rollin-cue-updates',
+          mode: 'read',
+        });
+        await saveUpdateFolderHandle(dirHandle.name, dirHandle);
+        setSavedBrowserUpdateName(dirHandle.name);
+        persistConfig({ update_folder: dirHandle.name });
+        setStatus(`Update folder path set to: ${dirHandle.name}`);
+        return dirHandle.name;
+      } catch (e) {
+        if ((e as Error)?.name === 'AbortError') return null;
+      }
+    }
+
+    showAlert(
+      'Update folder path',
+      'Type or paste your update folder path in Settings, or click "Update from folder..." and choose your update folder or installer file directly.'
+    );
+    return null;
+  };
+
+  const handleCreateUpdateFolder = async (
+    currentPath: string
+  ): Promise<string | null> => {
+    if (isDesktopApp()) {
+      const trimmed = (currentPath || '').trim();
+      const isAbs = /^[a-zA-Z]:[\\/]|^\//.test(trimmed);
+      const res = await createDesktopUpdateFolder(isAbs ? trimmed : undefined);
+      if (!res?.folderPath) return null;
+      persistConfig({ update_folder: res.folderPath });
+      setStatus(`Update folder ready at: ${res.folderPath}`);
+      showAlert(
+        'Update folder ready',
+        `Update folder is ready with README.txt:\n\n${res.folderPath}\n\nDrop any setup .exe / .msi / .zip (or update.json + setup file) here.`,
+        'info'
+      );
+      return res.folderPath;
+    }
+
+    const inIframe = typeof window !== 'undefined' && window.self !== window.top;
+    const winAny = window as unknown as {
+      showDirectoryPicker?: (opts?: unknown) => Promise<DirHandleWithPerm>;
+    };
+    if (!inIframe && winAny.showDirectoryPicker) {
+      try {
+        const parentDir = await winAny.showDirectoryPicker({
+          id: 'rollin-cue-updates-create',
+          mode: 'readwrite',
+          startIn: 'desktop',
+        });
+        const folderName = 'Rollin Cue Generator Updates';
+        const subDir = (await parentDir.getDirectoryHandle(folderName, {
+          create: true,
+        })) as DirHandleWithPerm;
+
+        const readmeHandle = await subDir.getFileHandle('README.txt', {
+          create: true,
+        });
+        const rWritable = await readmeHandle.createWritable();
+        await rWritable.write(buildUpdateFolderReadme());
+        await rWritable.close();
+
+        const displayPath = `${parentDir.name}/${folderName}`;
+        await saveUpdateFolderHandle(displayPath, subDir);
+        setSavedBrowserUpdateName(displayPath);
+        persistConfig({ update_folder: displayPath });
+        setStatus(`Created update folder: ${displayPath}`);
+        showAlert(
+          'Update folder created',
+          `Created "${displayPath}" with README.txt.\n\nPlace your Rollin Cue Generator Setup .exe (or update.json) inside and choose "Update from folder..." to install.`,
+          'info'
+        );
+        return displayPath;
+      } catch (e) {
+        if ((e as Error)?.name === 'AbortError') return null;
+      }
+    }
+
+    const fallbackPath = (currentPath || '').trim() || DEFAULTS.update_folder;
+    persistConfig({ update_folder: fallbackPath });
+    setStatus(`Update folder path set to: ${fallbackPath}`);
+    showAlert(
+      'Update folder path',
+      `Configured path: ${fallbackPath}\n\nCreate that folder on your PC or USB drive, place your update .exe / .zip / update.json inside, then use "Update from a USB stick / folder...".`,
+      'info'
+    );
+    return fallbackPath;
+  };
+
+  const handleLearnMyStyle = async (): Promise<LearnedStyleProfile | null> => {
+    if (!lib) {
+      showAlert('Learn my style', 'Load your Engine DJ database first.', 'warning');
+      return null;
+    }
+
+    const res = learnStyleFromLibrary(lib);
+    if (!res.profile) {
+      showAlert(
+        'Learn my style',
+        `Could not find any tracks with 3 or more hand-set cues in the loaded database (${res.tracksScanned} track(s) scanned, ${res.skippedAutoCues} * auto-cue(s) skipped).\n\nAdd hot cues to at least one track in Engine DJ (or rename/keep cues without *) and click Learn my style... again.`,
+        'warning'
+      );
+      return null;
+    }
+
+    const summaryLines = res.profile.pads.map(
+      (p) =>
+        `  Pad ${p.pad + 1}: ${p.label}  ·  ${Math.round(p.frac * 100)}% in track  ·  ${p.colour} (${p.samples} track${p.samples === 1 ? '' : 's'})`
+    );
+    showAlert(
+      'Learned your style',
+      `Learned ${res.profile.pads.length} pad(s) from ${res.qualifyingTracks} hand-cued track(s)` +
+        (res.skippedAutoCues
+          ? ` (skipped ${res.skippedAutoCues} * program cue(s)).`
+          : '.') +
+        `\n\n${summaryLines.join('\n')}\n\n"Use my style" is now turned on — press Save to keep it.`,
+      'info'
+    );
+    setStatus(
+      `Learned ${res.profile.pads.length} pad style positions from ${res.qualifyingTracks} track(s).`
+    );
+    return res.profile;
+  };
+
+  const downloadBrowserUpdateInstaller = async (cand: FolderUpdateCandidate) => {
+    const file = cand.installerFile
+      ? cand.installerFile
+      : cand.installerHandle
+      ? await cand.installerHandle.getFile()
+      : null;
+    if (!file) return;
+    const url = URL.createObjectURL(file);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = cand.installerName || file.name;
+    a.click();
+    URL.revokeObjectURL(url);
+    setStatus(`Saved update file ${cand.installerName || file.name} from folder.`);
+  };
+
+  const presentBrowserUpdateCandidates = async (
+    candidates: FolderUpdateCandidate[],
+    sourceLabel: string
+  ) => {
+    if (candidates.length === 0) {
+      const tryAgain = await askConfirm(
+        'No update file found',
+        `No update file (.exe, .msi, .zip, or update.json) was found inside "${sourceLabel}".\n\nWould you like to choose another folder or select an update file directly?`,
+        { confirmLabel: 'Choose folder or file...' }
+      );
+      setStatus(`No update file found in "${sourceLabel}".`);
+      if (tryAgain) {
+        setShowFolderUpdateModal(true);
+      }
+      return;
+    }
+
+    const inspectOne = async (cand: FolderUpdateCandidate) => {
+      const { result: res } = cand;
+      if (!res.ok) {
+        showAlert('Update from folder', res.error || 'Could not read update file.', 'warning');
+        return;
+      }
+
+      const shaNote =
+        cand.sha256Match === true
+          ? 'SHA-256 verified'
+          : cand.sha256Match === false
+          ? 'WARNING: SHA-256 mismatch'
+          : cand.installerName
+          ? 'file ready'
+          : 'no setup .exe beside update.json';
+      const installerLine = cand.installerName
+        ? `\nFile: ${cand.installerName} (${shaNote})`
+        : '\nSetup .exe was not found in that folder.';
+
+      const versionLine =
+        res.version && res.version !== 'Setup file'
+          ? `Version ${res.version} (you have ${APP_VERSION}).` +
+            (res.newer === true
+              ? '\n\nThis version is newer.'
+              : res.newer === false
+              ? '\n\nThat is not newer than the version you have.'
+              : '')
+          : 'Update installer file found in folder.';
+
+      const msg =
+        `Folder: ${cand.folderLabel}\n` +
+        versionLine +
+        installerLine +
+        `${res.notes ? `\n\nNotes:\n${res.notes}` : ''}`;
+
+      if ((cand.installerFile || cand.installerHandle) && cand.sha256Match !== false) {
+        const go = await askConfirm(
+          'Update from folder',
+          `${msg}\n\nSave / run ${cand.installerName} now?`,
+          { confirmLabel: `Save & run ${cand.installerName}` }
+        );
+        if (go) await downloadBrowserUpdateInstaller(cand);
+      } else if (res.url && /^https?:\/\//i.test(res.url)) {
+        const go = await askConfirm(
+          'Update from folder',
+          `${msg}\n\nDownload update from:\n${res.url}`,
+          { confirmLabel: 'Download update' }
+        );
+        if (go) {
+          const a = document.createElement('a');
+          a.href = res.url;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.download = '';
+          a.click();
+          setStatus(`Started update download from ${res.url}`);
+        }
+      } else {
+        showAlert('Update from folder', msg, cand.sha256Match === false ? 'warning' : 'info');
+      }
+    };
+
+    if (candidates.length === 1) {
+      await inspectOne(candidates[0]);
+      return;
+    }
+
+    setLibraryPickerModal({
+      title: `Found ${candidates.length} update file(s)`,
+      subtitle: `Pick which update inside "${sourceLabel}" to open:`,
+      items: candidates.map((c) => ({
+        label: c.relativePath || `${c.folderLabel}/${c.installerName || 'update.json'}`,
+        detail: `${c.result.version || '?'}${c.installerName ? ` · ${c.installerName}` : ''}`,
+        onPick: () => inspectOne(c),
+      })),
+    });
+  };
+
+  const handlePresentDesktopUpdateCandidates = async (
+    candidates: DesktopUpdateCandidate[],
+    checkedFolder: string
+  ) => {
+    const inspectOne = async (cand: DesktopUpdateCandidate) => {
+      const { result: res } = cand;
+      if (!res.ok) {
+        showAlert('Update from folder', res.error || 'Could not read update.json.', 'warning');
+        return;
+      }
+      if (cand.sha256Match === false) {
+        showAlert(
+          'Update from folder',
+          `Found ${cand.localPath} (v${res.version}), but the SHA-256 checksum of ${cand.installerName} does not match update.json. Update aborted for safety.`,
+          'error'
+        );
+        return;
+      }
+
+      const shaNote =
+        cand.sha256Match === true
+          ? 'SHA-256 verified'
+          : cand.installerName
+          ? 'ready to run'
+          : 'no setup .exe beside update.json';
+      const installerLine = cand.installerPath
+        ? `\nFile: ${cand.installerName} (${shaNote})`
+        : '\nNo setup .exe / .msi / .zip found beside update.json.';
+      const versionLine =
+        res.version && res.version !== 'Setup file'
+          ? `Version ${res.version} (you have ${APP_VERSION}).` +
+            (res.newer === true
+              ? '\n\nThis version is newer.'
+              : res.newer === false
+              ? '\n\nThat is not newer than the version you have.'
+              : '')
+          : 'Update installer file found in folder.';
+
+      const msg =
+        `Location: ${cand.folderPath}\n` +
+        versionLine +
+        installerLine +
+        `${res.notes ? `\n\nWhat's new:\n${res.notes}` : ''}`;
+
+      if (cand.installerPath) {
+        const ok = await askConfirm(
+          'Update from folder',
+          `${msg}\n\nLaunch ${cand.installerName} now?`,
+          { confirmLabel: `Run ${cand.installerName}` }
+        );
+        if (ok) {
+          const launched = await runDesktopUpdateInstaller(cand.installerPath);
+          if (launched.launched) {
+            setStatus(`Launched installer: ${cand.installerName}`);
+          } else if (launched.error) {
+            setStatus(`Could not launch ${cand.installerName}: ${launched.error}`);
+            showAlert(
+              'Update from folder',
+              `Could not start ${cand.installerName}:\n${launched.error}`,
+              'warning'
+            );
+          } else {
+            setStatus(`Opened update package folder for ${cand.installerName}`);
+          }
+        }
+      } else {
+        showAlert('Update from folder', msg);
+      }
+    };
+
+    if (candidates.length === 1) {
+      await inspectOne(candidates[0]);
+      return;
+    }
+
+    setLibraryPickerModal({
+      title: `Found ${candidates.length} update(s)`,
+      subtitle: checkedFolder
+        ? `Updates located in ${checkedFolder}:`
+        : 'Pick which update package to inspect:',
+      items: candidates.map((c) => ({
+        label: c.localPath,
+        detail: `${c.result.version ? `v${c.result.version}` : 'Setup file'}${
+          c.installerName ? ` · ${c.installerName}` : ''
+        }`,
+        onPick: () => inspectOne(c),
+      })),
+    });
+  };
+
+  const handleDesktopBrowseAndScanFolder = async () => {
+    const latestCfg = loadSettings();
+    const chosen = await handleBrowseUpdateFolder(latestCfg.update_folder);
+    if (!chosen) return;
+    setStatus(`Scanning update folder: ${chosen} ...`);
+    const recheck = await findDesktopUpdatesInFolder(chosen);
+    if (recheck.candidates.length > 0) {
+      await handlePresentDesktopUpdateCandidates(recheck.candidates, chosen);
       return;
     }
     showAlert(
-      'Update from USB',
-      `Update file found: ${f.name}\n\nVersion ${res.version} (you have ${APP_VERSION}).${res.newer ? '\n\nThis version is newer.' : '\n\nThat is not newer than the version you have.'}${res.notes ? `\n\nWhat's new:\n${res.notes}` : ''}`
+      'No update file found',
+      `No setup file (.exe, .msi, .zip) or update.json was found inside "${chosen}".`,
+      'warning'
+    );
+    setStatus(`No update file found in "${chosen}".`);
+  };
+
+  const handleDesktopPickUpdateFile = async () => {
+    const latestCfg = loadSettings();
+    const cand = await browseDesktopUpdateFile(latestCfg.update_folder);
+    if (!cand) return;
+    if (cand.folderPath) {
+      persistConfig({ update_folder: cand.folderPath });
+    }
+    await handlePresentDesktopUpdateCandidates([cand], cand.folderPath);
+  };
+
+  const handleUpdateFromFolder = async (overrideFolderPath?: string) => {
+    const latestCfg = loadSettings();
+    const targetFolder = (overrideFolderPath || latestCfg.update_folder || '').trim();
+    if (overrideFolderPath && overrideFolderPath !== latestCfg.update_folder) {
+      persistConfig({ update_folder: targetFolder });
+    }
+
+    // 1. Desktop Electron: scan configured update_folder or USB drives / Downloads / Desktop
+    if (isDesktopApp()) {
+      setStatus(
+        targetFolder
+          ? `Checking update folder: ${targetFolder} ...`
+          : 'Scanning drives and Downloads/Desktop for updates...'
+      );
+      const { checkedFolder, candidates } = await findDesktopUpdatesInFolder(targetFolder);
+      if (candidates.length === 0) {
+        setStatus('No update file found yet - choose an update folder or file.');
+        setShowFolderUpdateModal(true);
+        return;
+      }
+
+      await handlePresentDesktopUpdateCandidates(candidates, checkedFolder);
+      return;
+    }
+
+    // 2. Web / PWA: open synchronous Update from folder dialog so pickers never lose user activation
+    setShowFolderUpdateModal(true);
+  };
+
+  const handleScanSavedBrowserFolder = async () => {
+    try {
+      const savedRec = await loadUpdateFolderHandle();
+      const savedDir = savedRec?.dirHandle;
+      if (!savedDir) {
+        showAlert(
+          'Update from folder',
+          'No saved browser folder handle yet. Click "Choose update folder..." or "Select update file..." to pick your update.',
+          'info'
+        );
+        return;
+      }
+      if (savedDir.queryPermission && savedDir.requestPermission) {
+        let perm = await savedDir.queryPermission({ mode: 'read' });
+        if (perm !== 'granted') {
+          perm = await savedDir.requestPermission({ mode: 'read' });
+        }
+        if (perm !== 'granted') {
+          showAlert(
+            'Update from folder',
+            'Folder read permission was not granted. Pick the folder or file directly instead.',
+            'warning'
+          );
+          return;
+        }
+      }
+      setStatus(`Scanning update folder "${savedDir.name}"...`);
+      const cands = await scanDirectoryForUpdates(savedDir);
+      await presentBrowserUpdateCandidates(cands, savedDir.name);
+    } catch (e) {
+      showAlert(
+        'Update from folder',
+        e instanceof Error ? e.message : String(e),
+        'warning'
+      );
+    }
+  };
+
+  const handleBrowserPickFolderSync = () => {
+    const inIframe = typeof window !== 'undefined' && window.self !== window.top;
+    const winAny = window as unknown as {
+      showDirectoryPicker?: (opts?: unknown) => Promise<DirHandleWithPerm>;
+    };
+    if (!inIframe && winAny.showDirectoryPicker) {
+      winAny
+        .showDirectoryPicker({ id: 'rollin-cue-updates', mode: 'read' })
+        .then(async (picked) => {
+          await saveUpdateFolderHandle(picked.name, picked);
+          setSavedBrowserUpdateName(picked.name);
+          persistConfig({ update_folder: picked.name });
+          setStatus(`Scanning update folder "${picked.name}"...`);
+          const cands = await scanDirectoryForUpdates(picked);
+          await presentBrowserUpdateCandidates(cands, picked.name);
+        })
+        .catch((e) => {
+          if ((e as Error)?.name === 'AbortError') return;
+          usbUpdateFolderInputRef.current?.click();
+        });
+      return;
+    }
+    // Synchronously trigger folder input so browser user gesture is preserved
+    usbUpdateFolderInputRef.current?.click();
+  };
+
+  const handleUsbUpdateFolderFiles = async (files: FileList | null) => {
+    if (!files || !files.length) return;
+    const firstRel = files[0].webkitRelativePath || '';
+    const rootName = firstRel.split('/')[0] || 'Selected folder';
+    persistConfig({ update_folder: rootName });
+    const cands = await scanFileListForUpdates(files);
+    await presentBrowserUpdateCandidates(cands, rootName);
+  };
+
+  const handleUsbUpdateFile = async (files: FileList | null) => {
+    if (!files || !files.length) return;
+    const arr = Array.from(files);
+    if (arr.length > 1) {
+      const cands = await scanFileListForUpdates(files);
+      await presentBrowserUpdateCandidates(cands, cfg.update_folder || 'Selected files');
+      return;
+    }
+
+    const f = arr[0];
+    const low = f.name.toLowerCase();
+
+    if (low.endsWith('.json')) {
+      const text = await f.text();
+      const res = parseUpdateJson(text, f.name);
+      if (!res.ok) {
+        showAlert('Update from folder', res.error || 'Could not read update file.', 'warning');
+        return;
+      }
+
+      // If we also have a saved update folder handle, check if the matching installer sits beside it
+      try {
+        const savedRec = await loadUpdateFolderHandle();
+        if (savedRec?.dirHandle) {
+          const perm = savedRec.dirHandle.queryPermission
+            ? await savedRec.dirHandle.queryPermission({ mode: 'read' })
+            : 'granted';
+          if (perm === 'granted') {
+            const cands = await scanDirectoryForUpdates(savedRec.dirHandle, 2);
+            const matched = cands.find(
+              (c) =>
+                c.installerHandle &&
+                (!res.version || !c.result.version || c.result.version === res.version)
+            );
+            if (matched) {
+              await presentBrowserUpdateCandidates([matched], savedRec.dirHandle.name);
+              return;
+            }
+          }
+        }
+      } catch {
+        // ignore handle lookup failure
+      }
+
+      await presentBrowserUpdateCandidates(
+        [
+          {
+            relativePath: f.name,
+            folderLabel: cfg.update_folder || 'Selected file',
+            result: res,
+            installerName: '',
+          },
+        ],
+        f.name
+      );
+      return;
+    }
+
+    if (isUpdatePackageFilename(f.name)) {
+      const cand = candidateFromStandaloneFile(f, cfg.update_folder || 'Selected file', f.name);
+      await presentBrowserUpdateCandidates([cand], f.name);
+      return;
+    }
+
+    showAlert(
+      'Update from folder',
+      `"${f.name}" is not a supported update package.\n\nChoose a setup .exe, .msi, .zip, or update.json file.`,
+      'warning'
     );
   };
 
@@ -1789,7 +2462,7 @@ export default function App() {
       : modeKey;
 
   return (
-    <div className="h-screen w-screen bg-[#12151c] text-[#e8ecf4] flex flex-col overflow-hidden select-none">
+    <div className="h-screen w-screen bg-[#f4f6fa] text-[#141b26] flex flex-col overflow-hidden select-none">
       {/* Hidden native inputs */}
       <input
         ref={dbInputRef}
@@ -1872,54 +2545,80 @@ export default function App() {
       <input
         ref={usbUpdateInputRef}
         type="file"
-        accept=".json"
+        accept=".exe,.msi,.zip,.json"
+        multiple
         className="hidden"
         onChange={(e) => {
           handleUsbUpdateFile(e.target.files);
           e.target.value = '';
         }}
       />
+      <input
+        ref={usbUpdateFolderInputRef}
+        type="file"
+        multiple
+        webkitdirectory=""
+        className="hidden"
+        onChange={(e) => {
+          handleUsbUpdateFolderFiles(e.target.files);
+          e.target.value = '';
+        }}
+      />
+
+      {/* Top Spectrum Hairline Accent */}
+      <div className="h-[2px] w-full bg-gradient-to-r from-[#0891b2] via-[#059669] to-[#7c3aed] shrink-0" />
 
       {/* Header */}
-      <header className="px-4 pt-3 pb-1 flex items-baseline justify-between shrink-0">
-        <div className="flex items-baseline gap-3 min-w-0">
-          <h1 className="text-[18px] font-semibold tracking-tight text-[#e8ecf4] whitespace-nowrap">
-            {APP_NAME}
-          </h1>
-          <span className="text-[12px] text-[#8b96a8] truncate">
-            hot cues straight into your Engine DJ library
-          </span>
+      <header className="px-4 pt-2.5 pb-1 flex items-center justify-between shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-7 h-7 rounded-md bg-[#ffffff] border border-[#0891b2]/35 flex items-center justify-center shrink-0 shadow-2xs">
+            <Disc3 size={16} className="text-[#0891b2]" />
+          </div>
+          <div className="flex items-baseline gap-2.5 min-w-0">
+            <h1 className="text-[17px] font-bold tracking-tight text-[#141b26] whitespace-nowrap">
+              {APP_NAME}
+            </h1>
+            <span className="text-[12px] text-[#4b586e] truncate">
+              hot cues straight into your Engine DJ library
+            </span>
+          </div>
         </div>
         <div className="flex items-center gap-3 shrink-0">
           <PWAInstallButton />
-          <div className="text-[12px] text-[#8b96a8] font-mono-num shrink-0">
+          <div className="text-[12px] text-[#4b586e] font-mono-num shrink-0">
             v{APP_VERSION}
           </div>
         </div>
       </header>
 
       {/* Top Database Bar */}
-      <div className="px-4 py-1.5 flex flex-wrap items-center gap-2 shrink-0 text-[13px]">
-        <label className="text-[#e8ecf4] whitespace-nowrap shrink-0">
+      <div className="mx-4 mt-1 px-3 py-1.5 rounded-md bg-[#ffffff] border border-[#d6deea] flex flex-wrap items-center gap-2 shrink-0 text-[13px] shadow-2xs">
+        <label className="text-[#141b26] whitespace-nowrap shrink-0 flex items-center gap-1.5 font-medium">
+          <span
+            title={lib?.isDemo ? 'Built-in Demo Library' : 'Connected Engine DJ Library'}
+            className={`inline-block w-2 h-2 rounded-full ${
+              lib?.isDemo ? 'bg-[#d97706]' : 'bg-[#059669]'
+            }`}
+          />
           Engine DJ database:
         </label>
         <input
           type="text"
           value={dbPath}
           onChange={(e) => setDbPath(e.target.value)}
-          className="flex-1 min-w-[200px] bg-[#222836] border border-[#2a3140] rounded px-2.5 py-1 text-[13px] text-[#e8ecf4] focus:outline-none focus:border-[#37d0e0]"
+          className="flex-1 min-w-[200px] bg-[#f8fafc] border border-[#cbd5e1] rounded px-2.5 py-1 text-[13px] text-[#141b26] focus:outline-none focus:border-[#0891b2]"
         />
         <button
           type="button"
           onClick={handleBrowseDb}
-          className="px-3 py-1 rounded bg-[#222836] hover:bg-[#2c3444] text-[#e8ecf4] cursor-pointer whitespace-nowrap shrink-0"
+          className="px-3 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer whitespace-nowrap shrink-0 transition-colors"
         >
           Browse...
         </button>
         <button
           type="button"
           onClick={handleLoadAction}
-          className="px-3.5 py-1 rounded bg-[#37d0e0] hover:bg-[#1d9aa8] text-[#06232a] font-semibold cursor-pointer whitespace-nowrap shrink-0"
+          className="px-3.5 py-1 rounded bg-[#0891b2] hover:bg-[#0e7490] text-white font-semibold cursor-pointer whitespace-nowrap shrink-0 transition-colors"
         >
           Load
         </button>
@@ -1927,14 +2626,14 @@ export default function App() {
           type="button"
           onClick={handleFindMyLibrary}
           title="Auto-locate your Engine DJ database (Engine Library/Database2/m.db)"
-          className="px-3 py-1 rounded bg-[#222836] hover:bg-[#2c3444] text-[#e8ecf4] cursor-pointer whitespace-nowrap shrink-0"
+          className="px-3 py-1 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] border border-[#7dd3fc] text-[#0c4a6e] font-medium cursor-pointer whitespace-nowrap shrink-0 transition-colors"
         >
           Find my library
         </button>
         <button
           type="button"
           onClick={() => setShowSettings(true)}
-          className="px-3 py-1 rounded bg-[#222836] hover:bg-[#2c3444] text-[#e8ecf4] cursor-pointer whitespace-nowrap shrink-0"
+          className="px-3 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer whitespace-nowrap shrink-0 transition-colors"
         >
           Settings...
         </button>
@@ -1945,14 +2644,14 @@ export default function App() {
               e.stopPropagation();
               setShowUpdateMenu((v) => !v);
             }}
-            className="px-3 py-1 rounded bg-[#222836] hover:bg-[#2c3444] text-[#e8ecf4] cursor-pointer whitespace-nowrap"
+            className="px-3 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer whitespace-nowrap transition-colors"
           >
             Update ▾
           </button>
           {showUpdateMenu && (
             <div
               onClick={(e) => e.stopPropagation()}
-              className="absolute right-0 top-full mt-1 w-64 bg-[#222836] border border-[#2a3140] rounded shadow-xl py-1 z-40 text-[13px]"
+              className="absolute right-0 top-full mt-1 w-64 bg-[#ffffff] border border-[#d6deea] text-[#141b26] rounded shadow-lg py-1 z-40 text-[13px]"
             >
               <button
                 type="button"
@@ -1960,7 +2659,7 @@ export default function App() {
                   setShowUpdateMenu(false);
                   handleCheckUpdatesOnline();
                 }}
-                className="w-full text-left px-3 py-1.5 hover:bg-[#37d0e0] hover:text-[#06232a] cursor-pointer"
+                className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] hover:text-[#0c4a6e] cursor-pointer"
               >
                 Check for updates online...
               </button>
@@ -1968,20 +2667,20 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   setShowUpdateMenu(false);
-                  usbUpdateInputRef.current?.click();
+                  handleUpdateFromFolder();
                 }}
-                className="w-full text-left px-3 py-1.5 hover:bg-[#37d0e0] hover:text-[#06232a] cursor-pointer"
+                className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] hover:text-[#0c4a6e] cursor-pointer"
               >
                 Update from a USB stick / folder...
               </button>
-              <div className="my-1 h-px bg-[#2a3140]" />
+              <div className="my-1 h-px bg-[#e2e8f0]" />
               <button
                 type="button"
                 onClick={() => {
                   setShowUpdateMenu(false);
                   handleExportDb();
                 }}
-                className="w-full text-left px-3 py-1.5 hover:bg-[#37d0e0] hover:text-[#06232a] flex items-center gap-2 cursor-pointer"
+                className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] hover:text-[#0c4a6e] flex items-center gap-2 cursor-pointer"
               >
                 <Download size={13} />
                 Save / Export m.db...
@@ -1992,14 +2691,14 @@ export default function App() {
                   setShowUpdateMenu(false);
                   loadDemoLibrary();
                 }}
-                className="w-full text-left px-3 py-1.5 hover:bg-[#37d0e0] hover:text-[#06232a] cursor-pointer"
+                className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] hover:text-[#0c4a6e] cursor-pointer"
               >
                 Load built-in demo library
               </button>
               {lib && lib.backups.length > 0 && (
                 <>
-                  <div className="my-1 h-px bg-[#2a3140]" />
-                  <div className="px-3 py-1 text-[11px] text-[#8b96a8]">
+                  <div className="my-1 h-px bg-[#e2e8f0]" />
+                  <div className="px-3 py-1 text-[11px] text-[#4b586e]">
                     Session backups ({lib.backups.length})
                   </div>
                   {lib.backups.slice(0, 3).map((b, idx) => (
@@ -2010,7 +2709,7 @@ export default function App() {
                         setShowUpdateMenu(false);
                         handleDownloadBackup(idx);
                       }}
-                      className="w-full text-left px-3 py-1 text-[12px] hover:bg-[#37d0e0] hover:text-[#06232a] truncate cursor-pointer"
+                      className="w-full text-left px-3 py-1 text-[12px] hover:bg-[#e0f2fe] hover:text-[#0c4a6e] truncate cursor-pointer"
                     >
                       Save {b.filename}
                     </button>
@@ -2023,14 +2722,14 @@ export default function App() {
       </div>
 
       {/* Options Row */}
-      <div className="px-4 py-1 flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 shrink-0 text-[13px]">
+      <div className="px-4 py-1.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 shrink-0 text-[13px]">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
           <div className="flex items-center gap-2">
-            <label className="text-[#e8ecf4] whitespace-nowrap">Mode:</label>
+            <label className="text-[#4b586e] whitespace-nowrap">Mode:</label>
             <select
               value={currentModeLabel}
               onChange={(e) => handleModeChange(e.target.value)}
-              className="bg-[#222836] border border-[#2a3140] rounded px-2.5 py-1 text-[13px] text-[#e8ecf4] focus:outline-none focus:border-[#37d0e0]"
+              className="bg-[#ffffff] border border-[#cbd5e1] rounded px-2.5 py-1 text-[13px] text-[#141b26] focus:outline-none focus:border-[#0891b2]"
             >
               {MODE_LABELS.map((lbl) => (
                 <option key={lbl} value={lbl}>
@@ -2040,8 +2739,19 @@ export default function App() {
             </select>
           </div>
 
+          {cfg.use_style && cfg.learned_style?.pads?.length && (
+            <button
+              type="button"
+              onClick={() => setShowSettings(true)}
+              className="text-[12px] font-medium text-[#0891b2] hover:underline whitespace-nowrap cursor-pointer"
+              title="Using learned cue style — click to inspect or turn off in Settings"
+            >
+              Using my style ({cfg.learned_style.pads.length} pads)
+            </button>
+          )}
+
           <div className="flex items-center gap-2">
-            <label className="text-[#e8ecf4] whitespace-nowrap">
+            <label className="text-[#4b586e] whitespace-nowrap">
               Phrase length (bars):
             </label>
             <input
@@ -2054,11 +2764,11 @@ export default function App() {
                 setPhraseBars(v);
                 persistConfig({ phrase_bars: v });
               }}
-              className="w-14 bg-[#222836] border border-[#2a3140] rounded px-2 py-1 text-[#e8ecf4] font-mono-num"
+              className="w-14 bg-[#ffffff] border border-[#cbd5e1] rounded px-2 py-1 text-[#141b26] font-mono-num focus:outline-none focus:border-[#0891b2]"
             />
           </div>
 
-          <label className="flex items-center gap-1.5 cursor-pointer whitespace-nowrap">
+          <label className="flex items-center gap-1.5 cursor-pointer whitespace-nowrap text-[#141b26]">
             <input
               type="checkbox"
               checked={overwrite}
@@ -2066,36 +2776,36 @@ export default function App() {
                 setOverwrite(e.target.checked);
                 persistConfig({ overwrite: e.target.checked });
               }}
-              className="accent-[#37d0e0]"
+              className="accent-[#0891b2]"
             />
             <span>Overwrite existing cues</span>
           </label>
 
           <div className="flex items-center gap-2">
-            <label className="text-[#e8ecf4] whitespace-nowrap">Filter:</label>
+            <label className="text-[#4b586e] whitespace-nowrap">Filter:</label>
             <input
               type="text"
               value={filterText}
               onChange={(e) => setFilterText(e.target.value)}
               placeholder="Title or artist..."
-              className="w-40 bg-[#222836] border border-[#2a3140] rounded px-2.5 py-1 text-[13px] text-[#e8ecf4] focus:outline-none focus:border-[#37d0e0]"
+              className="w-40 bg-[#ffffff] border border-[#cbd5e1] rounded px-2.5 py-1 text-[13px] text-[#141b26] focus:outline-none focus:border-[#0891b2]"
             />
           </div>
         </div>
 
-        <label className="flex items-center gap-1.5 cursor-pointer whitespace-nowrap text-[13px]">
+        <label className="flex items-center gap-1.5 cursor-pointer whitespace-nowrap text-[13px] text-[#141b26]">
           <input
             type="checkbox"
             checked={fullScreen}
             onChange={toggleFullScreen}
-            className="accent-[#37d0e0]"
+            className="accent-[#0891b2]"
           />
           <span>Full screen</span>
         </label>
       </div>
 
       <div className="px-4 pb-1.5 flex items-center justify-between text-[12px] shrink-0">
-        <label className="flex items-center gap-1.5 cursor-pointer text-[#e8ecf4]">
+        <label className="flex items-center gap-1.5 cursor-pointer text-[#141b26]">
           <input
             type="checkbox"
             checked={flatImport}
@@ -2103,7 +2813,7 @@ export default function App() {
               setFlatImport(e.target.checked);
               persistConfig({ flat_import: e.target.checked });
             }}
-            className="accent-[#37d0e0]"
+            className="accent-[#0891b2]"
           />
           <span>Add folder: this folder only (no subfolders)</span>
         </label>
@@ -2113,7 +2823,7 @@ export default function App() {
             <button
               type="button"
               onClick={handleExportDb}
-              className="text-[#37d0e0] hover:underline flex items-center gap-1 cursor-pointer"
+              className="text-[#059669] hover:underline font-medium flex items-center gap-1 cursor-pointer"
             >
               <Download size={12} />
               Save / Export updated m.db
@@ -2122,7 +2832,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => attachAudioInputRef.current?.click()}
-            className="text-[#8b96a8] hover:text-[#e8ecf4] flex items-center gap-1 cursor-pointer"
+            className="text-[#4b586e] hover:text-[#0891b2] flex items-center gap-1 cursor-pointer transition-colors"
             title="Attach local audio files matching tracks in an external m.db for Web Audio analysis and playback"
           >
             <Music2 size={12} />
@@ -2140,10 +2850,10 @@ export default function App() {
         >
           <div className="flex items-center justify-between pb-1 gap-1">
             <div className="flex items-center gap-2 min-w-0">
-              <span className="text-[11px] font-semibold tracking-wider text-[#8b96a8] whitespace-nowrap">
+              <span className="text-[11px] font-semibold tracking-wider text-[#0891b2] whitespace-nowrap">
                 PLAYLISTS
               </span>
-              <span className="text-[11px] text-[#8b96a8] truncate">
+              <span className="text-[11px] text-[#4b586e] truncate">
                 {plTicks.size > 0 ? `${plTicks.size} ticked` : 'Ctrl+click to tick'}
               </span>
             </div>
@@ -2151,21 +2861,21 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setPlTicks(new Set())}
-                className="px-2 py-0.5 rounded bg-[#222836] hover:bg-[#2c3444] text-[#e8ecf4] cursor-pointer"
+                className="px-2 py-0.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
               >
                 None
               </button>
               <button
                 type="button"
                 onClick={() => setPlTicks(new Set(playlists.map((p) => p.id)))}
-                className="px-2 py-0.5 rounded bg-[#222836] hover:bg-[#2c3444] text-[#e8ecf4] cursor-pointer"
+                className="px-2 py-0.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
               >
                 All
               </button>
               <button
                 type="button"
                 onClick={() => handleFindDuplicates()}
-                className="px-2 py-0.5 rounded bg-[#222836] hover:bg-[#2c3444] text-[#e8ecf4] cursor-pointer"
+                className="px-2 py-0.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
               >
                 Duplicates
               </button>
@@ -2180,10 +2890,10 @@ export default function App() {
                 handleDeletePlaylists();
               }
             }}
-            className="flex-1 min-h-0 bg-[#1a1f29] border border-[#2a3140] rounded overflow-y-auto focus:outline-none focus:border-[#37d0e0]"
+            className="flex-1 min-h-0 bg-[#ffffff] border border-[#d6deea] rounded-md overflow-y-auto focus:outline-none focus:border-[#0891b2] shadow-2xs"
           >
             {playlists.length === 0 ? (
-              <div className="p-4 text-[12px] text-[#8b96a8]">No playlists found.</div>
+              <div className="p-4 text-[12px] text-[#4b586e]">No playlists found.</div>
             ) : (
               <>
                 {renderPlaylistNodes(null, 0)}
@@ -2192,8 +2902,8 @@ export default function App() {
                     onClick={() => selectPlaylistNode('pl-none')}
                     className={`flex items-center justify-between px-3 py-1 text-[13px] cursor-pointer ${
                       selectedPlNode === 'pl-none'
-                        ? 'bg-[#2b4a55] text-white'
-                        : 'hover:bg-[#1e2430] text-[#8b96a8]'
+                        ? 'bg-[#e0f2fe] text-[#0c2432] font-medium'
+                        : 'hover:bg-[#f1f5f9] text-[#4b586e]'
                     }`}
                   >
                     <span className="truncate">
@@ -2214,29 +2924,36 @@ export default function App() {
           className="w-2.5 cursor-col-resize flex items-center justify-center group shrink-0"
           title="Drag to resize panes"
         >
-          <div className="w-px h-10 bg-[#2a3140] group-hover:bg-[#37d0e0] transition-colors" />
+          <div className="w-px h-10 bg-[#cbd5e1] group-hover:bg-[#0891b2] transition-colors" />
         </div>
 
         {/* Right: Tracks */}
         <div className="flex-1 min-w-0 flex flex-col h-full overflow-hidden">
           <div className="flex items-center justify-between pb-1">
-            <span className="text-[11px] font-semibold tracking-wider text-[#8b96a8] truncate">
+            <span className="text-[11px] font-semibold tracking-wider text-[#4b586e] truncate">
               {tracksHeader}
             </span>
-            {visibleIds !== null && (
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedPlNode(null);
-                  setCurrentList(null);
-                  setVisibleIds(null);
-                  setTracksHeader(`All Tracks  -  ${rows.length} track(s)`);
-                }}
-                className="text-[11px] text-[#37d0e0] hover:underline cursor-pointer whitespace-nowrap ml-2"
-              >
-                Show entire library ({rows.length})
-              </button>
-            )}
+            <div className="flex items-center gap-3 shrink-0">
+              {selectedTrackKey !== null && (
+                <span className="text-[11px] text-[#64748b] hidden sm:inline">
+                  Camelot matches highlighted ({keyName(selectedTrackKey)})
+                </span>
+              )}
+              {visibleIds !== null && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedPlNode(null);
+                    setCurrentList(null);
+                    setVisibleIds(null);
+                    setTracksHeader(`All Tracks  -  ${rows.length} track(s)`);
+                  }}
+                  className="text-[11px] text-[#0891b2] hover:underline cursor-pointer whitespace-nowrap font-medium"
+                >
+                  Show entire library ({rows.length})
+                </button>
+              )}
+            </div>
           </div>
 
           <div
@@ -2245,6 +2962,15 @@ export default function App() {
               if (e.key === ' ') {
                 e.preventDefault();
                 togglePlay();
+              } else if (e.key >= '1' && e.key <= '8') {
+                const padIdx = parseInt(e.key, 10) - 1;
+                if (padIdx < selectedTrackCuePreview.cues.length) {
+                  e.preventDefault();
+                  const firstId = Array.from(selectedTracks)[0];
+                  const track = rows.find((r) => r.id === firstId);
+                  const [, secs] = selectedTrackCuePreview.cues[padIdx];
+                  if (track) playTrackAt(track, secs);
+                }
               } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
                 if (!visibleTracks.length) return;
                 e.preventDefault();
@@ -2263,10 +2989,10 @@ export default function App() {
                 }
               }
             }}
-            className="flex-1 min-h-0 bg-[#1a1f29] border border-[#2a3140] rounded flex flex-col overflow-hidden focus:outline-none focus:border-[#37d0e0]"
+            className="flex-1 min-h-0 bg-[#ffffff] border border-[#d6deea] rounded-md flex flex-col overflow-hidden focus:outline-none focus:border-[#0891b2] shadow-2xs"
           >
             {/* Headings */}
-            <div className="grid grid-cols-[46px_1.4fr_1fr_64px_52px_50px_180px] bg-[#222836] text-[#8b96a8] text-[12px] font-semibold border-b border-[#2a3140] px-2 py-1.5 shrink-0">
+            <div className="grid grid-cols-[46px_1.4fr_1fr_64px_52px_50px_180px] bg-[#eef2f7] text-[#4b586e] text-[12px] font-semibold border-b border-[#d6deea] px-2 py-1.5 shrink-0">
               <div>ID</div>
               <div>Title</div>
               <div>Artist</div>
@@ -2277,9 +3003,9 @@ export default function App() {
             </div>
 
             {/* Rows */}
-            <div className="flex-1 overflow-y-auto divide-y divide-[#222836]/40">
+            <div className="flex-1 overflow-y-auto divide-y divide-[#e2e8f0]">
               {visibleTracks.length === 0 ? (
-                <div className="p-6 text-[13px] text-[#8b96a8]">
+                <div className="p-6 text-[13px] text-[#4b586e]">
                   {visibleIds !== null && visibleIds.size === 0
                     ? 'Pick a playlist on the left to list its tracks.'
                     : 'No tracks match the filter.'}
@@ -2292,6 +3018,28 @@ export default function App() {
                   const cueCol = view?.cueCount ?? (dbCueCnt > 0 ? dbCueCnt : '');
                   const statusCol = view?.status || '';
                   const bpmVal = t.bpmAnalyzed ? Math.round(t.bpmAnalyzed * 10) / 10 : '';
+                  const keyLabel = keyName(t.key);
+                  const rel =
+                    !isSelected && selectedTrackKey !== null
+                      ? camelotRelation(selectedTrackKey, t.key)
+                      : null;
+                  const keyColorClass = isSelected
+                    ? 'text-[#0c4a6e] font-semibold'
+                    : rel === 'exact'
+                    ? 'text-[#059669] font-bold'
+                    : rel === 'harmonic'
+                    ? 'text-[#0891b2] font-semibold'
+                    : rel === 'relative'
+                    ? 'text-[#7c3aed] font-semibold'
+                    : 'text-[#4b586e]';
+                  const statusColorClass = statusCol.startsWith('queued')
+                    ? 'text-[#059669]'
+                    : statusCol.startsWith('skipped')
+                    ? 'text-[#b45309]'
+                    : statusCol
+                    ? 'text-[#dc2626]'
+                    : 'text-[#4b586e]';
+
                   return (
                     <div
                       key={t.id}
@@ -2299,22 +3047,37 @@ export default function App() {
                       onDoubleClick={() => playTrackAt(t)}
                       className={`grid grid-cols-[46px_1.4fr_1fr_64px_52px_50px_180px] items-center px-2 py-1 text-[13px] cursor-pointer transition-colors ${
                         isSelected
-                          ? 'bg-[#2b4a55] text-white'
+                          ? 'bg-[#e0f2fe] text-[#0c2432] font-medium'
                           : idx % 2 === 1
-                          ? 'bg-[#1e2430]/50 hover:bg-[#1e2430]'
-                          : 'hover:bg-[#1e2430]'
+                          ? 'bg-[#f8fafc] hover:bg-[#f1f5f9] text-[#141b26]'
+                          : 'hover:bg-[#f1f5f9] text-[#141b26]'
                       }`}
                       style={{ fontSize: listFontSize }}
                     >
-                      <div className="font-mono-num text-[#8b96a8] text-[12px]">{t.id}</div>
+                      <div className="font-mono-num text-[#64748b] text-[12px]">{t.id}</div>
                       <div className="truncate pr-2 font-medium">{t.title}</div>
-                      <div className="truncate pr-2 text-[#e8ecf4]/85">{t.artist}</div>
+                      <div className="truncate pr-2 text-[#4b586e]">{t.artist}</div>
                       <div className="text-right pr-2 font-mono-num">{bpmVal}</div>
-                      <div className="text-center font-mono-num text-[#37d0e0]">
-                        {keyName(t.key)}
+                      <div
+                        className={`text-center font-mono-num ${keyColorClass}`}
+                        title={
+                          rel && keyLabel
+                            ? `Camelot ${rel} match with ${keyName(selectedTrackKey)}`
+                            : undefined
+                        }
+                      >
+                        {keyLabel}
                       </div>
-                      <div className="text-center font-mono-num">{cueCol}</div>
-                      <div className="truncate text-[12px] text-[#8b96a8]">{statusCol}</div>
+                      <div
+                        className={`text-center font-mono-num ${
+                          Number(cueCol) > 0 ? 'text-[#059669] font-semibold' : 'text-[#64748b]'
+                        }`}
+                      >
+                        {cueCol}
+                      </div>
+                      <div className={`truncate text-[12px] ${statusColorClass}`}>
+                        {statusCol}
+                      </div>
                     </div>
                   );
                 })
@@ -2330,44 +3093,44 @@ export default function App() {
           <button
             type="button"
             onClick={selectAll}
-            className="px-2.5 py-1 rounded bg-[#222836] hover:bg-[#2c3444] cursor-pointer"
+            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
           >
             Select all
           </button>
           <button
             type="button"
             onClick={selectNone}
-            className="px-2.5 py-1 rounded bg-[#222836] hover:bg-[#2c3444] cursor-pointer"
+            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
           >
             Select none
           </button>
           <button
             type="button"
             onClick={selectWithoutCues}
-            className="px-2.5 py-1 rounded bg-[#222836] hover:bg-[#2c3444] cursor-pointer"
+            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
           >
             Without cues
           </button>
           <button
             type="button"
             onClick={selectWholePlaylist}
-            className="px-2.5 py-1 rounded bg-[#222836] hover:bg-[#2c3444] cursor-pointer"
+            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
           >
             Whole playlist
           </button>
           <button
             type="button"
             onClick={() => addFilesInputRef.current?.click()}
-            className="px-2.5 py-1 rounded bg-[#222836] hover:bg-[#2c3444] cursor-pointer ml-1"
+            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer ml-1"
           >
             Add files...
           </button>
           <button
             type="button"
             onClick={() => addFolderInputRef.current?.click()}
-            className="px-2.5 py-1 rounded bg-[#222836] hover:bg-[#2c3444] flex items-center gap-1 cursor-pointer"
+            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] flex items-center gap-1 cursor-pointer"
           >
-            <FolderOpen size={13} />
+            <FolderOpen size={13} className="text-[#0891b2]" />
             Add folder...
           </button>
         </div>
@@ -2376,34 +3139,40 @@ export default function App() {
           <button
             type="button"
             onClick={() => handleDeletePlaylists()}
-            className="px-2.5 py-1 rounded bg-[#222836] hover:bg-[#2c3444] cursor-pointer"
+            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
           >
             Remove playlists...
           </button>
           <button
             type="button"
             onClick={handleDeleteTracks}
-            className="px-2.5 py-1 rounded bg-[#222836] hover:bg-[#3a2a2e] text-[#ff8f8f] cursor-pointer"
+            className="px-2.5 py-1 rounded bg-[#fee2e2] hover:bg-[#fecaca] border border-[#fca5a5] text-[#b91c1c] flex items-center gap-1 cursor-pointer"
           >
+            <Trash2 size={13} />
             Delete selected...
           </button>
           <button
             type="button"
             disabled={busy}
             onClick={handleGenerate}
-            className="px-4 py-1.5 rounded bg-[#37d0e0] hover:bg-[#1d9aa8] disabled:bg-[#2c3444] disabled:text-[#8b96a8] text-[#06232a] font-semibold cursor-pointer"
+            className="px-4 py-1.5 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:bg-[#cbd5e1] disabled:text-[#64748b] text-white font-semibold flex items-center gap-1.5 cursor-pointer shadow-xs transition-colors"
           >
+            <Sparkles size={14} />
             Generate cues
           </button>
         </div>
       </div>
 
       {/* Preview Player Bar */}
-      <div className="px-4 py-1 flex items-center gap-2.5 shrink-0 text-[13px]">
+      <div className="mx-4 px-3 py-1.5 rounded-md bg-[#ffffff] border border-[#d6deea] flex items-center gap-2.5 shrink-0 text-[13px] shadow-2xs">
         <button
           type="button"
           onClick={togglePlay}
-          className="px-3 py-1 rounded bg-[#37d0e0] hover:bg-[#1d9aa8] text-[#06232a] font-semibold flex items-center gap-1.5 cursor-pointer w-[84px] justify-center shrink-0"
+          className={`px-3 py-1 rounded font-semibold flex items-center gap-1.5 cursor-pointer w-[84px] justify-center shrink-0 transition-colors ${
+            isPlaying
+              ? 'bg-[#059669] hover:bg-[#047857] text-white'
+              : 'bg-[#0891b2] hover:bg-[#0e7490] text-white'
+          }`}
         >
           {isPlaying ? <Pause size={13} /> : <Play size={13} />}
           {isPlaying ? 'Pause' : 'Play'}
@@ -2411,7 +3180,7 @@ export default function App() {
         <button
           type="button"
           onClick={stopPlay}
-          className="px-3 py-1 rounded bg-[#222836] hover:bg-[#2c3444] text-[#e8ecf4] flex items-center gap-1.5 cursor-pointer shrink-0"
+          className="px-3 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] flex items-center gap-1.5 cursor-pointer shrink-0"
         >
           <Square size={12} />
           Stop
@@ -2441,19 +3210,22 @@ export default function App() {
           className="rcg-slider flex-1"
         />
 
-        <span className="font-mono-num text-[12px] text-[#8b96a8] w-[96px] text-center shrink-0">
+        <span className="font-mono-num text-[12px] text-[#4b586e] w-[96px] text-center shrink-0">
           {fmtTime(playPosMs)} / {fmtTime(playLenMs)}
         </span>
-        <span className="text-[12px] text-[#8b96a8] truncate max-w-[280px]">
+        <span className="text-[12px] text-[#4b586e] truncate max-w-[280px]">
           {nowPlayingText}
         </span>
       </div>
 
       {/* Cue Points Strip */}
-      <div className="px-4 py-1 shrink-0">
+      <div className="px-4 py-1.5 shrink-0">
         <CueCanvas
           cues={selectedTrackCuePreview.cues}
           total={selectedTrackCuePreview.total}
+          bars={selectedTrackCuePreview.bars}
+          bands={selectedTrackCuePreview.bands}
+          energyRating={selectedTrackCuePreview.energyRating}
           message={selectedTrackCuePreview.message}
           fontSize={cfg.cue_font_size}
           playheadSec={
@@ -2466,15 +3238,20 @@ export default function App() {
             const track = rows.find((r) => r.id === firstId);
             if (track) playTrackAt(track, secs);
           }}
+          onSeek={(secs) => {
+            const firstId = Array.from(selectedTracks)[0];
+            const track = rows.find((r) => r.id === firstId);
+            if (track) playTrackAt(track, secs);
+          }}
         />
       </div>
 
       {/* Progress Row */}
       {progressState.active && (
         <div className="px-4 py-1 flex items-center gap-3 shrink-0">
-          <div className="flex-1 h-2.5 bg-[#222836] rounded overflow-hidden border border-[#2a3140]">
+          <div className="flex-1 h-2.5 bg-[#e2e8f0] rounded overflow-hidden border border-[#cbd5e1]">
             <div
-              className="h-full bg-[#37d0e0] transition-all duration-75"
+              className="h-full bg-[#0891b2] transition-all duration-75"
               style={{
                 width: `${Math.min(
                   100,
@@ -2483,7 +3260,7 @@ export default function App() {
               }}
             />
           </div>
-          <span className="text-[12px] font-mono-num text-[#8b96a8] shrink-0">
+          <span className="text-[12px] font-mono-num text-[#4b586e] shrink-0">
             {progressState.label} {progressState.done}/{progressState.total}
             {progressState.detail ? ` - ${progressState.detail}` : ''}
           </span>
@@ -2493,7 +3270,7 @@ export default function App() {
               cancelFlagRef.current = true;
               setStatus('Cancelling ...');
             }}
-            className="px-3 py-1 rounded bg-[#222836] hover:bg-[#3a2a2e] text-[#ff8f8f] text-[12px] cursor-pointer shrink-0"
+            className="px-3 py-1 rounded bg-[#fee2e2] hover:bg-[#fecaca] border border-[#fca5a5] text-[#b91c1c] text-[12px] cursor-pointer shrink-0"
           >
             Cancel
           </button>
@@ -2501,7 +3278,7 @@ export default function App() {
       )}
 
       {/* Status Bar */}
-      <footer className="px-4 pb-2 pt-0.5 text-[12px] text-[#8b96a8] truncate shrink-0">
+      <footer className="px-4 pb-2 pt-0.5 text-[12px] text-[#4b586e] truncate shrink-0">
         {status}
       </footer>
 
@@ -2510,7 +3287,7 @@ export default function App() {
         <div
           onClick={(e) => e.stopPropagation()}
           style={{ left: plContextMenu.x, top: plContextMenu.y }}
-          className="fixed z-50 w-64 bg-[#222836] border border-[#2a3140] rounded shadow-xl py-1 text-[13px]"
+          className="fixed z-50 w-64 bg-[#ffffff] border border-[#d6deea] text-[#141b26] rounded shadow-lg py-1 text-[13px]"
         >
           <button
             type="button"
@@ -2519,22 +3296,22 @@ export default function App() {
               setPlContextMenu(null);
               handleFindDuplicates([lid]);
             }}
-            className="w-full text-left px-3 py-1.5 hover:bg-[#37d0e0] hover:text-[#06232a] cursor-pointer"
+            className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] hover:text-[#0c4a6e] cursor-pointer"
           >
             Remove duplicates in this playlist...
           </button>
-          <div className="my-1 h-px bg-[#2a3140]" />
+          <div className="my-1 h-px bg-[#e2e8f0]" />
           <button
             type="button"
             onClick={() => {
               togglePlTick(plContextMenu.lid);
               setPlContextMenu(null);
             }}
-            className="w-full text-left px-3 py-1.5 hover:bg-[#37d0e0] hover:text-[#06232a] cursor-pointer"
+            className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] hover:text-[#0c4a6e] cursor-pointer"
           >
             {plTicks.has(plContextMenu.lid) ? 'Untick this playlist' : 'Tick this playlist'}
           </button>
-          <div className="my-1 h-px bg-[#2a3140]" />
+          <div className="my-1 h-px bg-[#e2e8f0]" />
           <button
             type="button"
             onClick={() => {
@@ -2542,7 +3319,7 @@ export default function App() {
               setPlContextMenu(null);
               handleDeletePlaylists([lid]);
             }}
-            className="w-full text-left px-3 py-1.5 hover:bg-[#37d0e0] hover:text-[#06232a] cursor-pointer"
+            className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] hover:text-[#0c4a6e] cursor-pointer"
           >
             Remove this playlist...
           </button>
@@ -2553,7 +3330,7 @@ export default function App() {
                 setPlContextMenu(null);
                 handleDeletePlaylists(Array.from(plTicks));
               }}
-              className="w-full text-left px-3 py-1.5 hover:bg-[#37d0e0] hover:text-[#06232a] cursor-pointer"
+              className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] hover:text-[#0c4a6e] cursor-pointer"
             >
               Remove the {plTicks.size} ticked playlist(s)...
             </button>
@@ -2586,7 +3363,10 @@ export default function App() {
             setShowSettings(false);
             handleBrowseDb();
           }}
-          onUsbUpdate={() => usbUpdateInputRef.current?.click()}
+          onBrowseUpdateFolder={handleBrowseUpdateFolder}
+          onCreateUpdateFolder={handleCreateUpdateFolder}
+          onLearnStyle={handleLearnMyStyle}
+          onUsbUpdate={handleUpdateFromFolder}
           onNotify={(title, message, tone) => showAlert(title, message, tone)}
           onSaved={(newCfg) => {
             setCfg(newCfg);
@@ -2594,23 +3374,27 @@ export default function App() {
             setModeKey(newCfg.mode || 'arrangement');
             setPhraseBars(Number(newCfg.phrase_bars || 8));
             setOverwrite(Boolean(newCfg.overwrite));
-            setStatus('Settings saved.');
+            setStatus(
+              newCfg.use_style && newCfg.learned_style?.pads?.length
+                ? `Settings saved (Use my style active: ${newCfg.learned_style.pads.length} pads).`
+                : 'Settings saved.'
+            );
           }}
         />
       )}
 
       {libraryPickerModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <div className="w-full max-w-lg rounded-md bg-[#1a1f29] border border-[#2a3140] shadow-2xl overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-[#222836]">
-              <h2 className="text-[15px] font-semibold text-[#e8ecf4]">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 backdrop-blur-[1px] p-4">
+          <div className="w-full max-w-lg rounded-md bg-[#ffffff] border border-[#d6deea] shadow-xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-[#e2e8f0]">
+              <h2 className="text-[15px] font-semibold text-[#141b26]">
                 {libraryPickerModal.title}
               </h2>
-              <p className="text-[12px] text-[#8b96a8] mt-0.5">
+              <p className="text-[12px] text-[#4b586e] mt-0.5">
                 {libraryPickerModal.subtitle}
               </p>
             </div>
-            <div className="max-h-[320px] overflow-y-auto divide-y divide-[#222836]">
+            <div className="max-h-[320px] overflow-y-auto divide-y divide-[#e2e8f0]">
               {libraryPickerModal.items.map((item) => (
                 <button
                   key={item.label}
@@ -2620,22 +3404,22 @@ export default function App() {
                     setLibraryPickerModal(null);
                     await pick();
                   }}
-                  className="w-full text-left px-5 py-2.5 hover:bg-[#222836] flex items-center justify-between gap-3 cursor-pointer"
+                  className="w-full text-left px-5 py-2.5 hover:bg-[#e0f2fe] flex items-center justify-between gap-3 cursor-pointer"
                 >
-                  <span className="text-[13px] text-[#e8ecf4] truncate font-mono-num">
+                  <span className="text-[13px] text-[#141b26] truncate font-mono-num">
                     {item.label}
                   </span>
-                  <span className="text-[11px] text-[#8b96a8] shrink-0 font-mono-num">
+                  <span className="text-[11px] text-[#4b586e] shrink-0 font-mono-num">
                     {item.detail}
                   </span>
                 </button>
               ))}
             </div>
-            <div className="px-5 py-3 bg-[#161a23] border-t border-[#222836] flex justify-end">
+            <div className="px-5 py-3 bg-[#f4f6fa] border-t border-[#e2e8f0] flex justify-end">
               <button
                 type="button"
                 onClick={() => setLibraryPickerModal(null)}
-                className="px-4 py-1.5 rounded text-[13px] font-medium bg-[#222836] hover:bg-[#2c3444] text-[#e8ecf4] cursor-pointer"
+                className="px-4 py-1.5 rounded text-[13px] font-medium bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
               >
                 Cancel
               </button>
@@ -2645,27 +3429,125 @@ export default function App() {
       )}
 
       {pendingReconnect && (
-        <div className="fixed bottom-9 left-4 z-40 flex items-center gap-3 rounded border border-[#37d0e0]/50 bg-[#1a1f29] px-3.5 py-2 text-[12px] shadow-xl">
-          <span className="text-[#e8ecf4]">
+        <div className="fixed bottom-9 left-4 z-40 flex items-center gap-3 rounded border border-[#0891b2]/50 bg-[#ffffff] px-3.5 py-2 text-[12px] shadow-md">
+          <span className="text-[#141b26]">
             Saved library ready:{' '}
-            <strong className="font-mono-num text-[#37d0e0]">
+            <strong className="font-mono-num text-[#0891b2]">
               {pendingReconnect.displayPath}
             </strong>
           </span>
           <button
             type="button"
             onClick={() => pendingReconnect.reconnect()}
-            className="rounded bg-[#37d0e0] hover:bg-[#1d9aa8] px-2.5 py-1 font-semibold text-[#06232a] cursor-pointer"
+            className="rounded bg-[#0891b2] hover:bg-[#0e7490] px-2.5 py-1 font-semibold text-white cursor-pointer"
           >
             Reconnect
           </button>
           <button
             type="button"
             onClick={() => setPendingReconnect(null)}
-            className="text-[#8b96a8] hover:text-[#e8ecf4] cursor-pointer"
+            className="text-[#4b586e] hover:text-[#141b26] cursor-pointer"
           >
             Dismiss
           </button>
+        </div>
+      )}
+
+      {showFolderUpdateModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 backdrop-blur-[1px] p-4">
+          <div className="w-full max-w-lg rounded-lg bg-[#ffffff] border border-[#d6deea] shadow-xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-[#e2e8f0] flex items-center justify-between">
+              <div>
+                <h2 className="text-[15px] font-semibold text-[#141b26]">
+                  Update from folder or file
+                </h2>
+                <p className="text-[12px] text-[#4b586e] mt-0.5">
+                  Install from an update folder, USB stick, or an update file (.exe, .msi, .zip, or update.json).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowFolderUpdateModal(false)}
+                className="text-[#4b586e] hover:text-[#141b26] text-sm px-2 py-1 cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="px-5 py-4 space-y-3 text-[13px] text-[#141b26]">
+              <div className="rounded bg-[#f8fafc] border border-[#d6deea] px-3 py-2 text-[12px] text-[#4b586e]">
+                <div>
+                  Configured path:{' '}
+                  <span className="font-mono-num text-[#141b26] font-medium">
+                    {cfg.update_folder || DEFAULTS.update_folder}
+                  </span>
+                </div>
+                {!isDesktopApp() && savedBrowserUpdateName && (
+                  <div className="mt-1">
+                    Saved browser folder:{' '}
+                    <span className="font-mono-num text-[#0891b2] font-medium">
+                      {savedBrowserUpdateName}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-col gap-2">
+                {!isDesktopApp() && savedBrowserUpdateName && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setShowFolderUpdateModal(false);
+                      await handleScanSavedBrowserFolder();
+                    }}
+                    className="w-full text-left px-3.5 py-2.5 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] border border-[#7dd3fc] text-[#0c4a6e] font-semibold cursor-pointer transition-colors"
+                  >
+                    Scan saved folder ({savedBrowserUpdateName})
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowFolderUpdateModal(false);
+                    if (isDesktopApp()) {
+                      handleDesktopBrowseAndScanFolder();
+                    } else {
+                      handleBrowserPickFolderSync();
+                    }
+                  }}
+                  className="w-full text-left px-3.5 py-2.5 rounded bg-[#0891b2] hover:bg-[#0e7490] text-white font-semibold cursor-pointer transition-colors"
+                >
+                  Choose update folder...
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowFolderUpdateModal(false);
+                    if (isDesktopApp()) {
+                      handleDesktopPickUpdateFile();
+                    } else {
+                      usbUpdateInputRef.current?.click();
+                    }
+                  }}
+                  className="w-full text-left px-3.5 py-2.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] font-medium cursor-pointer transition-colors"
+                >
+                  Select update file in folder (.exe, .msi, .zip, update.json)...
+                </button>
+              </div>
+            </div>
+
+            <div className="px-5 py-3 bg-[#f4f6fa] border-t border-[#e2e8f0] flex justify-end">
+              <button
+                type="button"
+                onClick={() => setShowFolderUpdateModal(false)}
+                className="px-4 py-1.5 rounded text-[13px] font-medium bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

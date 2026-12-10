@@ -1,7 +1,7 @@
 {
   "name": "rollin-cue-generator-desktop",
   "productName": "Rollin Cue Generator",
-  "version": "1.7.1",
+  "version": "1.8.1",
   "description": "Engine DJ 5.x Hot-Cue Generator & Library Tool",
   "author": "Rollin Cue Generator",
   "main": "main.cjs",
@@ -9,7 +9,7 @@
   "scripts": {
     "prepare-dist": "node prepare-dist.cjs",
     "start": "node prepare-dist.cjs && electron .",
-    "build:exe": "node prepare-dist.cjs && electron-builder --win nsis",
+    "build:exe": "node prepare-dist.cjs && electron-builder --win nsis && node post-build.cjs",
     "build:portable": "node prepare-dist.cjs && electron-builder --win portable"
   },
   "devDependencies": {

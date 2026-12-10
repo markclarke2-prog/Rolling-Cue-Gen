@@ -25,6 +25,7 @@ export interface DemoTrackSpec {
   bars: number;
   rootHz: number;
   hasPreCues: boolean;
+  hasHandCues?: boolean;
   path: string;
 }
 
@@ -93,6 +94,7 @@ export const DEMO_TRACKS: DemoTrackSpec[] = [
     bars: 128,
     rootHz: 51.91,
     hasPreCues: false,
+    hasHandCues: true,
     path: 'Music/Progressive/Afterhours Telemetry.wav',
   },
   {
@@ -385,6 +387,18 @@ export async function createDemoLibrary(): Promise<{
         { label: 'MIX-OUT START', pos: Math.round((t.bars - 16) * barSamples), colour: new Uint8Array(GROUP_COLOURS.purple) },
       ];
       quickCuesBlob = encodeQuickCues(preCues, 0, 0);
+    } else if (t.hasHandCues) {
+      const handCues = [
+        { label: 'Cue 1', pos: 0, colour: new Uint8Array([0xff, 0xea, 0xc5, 0x32]) },
+        { label: 'Cue 2', pos: Math.round(0.05 * lengthSamples), colour: new Uint8Array([0xff, 0xea, 0x8f, 0x32]) },
+        { label: 'Cue 3', pos: Math.round(0.11 * lengthSamples), colour: new Uint8Array([0xff, 0xb8, 0x55, 0xbf]) },
+        { label: 'Cue 4', pos: Math.round(0.16 * lengthSamples), colour: new Uint8Array([0xff, 0xba, 0x2a, 0x41]) },
+        { label: 'Cue 5', pos: Math.round(0.22 * lengthSamples), colour: new Uint8Array([0xff, 0x86, 0xc6, 0x4b]) },
+        { label: 'Cue 6', pos: Math.round(0.29 * lengthSamples), colour: new Uint8Array([0xff, 0x20, 0xc6, 0x7c]) },
+        { label: 'Cue 7', pos: Math.round(0.33 * lengthSamples), colour: new Uint8Array([0xff, 0x00, 0xa8, 0xb1]) },
+        { label: 'Cue 8', pos: Math.round(0.39 * lengthSamples), colour: new Uint8Array([0xff, 0x15, 0x8e, 0xe2]) },
+      ];
+      quickCuesBlob = encodeQuickCues(handCues, 0, 0);
     } else {
       quickCuesBlob = encodeQuickCues(emptyCues(), -1.0, 0);
     }

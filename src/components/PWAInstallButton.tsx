@@ -1,66 +1,276 @@
 import React, { useState } from 'react';
-import { Download, WifiOff } from 'lucide-react';
+import {
+  CheckCircle2,
+  Download,
+  ExternalLink,
+  FolderOutput,
+  MonitorDown,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import {
+  downloadInstallerZip,
+  placeInstallerFolderOnDesktop,
+} from '../core/installerExport';
+import { isDesktopApp } from '../core/libraryLocator';
+import { APP_VERSION } from '../core/settingsStore';
 import { useOnlineStatus, usePWAInstall } from '../hooks/usePWAInstall';
 
 export const PWAInstallButton: React.FC = () => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
-  const [showIOSGuide, setShowIOSGuide] = useState(false);
+  const [open, setOpen] = useState(false);
+  const [busyMsg, setBusyMsg] = useState<string | null>(null);
+  const [doneMsg, setDoneMsg] = useState<string | null>(null);
+  const [errMsg, setErrMsg] = useState<string | null>(null);
 
-  if (isInstalled) {
+  // Already running inside the installed Windows .exe Electron desktop app
+  if (isDesktopApp()) {
     return null;
   }
 
-  if (isInstallable) {
-    return (
+  const inIframe =
+    typeof window !== 'undefined' &&
+    (() => {
+      try {
+        return window.self !== window.top;
+      } catch {
+        return true;
+      }
+    })();
+
+  const supportsDirPicker =
+    typeof window !== 'undefined' &&
+    'showDirectoryPicker' in window &&
+    !inIframe;
+
+  const handleWebInstall = async () => {
+    setErrMsg(null);
+    if (isInstallable) {
+      const ok = await install();
+      if (ok) {
+        setDoneMsg('Installed as a standalone desktop/web app.');
+      }
+    }
+  };
+
+  const handlePlaceOnDesktop = async () => {
+    setErrMsg(null);
+    setDoneMsg(null);
+    setBusyMsg('Preparing installer folder...');
+    try {
+      const res = await placeInstallerFolderOnDesktop((done, total, file) => {
+        setBusyMsg(`Writing ${done}/${total}: ${file}`);
+      });
+      setBusyMsg(null);
+      setDoneMsg(
+        `Placed "${res.folderName}" (${res.fileCount} files) inside "${res.targetName}". Open it and double-click build-installer.bat to build Rollin Cue Generator Setup ${APP_VERSION}.exe.`
+      );
+    } catch (e) {
+      setBusyMsg(null);
+      const err = e as Error;
+      if (err?.name === 'AbortError') return;
+      if (err?.message === 'UNSUPPORTED_DIRECTORY_PICKER' || err?.name === 'SecurityError') {
+        setErrMsg(
+          'Direct Desktop folder placement is blocked in this preview frame or browser. Downloading Rollin-Cue-Generator-Installer.zip instead — extract it to your Desktop and run build-installer.bat.'
+        );
+        try {
+          await downloadInstallerZip();
+        } catch (dlErr) {
+          setErrMsg(
+            dlErr instanceof Error ? dlErr.message : 'Could not download installer package.'
+          );
+        }
+        return;
+      }
+      setErrMsg(err?.message || 'Could not place installer folder.');
+    }
+  };
+
+  const handleDownloadZip = async () => {
+    setErrMsg(null);
+    setDoneMsg(null);
+    setBusyMsg('Downloading Rollin-Cue-Generator-Installer.zip...');
+    try {
+      await downloadInstallerZip();
+      setBusyMsg(null);
+      setDoneMsg(
+        'Downloaded Rollin-Cue-Generator-Installer.zip. Extract the "Rollin Cue Generator Installer" folder to your Desktop and double-click build-installer.bat to build the .exe.'
+      );
+    } catch (e) {
+      setBusyMsg(null);
+      setErrMsg(e instanceof Error ? e.message : 'Download failed.');
+    }
+  };
+
+  return (
+    <>
       <button
         type="button"
-        onClick={install}
-        className="flex items-center gap-1.5 rounded bg-[#37d0e0] hover:bg-[#1d9aa8] px-3 py-1 text-[12px] font-semibold text-[#06232a] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+        onClick={() => {
+          setErrMsg(null);
+          setDoneMsg(null);
+          setOpen(true);
+        }}
+        className={`flex items-center gap-1.5 rounded px-3 py-1 text-[12px] font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+          isInstallable
+            ? 'bg-[#0891b2] hover:bg-[#0e7490] text-white'
+            : 'border border-[#cbd5e1] bg-[#ffffff] hover:bg-[#eef2f7] text-[#141b26]'
+        }`}
       >
         <Download size={13} />
-        Install App
+        {isInstalled ? 'Desktop .exe' : 'Web & Desktop Install'}
       </button>
-    );
-  }
 
-  if (isIOS) {
-    return (
-      <>
-        <button
-          type="button"
-          onClick={() => setShowIOSGuide(true)}
-          className="flex items-center gap-1.5 rounded border border-[#2a3140] bg-[#222836] hover:bg-[#2c3444] px-2.5 py-1 text-[12px] font-medium text-[#e8ecf4] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+      {open && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-900/45 backdrop-blur-[1px] p-4"
+          onClick={() => setOpen(false)}
         >
-          <Download size={13} />
-          Install on iOS
-        </button>
-
-        {showIOSGuide && (
-          <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/75 p-4">
-            <div className="w-full max-w-sm rounded-lg bg-[#1a1f29] border border-[#2a3140] p-5 shadow-2xl">
-              <h3 className="text-[16px] font-semibold text-[#e8ecf4]">
-                Install on iPhone / iPad
-              </h3>
-              <p className="mt-2 text-[13px] text-[#8b96a8] leading-relaxed">
-                1. Tap the <strong className="text-[#e8ecf4]">Share</strong> button in Safari&apos;s toolbar.
-                <br />
-                2. Scroll down and tap <strong className="text-[#e8ecf4]">Add to Home Screen</strong>.
-              </p>
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg rounded-md bg-[#ffffff] border border-[#d6deea] shadow-xl overflow-hidden text-[13px]"
+          >
+            <div className="px-5 py-3.5 border-b border-[#e2e8f0] flex items-center justify-between">
+              <div className="font-semibold text-[15px] text-[#141b26]">
+                Install Rollin Cue Generator
+              </div>
               <button
                 type="button"
-                onClick={() => setShowIOSGuide(false)}
-                className="mt-4 w-full rounded bg-[#37d0e0] hover:bg-[#1d9aa8] py-1.5 text-[13px] font-semibold text-[#06232a] cursor-pointer"
+                onClick={() => setOpen(false)}
+                className="p-1 text-[#4b586e] hover:text-[#141b26] cursor-pointer"
               >
-                Close
+                <X size={16} />
               </button>
             </div>
-          </div>
-        )}
-      </>
-    );
-  }
 
-  return null;
+            <div className="p-5 space-y-4">
+              {/* Option 1: Web Install (Standalone PWA) */}
+              <div className="rounded border border-[#e2e8f0] bg-[#f8fafc] p-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-semibold text-[#141b26]">
+                    <MonitorDown size={15} className="text-[#0891b2]" />
+                    Web Install (Standalone App)
+                  </div>
+                  {isInstalled && (
+                    <span className="flex items-center gap-1 text-[11px] font-medium text-[#059669]">
+                      <CheckCircle2 size={13} />
+                      Installed
+                    </span>
+                  )}
+                </div>
+                <p className="text-[12px] text-[#4b586e] leading-relaxed">
+                  Install directly in Chrome or Edge to launch Rollin Cue Generator in its own
+                  standalone window with Start Menu and Desktop shortcuts, plus full offline support.
+                </p>
+
+                {isInstalled ? (
+                  <div className="text-[12px] text-[#059669]">
+                    Currently running as an installed standalone app.
+                  </div>
+                ) : isInstallable ? (
+                  <button
+                    type="button"
+                    onClick={handleWebInstall}
+                    className="inline-flex items-center gap-1.5 rounded bg-[#0891b2] hover:bg-[#0e7490] px-3.5 py-1.5 text-[12px] font-semibold text-white cursor-pointer"
+                  >
+                    <Download size={13} />
+                    Install Web App Now
+                  </button>
+                ) : inIframe ? (
+                  <div className="space-y-2">
+                    <div className="text-[12px] text-[#b45309]">
+                      Browsers block web-app installation inside an embedded preview frame. Open
+                      in a standalone browser tab to install:
+                    </div>
+                    <a
+                      href={window.location.href}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded bg-[#0891b2] hover:bg-[#0e7490] px-3.5 py-1.5 text-[12px] font-semibold text-white"
+                    >
+                      <ExternalLink size={13} />
+                      Open Standalone Tab to Install
+                    </a>
+                  </div>
+                ) : isIOS ? (
+                  <div className="text-[12px] text-[#141b26]">
+                    In Safari, tap <strong>Share</strong> and choose{' '}
+                    <strong>Add to Home Screen</strong>.
+                  </div>
+                ) : (
+                  <div className="text-[12px] text-[#4b586e]">
+                    Click the <strong className="text-[#141b26]">Install</strong> icon in the
+                    right side of your Chrome/Edge address bar (or open browser menu{' '}
+                    <strong className="text-[#141b26]">Apps → Install this site as an app</strong>).
+                  </div>
+                )}
+              </div>
+
+              {/* Option 2: Place Windows .exe Installer Folder on Desktop */}
+              <div className="rounded border border-[#e2e8f0] bg-[#f8fafc] p-4 space-y-2.5">
+                <div className="flex items-center gap-2 font-semibold text-[#141b26]">
+                  <FolderOutput size={15} className="text-[#0891b2]" />
+                  Place Windows .exe Installer Folder on Desktop
+                </div>
+                <p className="text-[12px] text-[#4b586e] leading-relaxed">
+                  Saves the complete self-contained{' '}
+                  <strong className="text-[#141b26]">Rollin Cue Generator Installer</strong>{' '}
+                  folder (with Electron + NSIS setup builder and pre-built app) straight onto your
+                  Windows Desktop. Open it and double-click{' '}
+                  <strong className="text-[#141b26]">build-installer.bat</strong> to create{' '}
+                  <span className="font-mono-num text-[#141b26]">
+                    Rollin Cue Generator Setup {APP_VERSION}.exe
+                  </span>
+                  .
+                </p>
+
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  {supportsDirPicker && (
+                    <button
+                      type="button"
+                      disabled={Boolean(busyMsg)}
+                      onClick={handlePlaceOnDesktop}
+                      className="inline-flex items-center gap-1.5 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:bg-[#cbd5e1] disabled:text-[#64748b] px-3.5 py-1.5 text-[12px] font-semibold text-white cursor-pointer"
+                    >
+                      <FolderOutput size={13} />
+                      Place Folder on Desktop...
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={Boolean(busyMsg)}
+                    onClick={handleDownloadZip}
+                    className={`inline-flex items-center gap-1.5 rounded px-3.5 py-1.5 text-[12px] font-semibold cursor-pointer ${
+                      supportsDirPicker
+                        ? 'bg-[#ffffff] hover:bg-[#eef2f7] text-[#141b26] border border-[#cbd5e1]'
+                        : 'bg-[#0891b2] hover:bg-[#0e7490] text-white'
+                    }`}
+                  >
+                    <Download size={13} />
+                    Download Installer Folder (.zip)
+                  </button>
+                </div>
+
+                {busyMsg && (
+                  <div className="text-[12px] text-[#0891b2] font-mono-num">{busyMsg}</div>
+                )}
+                {doneMsg && (
+                  <div className="rounded bg-[#ecfdf5] border border-[#a7f3d0] px-3 py-2 text-[12px] text-[#065f46]">
+                    {doneMsg}
+                  </div>
+                )}
+                {errMsg && (
+                  <div className="rounded bg-[#fffbeb] border border-[#fde68a] px-3 py-2 text-[12px] text-[#92400e]">
+                    {errMsg}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
 };
 
 export const OfflineIndicator: React.FC = () => {
@@ -69,7 +279,7 @@ export const OfflineIndicator: React.FC = () => {
   if (isOnline) return null;
 
   return (
-    <div className="fixed bottom-3 right-4 z-50 flex items-center gap-2 rounded bg-[#222836] border border-[#eac532]/50 px-3 py-1.5 text-[12px] font-medium text-[#eac532] shadow-lg">
+    <div className="fixed bottom-3 right-4 z-50 flex items-center gap-2 rounded bg-[#fffbeb] border border-[#f59e0b]/60 px-3 py-1.5 text-[12px] font-medium text-[#92400e] shadow-md">
       <WifiOff size={13} />
       Offline Mode — Running from cached local assets
     </div>

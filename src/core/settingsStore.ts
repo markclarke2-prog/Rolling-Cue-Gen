@@ -5,13 +5,29 @@
  */
 
 export const APP_NAME = 'Rollin Cue Generator';
-export const APP_VERSION = '1.7.1';
+export const APP_VERSION =
+  typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.8.1';
 export const SETTINGS_KEY = 'AutoCueEngineDJ_settings_v1';
 
 export interface TemplateItem {
   label: string;
   anchor: 'start' | 'drop' | 'breakdown' | 'drop2' | 'fade';
   beats: number;
+}
+
+export interface LearnedStylePad {
+  pad: number;
+  frac: number;
+  label: string;
+  colour: string;
+  samples: number;
+}
+
+export interface LearnedStyleProfile {
+  tracksUsed: number;
+  totalTracksScanned: number;
+  learnedAt: string;
+  pads: LearnedStylePad[];
 }
 
 export interface MikOptions {
@@ -39,6 +55,8 @@ export interface AppSettings {
   phrase_bars: number;
   overwrite: boolean;
   remember_db: boolean;
+  use_style: boolean;
+  learned_style: LearnedStyleProfile | null;
   default_bpm: number;
   import_exts: string[];
   flat_import: boolean;
@@ -51,6 +69,7 @@ export interface AppSettings {
   cue_colours: string[];
   cue_font_size: number;
   update_url: string;
+  update_folder: string;
   check_updates: boolean;
   last_update_check: number;
   last_dir: string;
@@ -64,6 +83,8 @@ export const DEFAULTS: AppSettings = {
   phrase_bars: 8,
   overwrite: false,
   remember_db: true,
+  use_style: false,
+  learned_style: null,
   default_bpm: 128,
   import_exts: [],
   flat_import: false,
@@ -76,6 +97,7 @@ export const DEFAULTS: AppSettings = {
   cue_colours: [],
   cue_font_size: 0,
   update_url: '',
+  update_folder: 'Rollin Cue Generator Updates',
   check_updates: true,
   last_update_check: 0,
   last_dir: '',
@@ -120,6 +142,9 @@ export function loadSettings(): AppSettings {
   }
   if (!KNOWN_MODES.has(data.preset)) {
     data.preset = DEFAULTS.preset;
+  }
+  if (!data.learned_style || !Array.isArray(data.learned_style.pads) || !data.learned_style.pads.length) {
+    data.use_style = false;
   }
   return data;
 }

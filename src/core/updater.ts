@@ -1,7 +1,11 @@
 /**
- * Port of updater.py: version comparisons, update.json parsing, and online/USB file checking.
+ * Port of updater.py: version comparisons, update.json parsing,
+ * online checking, and folder / USB stick update locating.
+ * Supports both update.json manifests and standalone installer/package files
+ * (.exe, .msi, .zip, .json) placed inside an update folder.
  */
 
+import { DirHandleWithPerm, FileHandleWithPerm } from './libraryLocator';
 import { APP_VERSION } from './settingsStore';
 
 export { APP_VERSION };
@@ -18,6 +22,42 @@ export interface UpdateCheckResult {
   local?: string;
 }
 
+export interface FolderUpdateCandidate {
+  relativePath: string;
+  folderLabel: string;
+  result: UpdateCheckResult;
+  installerName: string;
+  installerFile?: File;
+  installerHandle?: FileHandleWithPerm;
+  sha256Match?: boolean;
+  standaloneFile?: boolean;
+}
+
+export interface DesktopUpdateCandidate {
+  localPath: string;
+  folderPath: string;
+  result: UpdateCheckResult;
+  installerPath: string;
+  installerName: string;
+  installerSha256: string;
+  sha256Match?: boolean;
+  standaloneFile?: boolean;
+}
+
+const INSTALLER_EXTS = ['.exe', '.msi', '.zip'];
+
+export function isUpdatePackageFilename(name: string): boolean {
+  const low = String(name || '').toLowerCase().trim();
+  if (!low || low.startsWith('._')) return false;
+  return INSTALLER_EXTS.some((ext) => low.endsWith(ext));
+}
+
+export function extractVersionFromFilename(filename: string): string {
+  const base = String(filename || '').replace(/\.[^.]+$/, '');
+  const m = base.match(/(?:^|[^0-9])v?(\d+\.\d+(?:\.\d+){0,2})(?:$|[^0-9])/i);
+  return m ? m[1] : '';
+}
+
 export function versionTuple(text: string): number[] {
   const parts: number[] = [];
   for (const piece of String(text || '').trim().replace(/^[vV]/, '').split('.')) {
@@ -29,7 +69,9 @@ export function versionTuple(text: string): number[] {
 }
 
 export function isNewer(candidate: string, current = APP_VERSION): boolean {
-  const a = versionTuple(candidate);
+  const c = String(candidate || '').trim();
+  if (!c) return false;
+  const a = versionTuple(c);
   const b = versionTuple(current);
   const len = Math.max(a.length, b.length);
   for (let i = 0; i < len; i++) {
@@ -77,6 +119,17 @@ export function parseUpdateJson(raw: string, localName?: string): UpdateCheckRes
   }
 }
 
+function isLikelyUpdateManifestObject(raw: string): boolean {
+  try {
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+    if ('dependencies' in data || 'devDependencies' in data || 'scripts' in data) return false;
+    return typeof data.version === 'string' && ('url' in data || 'notes' in data || 'sha256' in data);
+  } catch {
+    return false;
+  }
+}
+
 export async function checkUpdatesOnline(url: string): Promise<UpdateCheckResult> {
   if (!url.trim()) {
     return { ok: false, error: 'No update address is set.' };
@@ -94,4 +147,473 @@ export async function checkUpdatesOnline(url: string): Promise<UpdateCheckResult
       error: `Could not reach the update server (${e instanceof Error ? e.message : String(e)}).`,
     };
   }
+}
+
+export async function computeSha256Hex(blob: Blob): Promise<string> {
+  if (typeof crypto === 'undefined' || !crypto.subtle) return '';
+  const buf = await blob.arrayBuffer();
+  const digest = await crypto.subtle.digest('SHA-256', buf);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function pickInstallerNameCandidates(info: UpdateCheckResult): string[] {
+  const out: string[] = [];
+  if (info.url) {
+    const tail = info.url.split('?')[0].split('/').pop();
+    if (tail) out.push(tail.toLowerCase());
+  }
+  if (info.version) {
+    out.push(`rollin cue generator setup ${info.version}.exe`.toLowerCase());
+    out.push(`rollin-cue-generator-setup-${info.version}.exe`.toLowerCase());
+    out.push(`autocue-enginedj-setup-${info.version}.exe`.toLowerCase());
+    out.push(`rollin cue generator setup ${info.version}.msi`.toLowerCase());
+    out.push(`rollin-cue-generator-${info.version}.zip`.toLowerCase());
+  }
+  out.push('autocueenginedj.exe');
+  return out;
+}
+
+function installerMatchesManifestVersion(
+  installerFilename: string,
+  manifest: UpdateCheckResult
+): boolean {
+  if (!manifest.version) return true;
+  if (manifest.url) {
+    const tail = manifest.url.split('?')[0].split('/').pop()?.toLowerCase();
+    if (tail && tail === installerFilename.toLowerCase()) return true;
+  }
+  const fileVer = extractVersionFromFilename(installerFilename);
+  if (!fileVer) return true;
+  return versionTuple(fileVer).join('.') === versionTuple(manifest.version).join('.');
+}
+
+function sortUpdateCandidates<
+  T extends { result: UpdateCheckResult; installerName: string; standaloneFile?: boolean }
+>(list: T[]): T[] {
+  return [...list].sort((a, b) => {
+    const aHasInst = a.installerName ? 1 : 0;
+    const bHasInst = b.installerName ? 1 : 0;
+    if (aHasInst !== bHasInst) return bHasInst - aHasInst;
+    const aNew = a.result.newer ? 1 : 0;
+    const bNew = b.result.newer ? 1 : 0;
+    if (aNew !== bNew) return bNew - aNew;
+    const aVer = versionTuple(a.result.version || '0');
+    const bVer = versionTuple(b.result.version || '0');
+    const len = Math.max(aVer.length, bVer.length);
+    for (let i = 0; i < len; i++) {
+      const diff = (bVer[i] ?? 0) - (aVer[i] ?? 0);
+      if (diff !== 0) return diff;
+    }
+    return (a.standaloneFile ? 1 : 0) - (b.standaloneFile ? 1 : 0);
+  });
+}
+
+export function candidateFromStandaloneFile(
+  file: File,
+  folderLabel = '(Selected file)',
+  relativePath?: string
+): FolderUpdateCandidate {
+  const version = extractVersionFromFilename(file.name);
+  const newer = version ? isNewer(version) : undefined;
+  return {
+    relativePath: relativePath || file.webkitRelativePath || file.name,
+    folderLabel,
+    result: {
+      ok: true,
+      newer,
+      version: version || 'Setup file',
+      notes: version
+        ? `Standalone update package (${(file.size / (1024 * 1024)).toFixed(2)} MB).`
+        : `Update installer file found in folder (${(file.size / (1024 * 1024)).toFixed(2)} MB).`,
+      local: relativePath || file.name,
+    },
+    installerName: file.name,
+    installerFile: file,
+    standaloneFile: true,
+  };
+}
+
+export async function scanDirectoryForUpdates(
+  rootDir: DirHandleWithPerm,
+  maxDepth = 3
+): Promise<FolderUpdateCandidate[]> {
+  const results: FolderUpdateCandidate[] = [];
+  const seen = new Set<string>();
+
+  const walk = async (dir: DirHandleWithPerm, prefix: string, depth: number) => {
+    if (depth > maxDepth) return;
+
+    const filesInDir = new Map<string, FileHandleWithPerm>();
+    const subDirs: [string, DirHandleWithPerm][] = [];
+
+    try {
+      for await (const [name, handle] of dir.entries()) {
+        if (handle.kind === 'file') {
+          filesInDir.set(name.toLowerCase(), handle as FileHandleWithPerm);
+        } else if (handle.kind === 'directory') {
+          const low = name.toLowerCase();
+          if (low === 'node_modules' || low === '.git' || low === '$recycle.bin') continue;
+          subDirs.push([name, handle as DirHandleWithPerm]);
+        }
+      }
+    } catch {
+      return;
+    }
+
+    const folderLabel = prefix || rootDir.name;
+    const pairedInstallers = new Set<string>();
+
+    // 1. Check update.json (or any update manifest .json with version + url/notes/sha256)
+    const jsonEntries: [string, FileHandleWithPerm][] = [];
+    const updateHandle = filesInDir.get('update.json');
+    if (updateHandle) jsonEntries.push(['update.json', updateHandle]);
+    for (const [low, fh] of filesInDir.entries()) {
+      if (low !== 'update.json' && low.endsWith('.json')) {
+        jsonEntries.push([low, fh]);
+      }
+    }
+
+    let hadManifestWithInstaller = false;
+    for (const [lowJson, jh] of jsonEntries) {
+      const rel = prefix ? `${prefix}/${jh.name}` : jh.name;
+      const key = rel.toLowerCase();
+      if (seen.has(key)) continue;
+      try {
+        const file = await jh.getFile();
+        const rawText = await file.text();
+        if (lowJson !== 'update.json' && !isLikelyUpdateManifestObject(rawText)) {
+          continue;
+        }
+        seen.add(key);
+        const parsed = parseUpdateJson(rawText, rel);
+
+        let installerHandle: FileHandleWithPerm | undefined;
+        let installerName = '';
+        for (const want of pickInstallerNameCandidates(parsed)) {
+          const match = filesInDir.get(want);
+          if (match) {
+            installerHandle = match;
+            installerName = match.name;
+            break;
+          }
+        }
+        if (!installerHandle) {
+          for (const [, fh] of filesInDir.entries()) {
+            if (
+              isUpdatePackageFilename(fh.name) &&
+              installerMatchesManifestVersion(fh.name, parsed)
+            ) {
+              installerHandle = fh;
+              installerName = fh.name;
+              break;
+            }
+          }
+        }
+
+        let sha256Match: boolean | undefined;
+        if (installerHandle && parsed.sha256) {
+          try {
+            const instFile = await installerHandle.getFile();
+            const got = await computeSha256Hex(instFile);
+            if (got) sha256Match = got === parsed.sha256;
+          } catch {
+            // ignore checksum error
+          }
+        }
+
+        if (installerHandle) {
+          pairedInstallers.add(installerHandle.name.toLowerCase());
+          hadManifestWithInstaller = true;
+        }
+
+        // Skip stale empty manifest if it's not newer, has no remote URL, and has no installer
+        const isStaleSeed =
+          !installerHandle &&
+          !parsed.newer &&
+          !(parsed.url && /^https?:\/\//i.test(parsed.url));
+
+        if (!isStaleSeed) {
+          results.push({
+            relativePath: rel,
+            folderLabel,
+            result: parsed,
+            installerName,
+            installerHandle,
+            sha256Match,
+          });
+        }
+      } catch {
+        // ignore unreadable json
+      }
+    }
+
+    // 2. Also detect any standalone update file (.exe, .msi, .zip) in this folder
+    for (const [low, fh] of filesInDir.entries()) {
+      if (pairedInstallers.has(low)) continue;
+      if (!isUpdatePackageFilename(fh.name)) continue;
+
+      const rel = prefix ? `${prefix}/${fh.name}` : fh.name;
+      const key = rel.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      try {
+        const instFile = await fh.getFile();
+        const cand = candidateFromStandaloneFile(instFile, folderLabel, rel);
+        cand.installerHandle = fh;
+        results.push(cand);
+      } catch {
+        const version = extractVersionFromFilename(fh.name);
+        results.push({
+          relativePath: rel,
+          folderLabel,
+          result: {
+            ok: true,
+            newer: version ? isNewer(version) : undefined,
+            version: version || 'Setup file',
+            notes: 'Update installer file found in folder.',
+            local: rel,
+          },
+          installerName: fh.name,
+          installerHandle: fh,
+          standaloneFile: true,
+        });
+      }
+    }
+
+    void hadManifestWithInstaller;
+
+    if (depth < maxDepth) {
+      for (const [subName, subDir] of subDirs) {
+        await walk(subDir, prefix ? `${prefix}/${subName}` : subName, depth + 1);
+      }
+    }
+  };
+
+  await walk(rootDir, rootDir.name, 0);
+  return sortUpdateCandidates(results);
+}
+
+export async function scanFileListForUpdates(
+  files: FileList
+): Promise<FolderUpdateCandidate[]> {
+  const arr = Array.from(files);
+  const byDir = new Map<string, File[]>();
+
+  for (const f of arr) {
+    const rel = f.webkitRelativePath || f.name;
+    const parts = rel.split('/');
+    parts.pop();
+    const dir = parts.join('/') || '(Selected folder)';
+    const list = byDir.get(dir) || [];
+    list.push(f);
+    byDir.set(dir, list);
+  }
+
+  const out: FolderUpdateCandidate[] = [];
+  for (const [dir, list] of byDir.entries()) {
+    const pairedNames = new Set<string>();
+    const jsonFiles = list.filter((f) => f.name.toLowerCase().endsWith('.json'));
+    jsonFiles.sort((a, b) => {
+      const aIs = a.name.toLowerCase() === 'update.json' ? 0 : 1;
+      const bIs = b.name.toLowerCase() === 'update.json' ? 0 : 1;
+      return aIs - bIs;
+    });
+
+    for (const jf of jsonFiles) {
+      const raw = await jf.text();
+      if (jf.name.toLowerCase() !== 'update.json' && !isLikelyUpdateManifestObject(raw)) {
+        continue;
+      }
+      const relPath = jf.webkitRelativePath || jf.name;
+      const parsed = parseUpdateJson(raw, relPath);
+
+      let installerFile: File | undefined;
+      for (const want of pickInstallerNameCandidates(parsed)) {
+        const m = list.find((f) => f.name.toLowerCase() === want);
+        if (m) {
+          installerFile = m;
+          break;
+        }
+      }
+      if (!installerFile) {
+        installerFile = list.find(
+          (f) => isUpdatePackageFilename(f.name) && installerMatchesManifestVersion(f.name, parsed)
+        );
+      }
+
+      let sha256Match: boolean | undefined;
+      if (installerFile && parsed.sha256) {
+        try {
+          const got = await computeSha256Hex(installerFile);
+          if (got) sha256Match = got === parsed.sha256;
+        } catch {
+          // ignore
+        }
+      }
+
+      if (installerFile) {
+        pairedNames.add(installerFile.name.toLowerCase());
+      }
+
+      const isStaleSeed =
+        !installerFile &&
+        !parsed.newer &&
+        !(parsed.url && /^https?:\/\//i.test(parsed.url));
+
+      if (!isStaleSeed) {
+        out.push({
+          relativePath: relPath,
+          folderLabel: dir,
+          result: parsed,
+          installerName: installerFile?.name || '',
+          installerFile,
+          sha256Match,
+        });
+      }
+    }
+
+    // Also include any standalone installer files (.exe, .msi, .zip) in this folder
+    for (const f of list) {
+      const low = f.name.toLowerCase();
+      if (pairedNames.has(low)) continue;
+      if (!isUpdatePackageFilename(f.name)) continue;
+      out.push(candidateFromStandaloneFile(f, dir, f.webkitRelativePath || f.name));
+    }
+  }
+
+  return sortUpdateCandidates(out);
+}
+
+export async function browseDesktopUpdateFolder(
+  defaultPath?: string
+): Promise<string | null> {
+  if (!window.electronAPI?.browseUpdateFolder) return null;
+  return window.electronAPI.browseUpdateFolder(defaultPath);
+}
+
+export async function browseDesktopUpdateFile(
+  defaultPath?: string
+): Promise<DesktopUpdateCandidate | null> {
+  if (!window.electronAPI?.browseUpdateFile) return null;
+  const raw = await window.electronAPI.browseUpdateFile(defaultPath);
+  if (!raw) return null;
+  const result = raw.rawJson
+    ? parseUpdateJson(raw.rawJson, raw.localPath)
+    : {
+        ok: true,
+        newer: raw.extractedVersion ? isNewer(raw.extractedVersion) : undefined,
+        version: raw.extractedVersion || 'Setup file',
+        notes: 'Selected update installer file.',
+        local: raw.localPath,
+      };
+  const sha256Match =
+    raw.installerSha256 && result.sha256
+      ? raw.installerSha256 === result.sha256
+      : undefined;
+  return {
+    localPath: raw.localPath,
+    folderPath: raw.folderPath,
+    result,
+    installerPath: raw.installerPath,
+    installerName: raw.installerName,
+    installerSha256: raw.installerSha256,
+    sha256Match,
+    standaloneFile: raw.standaloneFile,
+  };
+}
+
+export async function ensureDesktopDefaultUpdateFolder(): Promise<{
+  folderPath: string;
+  created: boolean;
+} | null> {
+  if (!window.electronAPI?.ensureDefaultUpdateFolder) return null;
+  return window.electronAPI.ensureDefaultUpdateFolder();
+}
+
+export async function createDesktopUpdateFolder(targetPath?: string): Promise<{
+  folderPath: string;
+  created: boolean;
+} | null> {
+  if (!window.electronAPI?.createUpdateFolder) return null;
+  return window.electronAPI.createUpdateFolder(targetPath);
+}
+
+export function buildSeedUpdateManifest(version = APP_VERSION): string {
+  return (
+    JSON.stringify(
+      {
+        version,
+        url: `Rollin Cue Generator Setup ${version}.exe`,
+        notes: `Rollin Cue Generator v${version} update folder.`,
+      },
+      null,
+      2
+    ) + '\n'
+  );
+}
+
+export function buildUpdateFolderReadme(version = APP_VERSION): string {
+  return [
+    'Rollin Cue Generator — Local / USB Update Folder',
+    '================================================',
+    '',
+    'Place any update package in this folder:',
+    `  - Rollin Cue Generator Setup ${version}.exe (or a newer setup .exe / .msi / .zip)`,
+    '  - Optionally include update.json alongside the setup file',
+    '',
+    'Choose "Update > Update from a USB stick / folder..." in Rollin Cue Generator',
+    'or configure this path under "Settings > Updates > Update folder path".',
+    '',
+  ].join('\n');
+}
+
+export async function findDesktopUpdatesInFolder(folderPath?: string): Promise<{
+  checkedFolder: string;
+  candidates: DesktopUpdateCandidate[];
+}> {
+  if (!window.electronAPI?.findUpdateInFolder) {
+    return { checkedFolder: folderPath || '', candidates: [] };
+  }
+  const raw = await window.electronAPI.findUpdateInFolder(folderPath);
+  const candidates: DesktopUpdateCandidate[] = raw.candidates.map((c) => {
+    const result = c.rawJson
+      ? parseUpdateJson(c.rawJson, c.localPath)
+      : {
+          ok: true,
+          newer: c.extractedVersion ? isNewer(c.extractedVersion) : undefined,
+          version: c.extractedVersion || 'Setup file',
+          notes: 'Update installer file found in folder.',
+          local: c.localPath,
+        };
+    const sha256Match =
+      c.installerSha256 && result.sha256
+        ? c.installerSha256 === result.sha256
+        : undefined;
+    return {
+      localPath: c.localPath,
+      folderPath: c.folderPath,
+      result,
+      installerPath: c.installerPath,
+      installerName: c.installerName,
+      installerSha256: c.installerSha256,
+      sha256Match,
+      standaloneFile: c.standaloneFile,
+    };
+  });
+  return {
+    checkedFolder: raw.checkedFolder,
+    candidates: sortUpdateCandidates(candidates),
+  };
+}
+
+export async function runDesktopUpdateInstaller(
+  installerPath: string
+): Promise<{ ok: boolean; launched: boolean; error?: string }> {
+  if (!window.electronAPI?.runUpdateInstaller) {
+    return { ok: false, launched: false };
+  }
+  return window.electronAPI.runUpdateInstaller(installerPath);
 }

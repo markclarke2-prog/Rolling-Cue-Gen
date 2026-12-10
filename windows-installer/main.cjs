@@ -1,4 +1,6 @@
 const { app, BrowserWindow, dialog, ipcMain, protocol, shell } = require('electron');
+const { spawn } = require('child_process');
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -270,6 +272,541 @@ function registerEngineIpc() {
     }
     return null;
   });
+
+  function getDefaultUpdateFolderPath() {
+    let docsDir = os.homedir();
+    try {
+      docsDir = app.getPath('documents') || path.join(os.homedir(), 'Documents');
+    } catch {
+      docsDir = path.join(os.homedir(), 'Documents');
+    }
+    return path.join(docsDir, 'Rollin Cue Generator Updates');
+  }
+
+  function readAppVersionString() {
+    let appVersion = '1.8.1';
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
+      if (pkg && pkg.version) appVersion = String(pkg.version);
+    } catch {
+      // ignore
+    }
+    return appVersion;
+  }
+
+  function extractVersionFromName(filename) {
+    const base = String(filename || '').replace(/\.[^.]+$/, '');
+    const m = base.match(/(?:^|[^0-9])v?(\d+\.\d+(?:\.\d+){0,2})(?:$|[^0-9])/i);
+    return m ? m[1] : '';
+  }
+
+  function versionTuple(text) {
+    const parts = [];
+    for (const piece of String(text || '').trim().replace(/^[vV]/, '').split('.')) {
+      const digits = piece.replace(/\D/g, '');
+      if (!digits) break;
+      parts.push(parseInt(digits, 10));
+    }
+    return parts.length ? parts : [0];
+  }
+
+  function isVersionNewer(candidate, current) {
+    if (!candidate) return false;
+    const a = versionTuple(candidate);
+    const b = versionTuple(current);
+    const len = Math.max(a.length, b.length);
+    for (let i = 0; i < len; i++) {
+      const va = a[i] ?? 0;
+      const vb = b[i] ?? 0;
+      if (va > vb) return true;
+      if (va < vb) return false;
+    }
+    return false;
+  }
+
+  function isUpdatePkgExt(name) {
+    const low = String(name || '').toLowerCase();
+    if (!low || low.startsWith('._')) return false;
+    return low.endsWith('.exe') || low.endsWith('.msi') || low.endsWith('.zip');
+  }
+
+  function resolveUpdateFolderInput(requestedPath) {
+    const raw = typeof requestedPath === 'string' ? requestedPath.trim() : '';
+    if (!raw) return getDefaultUpdateFolderPath();
+    if (raw.startsWith('~/') || raw.startsWith('~\\')) {
+      return path.resolve(path.join(os.homedir(), raw.slice(2)));
+    }
+    if (path.isAbsolute(raw)) {
+      return path.resolve(raw);
+    }
+    const low = raw.toLowerCase();
+    if (low === 'rollin cue generator updates' || low === 'updates') {
+      return getDefaultUpdateFolderPath();
+    }
+    const underHome = path.resolve(path.join(os.homedir(), raw));
+    if (fs.existsSync(underHome)) return underHome;
+    try {
+      const docsDir = app.getPath('documents') || path.join(os.homedir(), 'Documents');
+      const underDocs = path.resolve(path.join(docsDir, raw));
+      if (fs.existsSync(underDocs)) return underDocs;
+    } catch {
+      // ignore
+    }
+    return getDefaultUpdateFolderPath();
+  }
+
+  function sha256OfFile(filePath) {
+    const hash = crypto.createHash('sha256');
+    hash.update(fs.readFileSync(filePath));
+    return hash.digest('hex').toLowerCase();
+  }
+
+  function installerMatchesManifest(filename, parsed) {
+    if (!parsed || !parsed.version) return true;
+    if (parsed.url) {
+      const tail = path.basename(String(parsed.url).split('?')[0]).toLowerCase();
+      if (tail && tail === filename.toLowerCase()) return true;
+    }
+    const fVer = extractVersionFromName(filename);
+    if (!fVer) return true;
+    return versionTuple(fVer).join('.') === versionTuple(parsed.version).join('.');
+  }
+
+  function ensureUpdateFolderOnDisk(requestedPath) {
+    const dir = resolveUpdateFolderInput(requestedPath);
+    const existed = fs.existsSync(dir);
+    fs.mkdirSync(dir, { recursive: true });
+
+    const appVersion = readAppVersionString();
+    const readmePath = path.join(dir, 'README.txt');
+    if (!fs.existsSync(readmePath)) {
+      fs.writeFileSync(
+        readmePath,
+        [
+          'Rollin Cue Generator — Local / USB Update Folder',
+          '================================================',
+          '',
+          'Place any update package in this folder:',
+          `  - Rollin Cue Generator Setup ${appVersion}.exe (or a newer setup .exe / .msi / .zip)`,
+          '  - Optionally include update.json alongside the setup file',
+          '',
+          'When you use "Update > Update from a USB stick / folder...", Rollin Cue Generator',
+          'scans this folder automatically and verifies any installer file before launching.',
+          '',
+        ].join('\r\n')
+      );
+    }
+
+    return { folderPath: dir, created: !existed };
+  }
+
+  ipcMain.handle('updater:ensureDefaultFolder', async () => {
+    return ensureUpdateFolderOnDisk();
+  });
+
+  ipcMain.handle('updater:createFolder', async (_event, targetPath) => {
+    if (typeof targetPath === 'string' && targetPath.trim() && path.isAbsolute(targetPath.trim())) {
+      return ensureUpdateFolderOnDisk(targetPath.trim());
+    }
+    const defaultDir = getDefaultUpdateFolderPath();
+    if (!fs.existsSync(defaultDir)) {
+      return ensureUpdateFolderOnDisk(defaultDir);
+    }
+    const res = await dialog.showOpenDialog(mainWindow || undefined, {
+      title: 'Choose parent folder where "Rollin Cue Generator Updates" will be created',
+      defaultPath: path.dirname(defaultDir),
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || !res.filePaths.length) {
+      return null;
+    }
+    const chosen = path.resolve(res.filePaths[0]);
+    const finalDir =
+      path.basename(chosen).toLowerCase().includes('update')
+        ? chosen
+        : path.join(chosen, 'Rollin Cue Generator Updates');
+    return ensureUpdateFolderOnDisk(finalDir);
+  });
+
+  ipcMain.handle('updater:browseFolder', async (_event, defaultPath) => {
+    const defaultUpdates = getDefaultUpdateFolderPath();
+    const downloadsDir = path.join(os.homedir(), 'Downloads');
+    const desktopDir = path.join(os.homedir(), 'Desktop');
+    let initialDir = fs.existsSync(defaultUpdates)
+      ? defaultUpdates
+      : fs.existsSync(downloadsDir)
+      ? downloadsDir
+      : fs.existsSync(desktopDir)
+      ? desktopDir
+      : os.homedir();
+
+    const resolvedDefault = resolveUpdateFolderInput(defaultPath);
+    if (resolvedDefault && fs.existsSync(resolvedDefault)) {
+      initialDir = resolvedDefault;
+    }
+
+    const res = await dialog.showOpenDialog(mainWindow || undefined, {
+      title: 'Select update folder (USB stick or local folder)',
+      defaultPath: initialDir,
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || !res.filePaths.length) {
+      return null;
+    }
+    return path.resolve(res.filePaths[0]);
+  });
+
+  ipcMain.handle('updater:browseFile', async (_event, defaultPath) => {
+    const defaultUpdates = getDefaultUpdateFolderPath();
+    const downloadsDir = path.join(os.homedir(), 'Downloads');
+    let initialDir = fs.existsSync(defaultUpdates)
+      ? defaultUpdates
+      : fs.existsSync(downloadsDir)
+      ? downloadsDir
+      : os.homedir();
+
+    const resolvedDefault = resolveUpdateFolderInput(defaultPath);
+    if (resolvedDefault && fs.existsSync(resolvedDefault)) {
+      initialDir = resolvedDefault;
+    }
+
+    const res = await dialog.showOpenDialog(mainWindow || undefined, {
+      title: 'Select update file (.exe installer, .msi, .zip, or update.json)',
+      defaultPath: initialDir,
+      properties: ['openFile'],
+      filters: [
+        { name: 'Update files', extensions: ['exe', 'msi', 'zip', 'json'] },
+        { name: 'All files', extensions: ['*'] },
+      ],
+    });
+    if (res.canceled || !res.filePaths.length) {
+      return null;
+    }
+
+    const chosen = path.resolve(res.filePaths[0]);
+    const dir = path.dirname(chosen);
+    const low = path.basename(chosen).toLowerCase();
+
+    if (low.endsWith('.json')) {
+      const rawJson = fs.readFileSync(chosen, 'utf8');
+      let parsed = null;
+      try {
+        parsed = JSON.parse(rawJson);
+      } catch {
+        parsed = null;
+      }
+      let installerPath = '';
+      let installerName = '';
+      let installerSha256 = '';
+      const tryNames = [];
+      if (parsed && parsed.url) {
+        tryNames.push(path.basename(String(parsed.url).split('?')[0]));
+      }
+      if (parsed && parsed.version) {
+        tryNames.push(`Rollin Cue Generator Setup ${parsed.version}.exe`);
+        tryNames.push(`Rollin-Cue-Generator-Setup-${parsed.version}.exe`);
+        tryNames.push(`AutoCue-EngineDJ-Setup-${parsed.version}.exe`);
+      }
+      for (const nm of tryNames) {
+        const p = path.join(dir, nm);
+        if (fs.existsSync(p) && fs.statSync(p).isFile()) {
+          installerPath = p;
+          installerName = path.basename(p);
+          break;
+        }
+      }
+      if (!installerPath) {
+        for (const entry of fs.readdirSync(dir)) {
+          if (isUpdatePkgExt(entry) && installerMatchesManifest(entry, parsed)) {
+            const p = path.join(dir, entry);
+            if (fs.statSync(p).isFile()) {
+              installerPath = p;
+              installerName = entry;
+              break;
+            }
+          }
+        }
+      }
+      if (installerPath) {
+        installerSha256 = sha256OfFile(installerPath);
+      }
+      return {
+        localPath: chosen,
+        folderPath: dir,
+        rawJson,
+        installerPath,
+        installerName,
+        installerSha256,
+      };
+    }
+
+    return {
+      localPath: chosen,
+      folderPath: dir,
+      rawJson: '',
+      installerPath: chosen,
+      installerName: path.basename(chosen),
+      installerSha256: sha256OfFile(chosen),
+      extractedVersion: extractVersionFromName(path.basename(chosen)),
+      standaloneFile: true,
+    };
+  });
+
+  ipcMain.handle('updater:findInFolder', async (_event, folderPath) => {
+    const appVersion = readAppVersionString();
+    const resolvedTarget =
+      typeof folderPath === 'string' && folderPath.trim()
+        ? resolveUpdateFolderInput(folderPath)
+        : '';
+
+    const searchRoots = [];
+    if (resolvedTarget && fs.existsSync(resolvedTarget)) {
+      searchRoots.push({ dir: resolvedTarget, targeted: true });
+    } else {
+      const defDir = getDefaultUpdateFolderPath();
+      if (fs.existsSync(defDir)) searchRoots.push({ dir: defDir, targeted: true });
+      if (process.platform === 'win32') {
+        for (const letter of 'DEFGHIJKLMNOPQRSTUVWXYZ') {
+          const drive = `${letter}:\\`;
+          if (fs.existsSync(drive)) searchRoots.push({ dir: drive, targeted: false });
+        }
+      }
+      const downloadsDir = path.join(os.homedir(), 'Downloads');
+      const desktopDir = path.join(os.homedir(), 'Desktop');
+      if (fs.existsSync(downloadsDir)) searchRoots.push({ dir: downloadsDir, targeted: false });
+      if (fs.existsSync(desktopDir)) searchRoots.push({ dir: desktopDir, targeted: false });
+    }
+
+    const candidates = [];
+    const seenCandidates = new Set();
+    const pairedInstallers = new Set();
+    const visitedDirs = new Set();
+
+    const inspectDirectory = (dir, allowAnyPkg) => {
+      const dirKey = process.platform === 'win32' ? path.resolve(dir).toLowerCase() : path.resolve(dir);
+      if (visitedDirs.has(dirKey)) return;
+      visitedDirs.add(dirKey);
+
+      let entries;
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+
+      const fileEntries = entries.filter((e) => e.isFile());
+      const jsonFiles = fileEntries.filter((e) => e.name.toLowerCase().endsWith('.json'));
+      jsonFiles.sort((a, b) => {
+        const aIs = a.name.toLowerCase() === 'update.json' ? 0 : 1;
+        const bIs = b.name.toLowerCase() === 'update.json' ? 0 : 1;
+        return aIs - bIs;
+      });
+
+      for (const jf of jsonFiles) {
+        const jsonPath = path.join(dir, jf.name);
+        try {
+          const rawJson = fs.readFileSync(jsonPath, 'utf8');
+          let parsed = null;
+          try {
+            parsed = JSON.parse(rawJson);
+          } catch {
+            parsed = null;
+          }
+          if (jf.name.toLowerCase() !== 'update.json') {
+            const looksLikeManifest =
+              parsed &&
+              typeof parsed === 'object' &&
+              !Array.isArray(parsed) &&
+              typeof parsed.version === 'string' &&
+              ('url' in parsed || 'notes' in parsed || 'sha256' in parsed) &&
+              !('dependencies' in parsed);
+            if (!looksLikeManifest) continue;
+          }
+
+          let installerPath = '';
+          let installerName = '';
+          let installerSha256 = '';
+
+          const tryNames = [];
+          if (parsed && parsed.url) {
+            tryNames.push(path.basename(String(parsed.url).split('?')[0]));
+          }
+          if (parsed && parsed.version) {
+            tryNames.push(`Rollin Cue Generator Setup ${parsed.version}.exe`);
+            tryNames.push(`Rollin-Cue-Generator-Setup-${parsed.version}.exe`);
+            tryNames.push(`AutoCue-EngineDJ-Setup-${parsed.version}.exe`);
+            tryNames.push(`Rollin Cue Generator Setup ${parsed.version}.msi`);
+          }
+          tryNames.push('AutoCueEngineDJ.exe');
+
+          for (const nm of tryNames) {
+            if (!nm) continue;
+            const p = path.join(dir, nm);
+            if (fs.existsSync(p) && fs.statSync(p).isFile()) {
+              installerPath = p;
+              installerName = path.basename(p);
+              break;
+            }
+          }
+
+          if (!installerPath) {
+            for (const fe of fileEntries) {
+              if (
+                isUpdatePkgExt(fe.name) &&
+                installerMatchesManifest(fe.name, parsed)
+              ) {
+                installerPath = path.join(dir, fe.name);
+                installerName = fe.name;
+                break;
+              }
+            }
+          }
+
+          if (installerPath) {
+            const pKey =
+              process.platform === 'win32' ? installerPath.toLowerCase() : installerPath;
+            pairedInstallers.add(pKey);
+            installerSha256 = sha256OfFile(installerPath);
+          }
+
+          const hasRemoteUrl = Boolean(parsed && parsed.url && /^https?:\/\//i.test(parsed.url));
+          const isNewerManifest = Boolean(parsed && parsed.version && isVersionNewer(String(parsed.version), appVersion));
+          const isStaleSeed = !installerPath && !isNewerManifest && !hasRemoteUrl;
+
+          if (!isStaleSeed) {
+            const key = process.platform === 'win32' ? jsonPath.toLowerCase() : jsonPath;
+            if (!seenCandidates.has(key)) {
+              seenCandidates.add(key);
+              candidates.push({
+                localPath: jsonPath,
+                folderPath: dir,
+                rawJson,
+                installerPath,
+                installerName,
+                installerSha256,
+              });
+            }
+          }
+        } catch {
+          // skip unreadable json
+        }
+      }
+
+      // Detect standalone installer/update packages (.exe, .msi, .zip) in this folder
+      for (const fe of fileEntries) {
+        if (!isUpdatePkgExt(fe.name)) continue;
+        const low = fe.name.toLowerCase();
+        if (!allowAnyPkg && !low.startsWith('rollin') && !low.startsWith('autocue')) {
+          continue;
+        }
+        const fullPath = path.join(dir, fe.name);
+        const pKey = process.platform === 'win32' ? fullPath.toLowerCase() : fullPath;
+        if (pairedInstallers.has(pKey) || seenCandidates.has(pKey)) continue;
+        seenCandidates.add(pKey);
+        try {
+          candidates.push({
+            localPath: fullPath,
+            folderPath: dir,
+            rawJson: '',
+            installerPath: fullPath,
+            installerName: fe.name,
+            installerSha256: sha256OfFile(fullPath),
+            extractedVersion: extractVersionFromName(fe.name),
+            standaloneFile: true,
+          });
+        } catch {
+          // skip unreadable file
+        }
+      }
+    };
+
+    const walkFolder = (dir, depth, maxDepth, targeted) => {
+      if (depth > maxDepth) return;
+      const baseLow = path.basename(dir).toLowerCase();
+      const isNamedUpdateDir =
+        targeted ||
+        baseLow.includes('rollin') ||
+        baseLow.includes('autocue') ||
+        baseLow === 'updates';
+      inspectDirectory(dir, isNamedUpdateDir);
+
+      for (const sub of [
+        'Rollin Cue Generator',
+        'Rollin Cue Generator Updates',
+        'Rollin Cue Generator Update',
+        'autocue',
+        'updates',
+        'Updates',
+      ]) {
+        const subDir = path.join(dir, sub);
+        if (fs.existsSync(subDir)) {
+          inspectDirectory(subDir, true);
+        }
+      }
+
+      if (depth === maxDepth) return;
+      try {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue;
+          const low = entry.name.toLowerCase();
+          if (low === 'node_modules' || low === '.git' || low === '$recycle.bin') continue;
+          walkFolder(path.join(dir, entry.name), depth + 1, maxDepth, targeted);
+        }
+      } catch {
+        // ignore unreadable directories
+      }
+    };
+
+    const maxDepth = resolvedTarget ? 3 : 1;
+    for (const root of searchRoots) {
+      if (fs.existsSync(root.dir)) {
+        walkFolder(root.dir, 0, maxDepth, root.targeted);
+      }
+    }
+
+    return {
+      checkedFolder: resolvedTarget,
+      candidates,
+    };
+  });
+
+  ipcMain.handle('updater:runInstaller', async (_event, installerPath) => {
+    const abs = path.resolve(String(installerPath || ''));
+    if (!fs.existsSync(abs)) {
+      throw new Error(`Installer not found: ${abs}`);
+    }
+    const low = abs.toLowerCase();
+    if (low.endsWith('.exe') || low.endsWith('.msi')) {
+      const openErr = await shell.openPath(abs);
+      if (!openErr) {
+        return { ok: true, launched: true };
+      }
+      if (low.endsWith('.exe')) {
+        try {
+          const child = spawn(abs, [], {
+            cwd: path.dirname(abs),
+            detached: true,
+            stdio: 'ignore',
+          });
+          child.unref();
+          return { ok: true, launched: true };
+        } catch (err) {
+          return {
+            ok: false,
+            launched: false,
+            error: err instanceof Error ? err.message : openErr,
+          };
+        }
+      }
+      return { ok: false, launched: false, error: openErr };
+    }
+    const errStr = await shell.openPath(abs);
+    if (!errStr) {
+      return { ok: true, launched: true };
+    }
+    shell.showItemInFolder(abs);
+    return { ok: true, launched: false };
+  });
 }
 
 let mainWindow = null;
@@ -282,7 +819,7 @@ function createWindow() {
     minWidth: 1024,
     minHeight: 680,
     title: 'Rollin Cue Generator',
-    backgroundColor: '#12151c',
+    backgroundColor: '#f4f6fa',
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
     autoHideMenuBar: true,
     webPreferences: {

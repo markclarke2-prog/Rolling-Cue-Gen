@@ -22,10 +22,10 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({ dialog, onClose }) =
   const isConfirm = dialog.kind === 'confirm';
   const accentText =
     dialog.kind === 'error'
-      ? 'text-[#ff8f8f]'
+      ? 'text-[#dc2626]'
       : dialog.kind === 'warning'
-      ? 'text-[#eac532]'
-      : 'text-[#37d0e0]';
+      ? 'text-[#b45309]'
+      : 'text-[#0891b2]';
 
   const handleCancel = () => {
     const fn = dialog.onCancel;
@@ -34,20 +34,20 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({ dialog, onClose }) =
   };
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 p-4">
-      <div className="w-full max-w-[540px] bg-[#1a1f29] border border-[#2a3140] rounded-lg shadow-2xl overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-[#222836]">
+    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/45 backdrop-blur-[1px] p-4">
+      <div className="w-full max-w-[540px] bg-[#ffffff] border border-[#d6deea] rounded-lg shadow-xl overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-[#e2e8f0]">
           <h3 className={`text-[15px] font-semibold ${accentText}`}>{dialog.title}</h3>
         </div>
-        <div className="px-5 py-4 text-[13px] text-[#e8ecf4] whitespace-pre-wrap leading-relaxed max-h-[58vh] overflow-y-auto">
+        <div className="px-5 py-4 text-[13px] text-[#141b26] whitespace-pre-wrap leading-relaxed max-h-[58vh] overflow-y-auto">
           {dialog.message}
         </div>
-        <div className="px-5 py-3 bg-[#12151c] border-t border-[#222836] flex justify-end gap-2">
+        <div className="px-5 py-3 bg-[#f4f6fa] border-t border-[#e2e8f0] flex justify-end gap-2">
           {isConfirm && (
             <button
               type="button"
               onClick={handleCancel}
-              className="px-4 py-1.5 rounded bg-[#222836] hover:bg-[#2c3444] text-[13px] text-[#e8ecf4] cursor-pointer"
+              className="px-4 py-1.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[13px] text-[#141b26] cursor-pointer transition-colors"
             >
               {dialog.cancelLabel || 'Cancel'}
             </button>
@@ -59,10 +59,10 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({ dialog, onClose }) =
               onClose();
               if (fn) fn();
             }}
-            className={`px-4 py-1.5 rounded text-[13px] font-semibold cursor-pointer ${
+            className={`px-4 py-1.5 rounded text-[13px] font-semibold cursor-pointer transition-colors ${
               dialog.danger
-                ? 'bg-[#3a2a2e] hover:bg-[#4e353b] text-[#ff8f8f]'
-                : 'bg-[#37d0e0] hover:bg-[#1d9aa8] text-[#06232a]'
+                ? 'bg-[#fee2e2] hover:bg-[#fecaca] border border-[#fca5a5] text-[#b91c1c]'
+                : 'bg-[#0891b2] hover:bg-[#0e7490] text-white'
             }`}
           >
             {isConfirm ? dialog.confirmLabel || 'Yes' : 'OK'}

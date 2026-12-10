@@ -41,6 +41,35 @@ export interface ElectronEngineAPI {
     libraryRoot: string,
     trackPath: string
   ) => Promise<DesktopTrackAudioResult | null>;
+  browseUpdateFolder?: (defaultPath?: string) => Promise<string | null>;
+  browseUpdateFile?: (defaultPath?: string) => Promise<{
+    localPath: string;
+    folderPath: string;
+    rawJson: string;
+    installerPath: string;
+    installerName: string;
+    installerSha256: string;
+    extractedVersion?: string;
+    standaloneFile?: boolean;
+  } | null>;
+  ensureDefaultUpdateFolder?: () => Promise<{ folderPath: string; created: boolean }>;
+  createUpdateFolder?: (targetPath?: string) => Promise<{ folderPath: string; created: boolean } | null>;
+  findUpdateInFolder?: (folderPath?: string) => Promise<{
+    checkedFolder: string;
+    candidates: {
+      localPath: string;
+      folderPath: string;
+      rawJson: string;
+      installerPath: string;
+      installerName: string;
+      installerSha256: string;
+      extractedVersion?: string;
+      standaloneFile?: boolean;
+    }[];
+  }>;
+  runUpdateInstaller?: (
+    installerPath: string
+  ) => Promise<{ ok: boolean; launched: boolean; error?: string }>;
 }
 
 declare global {
@@ -124,6 +153,7 @@ interface SavedHandleRecord {
 const IDB_NAME = 'rollin-cue-locator';
 const IDB_STORE = 'handles';
 const IDB_KEY = 'last-library';
+const IDB_UPDATE_KEY = 'update-folder';
 
 const AUDIO_EXTS = ['.mp3', '.flac', '.wav', '.m4a', '.aac', '.aiff', '.aif', '.ogg', '.opus'];
 
@@ -204,6 +234,77 @@ export async function clearSavedHandles(): Promise<void> {
     await new Promise<void>((resolve) => {
       const tx = db.transaction(IDB_STORE, 'readwrite');
       tx.objectStore(IDB_STORE).delete(IDB_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+    db.close();
+  } catch {
+    // ignore
+  }
+}
+
+export async function saveUpdateFolderHandle(
+  displayPath: string,
+  dirHandle: FileSystemDirectoryHandle
+): Promise<void> {
+  if (typeof indexedDB === 'undefined') return;
+  try {
+    const db = await openLocatorIdb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).put({
+        id: IDB_UPDATE_KEY,
+        displayPath,
+        dirHandle,
+      });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    // ignore
+  }
+}
+
+export async function loadUpdateFolderHandle(): Promise<{
+  displayPath: string;
+  dirHandle: DirHandleWithPerm;
+} | null> {
+  if (typeof indexedDB === 'undefined') return null;
+  try {
+    const db = await openLocatorIdb();
+    const res = await new Promise<{
+      id: string;
+      displayPath: string;
+      dirHandle: DirHandleWithPerm;
+    } | null>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(IDB_UPDATE_KEY);
+      req.onsuccess = () =>
+        resolve(
+          (req.result as {
+            id: string;
+            displayPath: string;
+            dirHandle: DirHandleWithPerm;
+          }) || null
+        );
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    if (!res || !res.dirHandle) return null;
+    return { displayPath: res.displayPath, dirHandle: res.dirHandle };
+  } catch {
+    return null;
+  }
+}
+
+export async function clearUpdateFolderHandle(): Promise<void> {
+  if (typeof indexedDB === 'undefined') return;
+  try {
+    const db = await openLocatorIdb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).delete(IDB_UPDATE_KEY);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     });

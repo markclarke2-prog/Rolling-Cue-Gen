@@ -3,6 +3,7 @@ import * as autocue from '../core/autocue';
 import {
   AppSettings,
   DEFAULTS,
+  LearnedStyleProfile,
   SETTINGS_KEY,
   TemplateItem,
   loadSettings,
@@ -39,7 +40,10 @@ interface SettingsModalProps {
   onSaved: (cfg: AppSettings) => void;
   onClose: () => void;
   onBrowseDb: () => void;
-  onUsbUpdate: () => void;
+  onBrowseUpdateFolder: (currentPath: string) => Promise<string | null>;
+  onCreateUpdateFolder: (currentPath: string) => Promise<string | null>;
+  onLearnStyle: () => Promise<LearnedStyleProfile | null>;
+  onUsbUpdate: (folderPath?: string) => void;
   onNotify: (title: string, message: string, tone?: 'info' | 'warning' | 'error') => void;
 }
 
@@ -77,10 +81,23 @@ function textToTemplate(text: string): { template?: TemplateItem[]; error?: stri
   return { template: out };
 }
 
+function padTextInk(hex: string): string {
+  const h = hex.replace('#', '');
+  if (h.length !== 6) return '#10141c';
+  const r = parseInt(h.slice(0, 2), 16);
+  const g = parseInt(h.slice(2, 4), 16);
+  const b = parseInt(h.slice(4, 6), 16);
+  const lum = (r * 299 + g * 587 + b * 114) / 1000;
+  return lum > 152 ? '#10141c' : '#ffffff';
+}
+
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSaved,
   onClose,
   onBrowseDb,
+  onBrowseUpdateFolder,
+  onCreateUpdateFolder,
+  onLearnStyle,
   onUsbUpdate,
   onNotify,
 }) => {
@@ -92,6 +109,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [mode, setMode] = useState(initial.mode || 'arrangement');
   const [phraseBars, setPhraseBars] = useState(Number(initial.phrase_bars || 8));
   const [overwrite, setOverwrite] = useState(Boolean(initial.overwrite));
+  const [useStyle, setUseStyle] = useState(Boolean(initial.use_style && initial.learned_style?.pads?.length));
+  const [learnedStyle, setLearnedStyle] = useState<LearnedStyleProfile | null>(
+    initial.learned_style || null
+  );
 
   // MIK section
   const [maxCues, setMaxCues] = useState(Number(initialMik.max_cues ?? 8));
@@ -133,6 +154,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   // Updates
   const [updateUrl, setUpdateUrl] = useState(initial.update_url || '');
+  const [updateFolder, setUpdateFolder] = useState(
+    initial.update_folder || DEFAULTS.update_folder
+  );
   const [checkUpdates, setCheckUpdates] = useState(Boolean(initial.check_updates));
 
   // Import
@@ -206,14 +230,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setMode('arrangement');
     setPhraseBars(DEFAULTS.phrase_bars);
     setOverwrite(DEFAULTS.overwrite);
+    setUseStyle(false);
     setDefaultBpm(DEFAULTS.default_bpm);
     setImportExts(new Set(AUDIO_TYPES.map(([, ext]) => ext)));
     applyPreset('arrangement');
     resetCustom();
     setUpdateUrl('');
+    setUpdateFolder(DEFAULTS.update_folder);
     setCheckUpdates(true);
     setReadAudio(true);
     setPreviewBeforeWrite(true);
+  };
+
+  const handleLearnStyleClick = async () => {
+    const profile = await onLearnStyle();
+    if (profile) {
+      setLearnedStyle(profile);
+      setUseStyle(true);
+    }
   };
 
   const handleCheckNow = async () => {
@@ -274,6 +308,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     cfg.mode = mode;
     cfg.phrase_bars = phraseBars;
     cfg.overwrite = overwrite;
+    cfg.learned_style = learnedStyle;
+    cfg.use_style = Boolean(useStyle && learnedStyle?.pads?.length);
     cfg.default_bpm = Math.round(defaultBpm);
     cfg.import_exts = Array.from(importExts);
     cfg.mik = {
@@ -293,6 +329,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     cfg.read_audio = readAudio;
     cfg.preview_before_write = previewBeforeWrite;
     cfg.update_url = updateUrl.trim();
+    cfg.update_folder = updateFolder.trim() || DEFAULTS.update_folder;
     cfg.check_updates = checkUpdates;
     cfg.cue_prefix = cuePrefix.trim() || 'Energy';
     const labels = cueLabels.split(',').map((s) => s.trim());
@@ -308,47 +345,58 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     onClose();
   };
 
+  const styleSummary = learnedStyle?.pads?.length
+    ? `Learned ${learnedStyle.pads.length} pad(s) from ${learnedStyle.tracksUsed} hand-cued track(s): ${learnedStyle.pads
+        .map((p) => `${Math.round(p.frac * 100)}%`)
+        .join(', ')}`
+    : 'Reads tracks with 3 or more hand-set cues and skips program cues marked *.';
+
+  const inputCls =
+    'bg-[#ffffff] border border-[#cbd5e1] rounded px-2.5 py-1 text-[#141b26] focus:outline-none focus:border-[#0891b2]';
+  const secBtnCls =
+    'px-3 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer transition-colors';
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-      <div className="w-full max-w-[900px] max-h-[90vh] bg-[#12151c] border border-[#2a3140] rounded-lg shadow-2xl flex flex-col overflow-hidden">
-        <div className="px-5 py-3 border-b border-[#222836] flex items-center justify-between">
-          <h2 className="text-[16px] font-semibold text-[#e8ecf4]">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 backdrop-blur-[1px] p-4">
+      <div className="w-full max-w-[900px] max-h-[90vh] bg-[#f4f6fa] border border-[#d6deea] rounded-lg shadow-xl flex flex-col overflow-hidden">
+        <div className="px-5 py-3 bg-[#ffffff] border-b border-[#e2e8f0] flex items-center justify-between">
+          <h2 className="text-[16px] font-semibold text-[#141b26]">
             Rollin Cue Generator settings
           </h2>
           <button
             type="button"
             onClick={onClose}
-            className="text-[#8b96a8] hover:text-[#e8ecf4] text-sm px-2 py-1 cursor-pointer"
+            className="text-[#4b586e] hover:text-[#141b26] text-sm px-2 py-1 cursor-pointer"
           >
             ✕
           </button>
         </div>
 
-        {/* Customise cues pinned at top, matching settings_window.py */}
-        <div className="px-5 pt-3 pb-2 border-b border-[#222836]">
-          <fieldset className="border border-[#222836] rounded p-3">
-            <legend className="px-1.5 text-[13px] font-semibold text-[#37d0e0]">
+        {/* Customise cues pinned at top */}
+        <div className="px-5 pt-3 pb-2 bg-[#ffffff] border-b border-[#e2e8f0]">
+          <fieldset className="border border-[#d6deea] bg-[#f8fafc] rounded p-3">
+            <legend className="px-1.5 text-[13px] font-semibold text-[#0891b2]">
               Customise cues
             </legend>
             <div className="grid grid-cols-[150px_1fr] gap-y-2.5 gap-x-3 items-center text-[13px]">
-              <label className="text-[#e8ecf4]">Cue names:</label>
+              <label className="text-[#141b26]">Cue names:</label>
               <div className="flex items-center gap-3">
                 <input
                   type="text"
                   value={cuePrefix}
                   onChange={(e) => setCuePrefix(e.target.value)}
-                  className="w-36 bg-[#222836] border border-[#2a3140] rounded px-2.5 py-1 text-[#e8ecf4] focus:outline-none focus:border-[#37d0e0]"
+                  className={`w-36 ${inputCls}`}
                 />
-                <span className="text-[12px] text-[#8b96a8]">{prefixNote}</span>
+                <span className="text-[12px] text-[#4b586e]">{prefixNote}</span>
               </div>
 
-              <label className="text-[#e8ecf4]">Cue colours:</label>
+              <label className="text-[#141b26]">Cue colours:</label>
               <div className="flex flex-wrap items-center gap-2">
                 {cueColours.map((hex, i) => (
                   <label
                     key={i}
-                    className="relative w-8 h-6 rounded-[3px] flex items-center justify-center text-[11px] font-bold text-[#101010] cursor-pointer border border-[#0d1017] hover:scale-105 transition-transform"
-                    style={{ backgroundColor: hex }}
+                    className="relative w-8 h-6 rounded-[3px] flex items-center justify-center text-[11px] font-bold cursor-pointer border border-slate-900/25 shadow-2xs hover:scale-105 transition-transform"
+                    style={{ backgroundColor: hex, color: padTextInk(hex) }}
                     title={`Colour for pad ${i + 1}`}
                   >
                     {i + 1}
@@ -367,27 +415,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <button
                   type="button"
                   onClick={() => setCueColours([...defaultHexes])}
-                  className="ml-2 px-2.5 py-1 rounded bg-[#222836] hover:bg-[#2c3444] text-[12px] text-[#e8ecf4] cursor-pointer"
+                  className={`ml-2 px-2.5 py-1 text-[12px] rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer`}
                 >
                   Engine colours
                 </button>
               </div>
 
-              <label className="text-[#e8ecf4]">Own names, pad 1-8:</label>
+              <label className="text-[#141b26]">Own names, pad 1-8:</label>
               <div className="flex flex-col gap-1">
                 <input
                   type="text"
                   value={cueLabels}
                   onChange={(e) => setCueLabels(e.target.value)}
                   placeholder="Optional: Intro, Build, Drop, Break, Outro..."
-                  className="w-full max-w-[460px] bg-[#222836] border border-[#2a3140] rounded px-2.5 py-1 text-[#e8ecf4] focus:outline-none focus:border-[#37d0e0]"
+                  className={`w-full max-w-[460px] ${inputCls}`}
                 />
-                <span className="text-[11px] text-[#8b96a8]">
+                <span className="text-[11px] text-[#4b586e]">
                   Separate with commas - blank pads keep the names above.
                 </span>
               </div>
 
-              <label className="text-[#e8ecf4]">Text size:</label>
+              <label className="text-[#141b26]">Text size:</label>
               <div className="flex items-center gap-3">
                 <input
                   type="number"
@@ -395,15 +443,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   max={18}
                   value={cueFontSize}
                   onChange={(e) => setCueFontSize(parseInt(e.target.value || '0', 10))}
-                  className="w-16 bg-[#222836] border border-[#2a3140] rounded px-2 py-1 text-[#e8ecf4] font-mono-num"
+                  className={`w-16 font-mono-num ${inputCls}`}
                 />
-                <span className="text-[12px] text-[#8b96a8]">
+                <span className="text-[12px] text-[#4b586e]">
                   0 = the app&apos;s own size (10). Applies to the track list and playlists.
                 </span>
                 <button
                   type="button"
                   onClick={resetCustom}
-                  className="ml-auto px-2.5 py-1 rounded bg-[#222836] hover:bg-[#2c3444] text-[12px] text-[#e8ecf4] cursor-pointer"
+                  className={`ml-auto px-2.5 py-1 text-[12px] rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer`}
                 >
                   Back to the default cues
                 </button>
@@ -413,23 +461,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         {/* Scrollable body */}
-        <div className="flex-1 overflow-y-auto px-5 py-3 space-y-3 text-[13px]">
+        <div className="flex-1 overflow-y-auto px-5 py-3 space-y-3 text-[13px] text-[#141b26]">
           {/* Library */}
-          <fieldset className="border border-[#222836] rounded p-3 space-y-2">
-            <legend className="px-1.5 text-[13px] font-semibold text-[#37d0e0]">Library</legend>
-            <div className="text-[#e8ecf4]">Engine DJ database (m.db):</div>
+          <fieldset className="border border-[#d6deea] bg-[#ffffff] rounded p-3 space-y-2">
+            <legend className="px-1.5 text-[13px] font-semibold text-[#0891b2]">Library</legend>
+            <div>Engine DJ database (m.db):</div>
             <div className="flex items-center gap-2">
               <input
                 type="text"
                 value={dbPath}
                 onChange={(e) => setDbPath(e.target.value)}
-                className="flex-1 bg-[#222836] border border-[#2a3140] rounded px-2.5 py-1 text-[#e8ecf4]"
+                className={`flex-1 ${inputCls}`}
               />
-              <button
-                type="button"
-                onClick={onBrowseDb}
-                className="px-3 py-1 rounded bg-[#222836] hover:bg-[#2c3444] text-[#e8ecf4] cursor-pointer"
-              >
+              <button type="button" onClick={onBrowseDb} className={secBtnCls}>
                 Browse...
               </button>
             </div>
@@ -438,15 +482,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 type="checkbox"
                 checked={rememberDb}
                 onChange={(e) => setRememberDb(e.target.checked)}
-                className="accent-[#37d0e0]"
+                className="accent-[#0891b2]"
               />
               <span>Open this database automatically next time</span>
             </label>
           </fieldset>
 
-          {/* Cue generation */}
-          <fieldset className="border border-[#222836] rounded p-3 space-y-2">
-            <legend className="px-1.5 text-[13px] font-semibold text-[#37d0e0]">
+          {/* Cue generation (includes Learn my style... & Use my style) */}
+          <fieldset className="border border-[#d6deea] bg-[#ffffff] rounded p-3 space-y-2">
+            <legend className="px-1.5 text-[13px] font-semibold text-[#0891b2]">
               Cue generation
             </legend>
             <div className="grid grid-cols-[160px_1fr] gap-2 items-center">
@@ -454,7 +498,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <select
                 value={mode}
                 onChange={(e) => setMode(e.target.value)}
-                className="bg-[#222836] border border-[#2a3140] rounded px-2.5 py-1 text-[#e8ecf4]"
+                className={inputCls}
               >
                 {SETTINGS_MODES.map(([val, lbl]) => (
                   <option key={val} value={val}>
@@ -470,26 +514,60 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 max={64}
                 value={phraseBars}
                 onChange={(e) => setPhraseBars(parseInt(e.target.value || '8', 10))}
-                className="w-20 bg-[#222836] border border-[#2a3140] rounded px-2 py-1 text-[#e8ecf4] font-mono-num"
+                className={`w-20 font-mono-num ${inputCls}`}
               />
             </div>
+
             <label className="flex items-center gap-2 cursor-pointer pt-1">
               <input
                 type="checkbox"
                 checked={overwrite}
                 onChange={(e) => setOverwrite(e.target.checked)}
-                className="accent-[#37d0e0]"
+                className="accent-[#0891b2]"
               />
               <span>Overwrite cues on tracks that already have them</span>
             </label>
-            <div className="text-[12px] text-[#8b96a8]">
+            <div className="text-[12px] text-[#4b586e]">
               Leave this off and tracks with cues are always skipped.
+            </div>
+
+            {/* Learn my style... & Use my style */}
+            <div className="pt-2 mt-2 border-t border-[#e2e8f0] space-y-1.5">
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  onClick={handleLearnStyleClick}
+                  className="px-3 py-1 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] border border-[#7dd3fc] text-[#0c4a6e] font-semibold cursor-pointer transition-colors"
+                >
+                  Learn my style...
+                </button>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={useStyle}
+                    onChange={(e) => {
+                      if (e.target.checked && !learnedStyle?.pads?.length) {
+                        onNotify(
+                          'Learn my style',
+                          'Click "Learn my style..." first so the app can scan your hand-cued tracks.',
+                          'info'
+                        );
+                        return;
+                      }
+                      setUseStyle(e.target.checked);
+                    }}
+                    className="accent-[#0891b2]"
+                  />
+                  <span className="font-medium">Use my style</span>
+                </label>
+              </div>
+              <div className="text-[12px] text-[#4b586e]">{styleSummary}</div>
             </div>
           </fieldset>
 
           {/* Mixed In Key 11 style cues */}
-          <fieldset className="border border-[#222836] rounded p-3 space-y-2">
-            <legend className="px-1.5 text-[13px] font-semibold text-[#37d0e0]">
+          <fieldset className="border border-[#d6deea] bg-[#ffffff] rounded p-3 space-y-2">
+            <legend className="px-1.5 text-[13px] font-semibold text-[#0891b2]">
               Mixed In Key 11 style cues
             </legend>
             <div className="grid grid-cols-[240px_100px_1fr] gap-y-2 gap-x-3 items-center">
@@ -500,9 +578,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 max={8}
                 value={maxCues}
                 onChange={(e) => setMaxCues(parseInt(e.target.value || '8', 10))}
-                className="w-16 bg-[#222836] border border-[#2a3140] rounded px-2 py-1 font-mono-num"
+                className={`w-16 font-mono-num ${inputCls}`}
               />
-              <span className="text-[12px] text-[#8b96a8]">(Mixed In Key sets up to 8)</span>
+              <span className="text-[12px] text-[#4b586e]">(Mixed In Key sets up to 8)</span>
 
               <label>One candidate cue every (bars):</label>
               <input
@@ -511,7 +589,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 max={64}
                 value={mikBars}
                 onChange={(e) => setMikBars(parseInt(e.target.value || '8', 10))}
-                className="w-16 bg-[#222836] border border-[#2a3140] rounded px-2 py-1 font-mono-num"
+                className={`w-16 font-mono-num ${inputCls}`}
               />
               <span />
 
@@ -522,7 +600,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 max={64}
                 value={startBar}
                 onChange={(e) => setStartBar(parseInt(e.target.value || '1', 10))}
-                className="w-16 bg-[#222836] border border-[#2a3140] rounded px-2 py-1 font-mono-num"
+                className={`w-16 font-mono-num ${inputCls}`}
               />
               <span />
 
@@ -530,7 +608,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <select
                 value={snap}
                 onChange={(e) => setSnap(e.target.value as 'bar' | 'beat')}
-                className="w-24 bg-[#222836] border border-[#2a3140] rounded px-2 py-1"
+                className={`w-24 ${inputCls}`}
               >
                 <option value="bar">bar</option>
                 <option value="beat">beat</option>
@@ -544,7 +622,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 max={64}
                 value={minGapBars}
                 onChange={(e) => setMinGapBars(parseInt(e.target.value || '4', 10))}
-                className="w-16 bg-[#222836] border border-[#2a3140] rounded px-2 py-1 font-mono-num"
+                className={`w-16 font-mono-num ${inputCls}`}
               />
               <span />
 
@@ -552,12 +630,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <select
                 value={naming}
                 onChange={(e) => setNaming(e.target.value as 'energy' | 'cue')}
-                className="w-24 bg-[#222836] border border-[#2a3140] rounded px-2 py-1"
+                className={`w-24 ${inputCls}`}
               >
                 <option value="energy">energy</option>
                 <option value="cue">cue</option>
               </select>
-              <span className="text-[12px] text-[#8b96a8]">
+              <span className="text-[12px] text-[#4b586e]">
                 &quot;energy&quot; = Energy 1-8, &quot;cue&quot; = Cue 1-8
               </span>
 
@@ -565,7 +643,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <select
                 value={colourBy}
                 onChange={(e) => setColourBy(e.target.value)}
-                className="w-24 bg-[#222836] border border-[#2a3140] rounded px-2 py-1"
+                className={`w-24 ${inputCls}`}
               >
                 <option value="energy">energy</option>
                 <option value="cue">cue</option>
@@ -576,12 +654,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <select
                 value={mainCue}
                 onChange={(e) => setMainCue(e.target.value as 'first' | 'start')}
-                className="w-24 bg-[#222836] border border-[#2a3140] rounded px-2 py-1"
+                className={`w-24 ${inputCls}`}
               >
                 <option value="first">first</option>
                 <option value="start">start</option>
               </select>
-              <span className="text-[12px] text-[#8b96a8]">
+              <span className="text-[12px] text-[#4b586e]">
                 &quot;first&quot; = on the first cue, &quot;start&quot; = on the track start
               </span>
             </div>
@@ -592,7 +670,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   type="checkbox"
                   checked={energyWeighted}
                   onChange={(e) => setEnergyWeighted(e.target.checked)}
-                  className="accent-[#37d0e0]"
+                  className="accent-[#0891b2]"
                 />
                 <span>Pick cues at the biggest energy rises (intro and outro covered)</span>
               </label>
@@ -601,7 +679,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   type="checkbox"
                   checked={readAudio}
                   onChange={(e) => setReadAudio(e.target.checked)}
-                  className="accent-[#37d0e0]"
+                  className="accent-[#0891b2]"
                 />
                 <span>
                   Read each track&apos;s audio from start to finish to find its drops and breakdowns (Web Audio decoder ready)
@@ -612,7 +690,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   type="checkbox"
                   checked={previewBeforeWrite}
                   onChange={(e) => setPreviewBeforeWrite(e.target.checked)}
-                  className="accent-[#37d0e0]"
+                  className="accent-[#0891b2]"
                 />
                 <span>Preview the cues before writing them to Engine DJ</span>
               </label>
@@ -621,15 +699,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <button
               type="button"
               onClick={applyMikPreset}
-              className="mt-2 px-3 py-1.5 rounded bg-[#222836] hover:bg-[#2c3444] text-[#e8ecf4] cursor-pointer"
+              className="mt-2 px-3 py-1.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
             >
               Use Mixed In Key 11 defaults
             </button>
           </fieldset>
 
           {/* DJ software presets */}
-          <fieldset className="border border-[#222836] rounded p-3 space-y-2">
-            <legend className="px-1.5 text-[13px] font-semibold text-[#37d0e0]">
+          <fieldset className="border border-[#d6deea] bg-[#ffffff] rounded p-3 space-y-2">
+            <legend className="px-1.5 text-[13px] font-semibold text-[#0891b2]">
               DJ software presets
             </legend>
             <div className="flex items-center gap-3">
@@ -637,7 +715,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <select
                 value={preset}
                 onChange={(e) => applyPreset(e.target.value)}
-                className="w-80 bg-[#222836] border border-[#2a3140] rounded px-2.5 py-1"
+                className={`w-80 ${inputCls}`}
               >
                 <option value="custom">Custom</option>
                 {PRESET_ORDER.map((k) => (
@@ -647,10 +725,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 ))}
               </select>
             </div>
-            <div className="text-[12px] text-[#8b96a8]">
+            <div className="text-[12px] text-[#4b586e]">
               Cues are placed relative to anchors found in the audio (start, drop, breakdown, second drop, fade-out).
             </div>
-            <div className="text-[12px] text-[#e8ecf4]">{presetNote}</div>
+            <div className="text-[12px] text-[#141b26]">{presetNote}</div>
             <div className="flex items-center gap-3 pt-1">
               <label>Breakdown must be at least (bars):</label>
               <input
@@ -659,7 +737,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 max={128}
                 value={brkMinBars}
                 onChange={(e) => setBrkMinBars(parseInt(e.target.value || '16', 10))}
-                className="w-16 bg-[#222836] border border-[#2a3140] rounded px-2 py-1 font-mono-num"
+                className={`w-16 font-mono-num ${inputCls}`}
               />
             </div>
             <div className="pt-1">
@@ -668,42 +746,81 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 rows={6}
                 value={tplText}
                 onChange={(e) => setTplText(e.target.value)}
-                className="w-full bg-[#222836] border border-[#2a3140] rounded p-2 font-mono-num text-[12px] text-[#e8ecf4] focus:outline-none focus:border-[#37d0e0]"
+                className={`w-full p-2 font-mono-num text-[12px] ${inputCls}`}
               />
-              <div className="text-[11px] text-[#8b96a8] mt-1">
+              <div className="text-[11px] text-[#4b586e] mt-1">
                 Anchors: start, drop, breakdown, drop2, fade. One cue per line: label, anchor, beats (e.g. Build, drop, -32)
               </div>
             </div>
           </fieldset>
 
           {/* Updates */}
-          <fieldset className="border border-[#222836] rounded p-3 space-y-2">
-            <legend className="px-1.5 text-[13px] font-semibold text-[#37d0e0]">Updates</legend>
+          <fieldset className="border border-[#d6deea] bg-[#ffffff] rounded p-3 space-y-2.5">
+            <legend className="px-1.5 text-[13px] font-semibold text-[#0891b2]">Updates</legend>
             <div>Update address (update.json):</div>
             <input
               type="text"
               value={updateUrl}
               onChange={(e) => setUpdateUrl(e.target.value)}
               placeholder="https://example.com/update.json"
-              className="w-full bg-[#222836] border border-[#2a3140] rounded px-2.5 py-1 text-[#e8ecf4]"
+              className={`w-full ${inputCls}`}
             />
-            <label className="flex items-center gap-2 cursor-pointer">
+
+            <div className="pt-1">Update folder path (USB stick / local folder):</div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={updateFolder}
+                onChange={(e) => setUpdateFolder(e.target.value)}
+                placeholder="Rollin Cue Generator Updates"
+                className={`flex-1 min-w-[240px] ${inputCls}`}
+              />
+              <button
+                type="button"
+                onClick={async () => {
+                  const chosen = await onBrowseUpdateFolder(updateFolder);
+                  if (chosen) {
+                    setUpdateFolder(chosen);
+                  }
+                }}
+                className={`${secBtnCls} whitespace-nowrap`}
+              >
+                Browse folder...
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const created = await onCreateUpdateFolder(updateFolder);
+                  if (created) {
+                    setUpdateFolder(created);
+                  }
+                }}
+                className="px-3 py-1 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] border border-[#7dd3fc] text-[#0c4a6e] font-medium cursor-pointer whitespace-nowrap transition-colors"
+              >
+                Create folder...
+              </button>
+            </div>
+            <div className="text-[12px] text-[#4b586e]">
+              When using &ldquo;Update from a USB stick / folder...&rdquo;, the app checks this path first for a setup file (.exe, .msi, .zip) or update.json.
+            </div>
+
+            <label className="flex items-center gap-2 cursor-pointer pt-0.5">
               <input
                 type="checkbox"
                 checked={checkUpdates}
                 onChange={(e) => setCheckUpdates(e.target.checked)}
-                className="accent-[#37d0e0]"
+                className="accent-[#0891b2]"
               />
               <span>Check once a day for a newer version</span>
             </label>
-            <div className="text-[12px] text-[#8b96a8]">
+            <div className="text-[12px] text-[#4b586e]">
               Empty = no checking. The check is a plain download of that small file - nothing about you is sent.
             </div>
           </fieldset>
 
           {/* Adding audio files */}
-          <fieldset className="border border-[#222836] rounded p-3 space-y-2">
-            <legend className="px-1.5 text-[13px] font-semibold text-[#37d0e0]">
+          <fieldset className="border border-[#d6deea] bg-[#ffffff] rounded p-3 space-y-2">
+            <legend className="px-1.5 text-[13px] font-semibold text-[#0891b2]">
               Adding audio files
             </legend>
             <div className="flex items-center gap-3">
@@ -714,7 +831,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 max={250}
                 value={defaultBpm}
                 onChange={(e) => setDefaultBpm(parseFloat(e.target.value || '128'))}
-                className="w-20 bg-[#222836] border border-[#2a3140] rounded px-2 py-1 font-mono-num"
+                className={`w-20 font-mono-num ${inputCls}`}
               />
             </div>
             <div className="flex items-start gap-4 pt-1">
@@ -731,7 +848,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         else next.delete(ext);
                         setImportExts(next);
                       }}
-                      className="accent-[#37d0e0]"
+                      className="accent-[#0891b2]"
                     />
                     <span>
                       {name} ({ext})
@@ -740,15 +857,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 ))}
               </div>
             </div>
-            <div className="text-[12px] text-[#8b96a8]">
+            <div className="text-[12px] text-[#4b586e]">
               A beat grid is built from each file&apos;s BPM, first beat on sample 0.
             </div>
           </fieldset>
         </div>
 
         {/* Bottom action bar */}
-        <div className="px-5 py-2.5 border-t border-[#222836] bg-[#12151c] space-y-1.5">
-          <div className="text-[11px] text-[#8b96a8]">
+        <div className="px-5 py-2.5 border-t border-[#e2e8f0] bg-[#ffffff] space-y-1.5">
+          <div className="text-[11px] text-[#64748b]">
             Saved to browser storage ({SETTINGS_KEY})
           </div>
           <div className="flex items-center justify-between">
@@ -756,40 +873,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <button
                 type="button"
                 onClick={restoreDefaults}
-                className="px-3 py-1.5 rounded bg-[#222836] hover:bg-[#2c3444] text-[13px] cursor-pointer"
+                className="px-3 py-1.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] text-[13px] cursor-pointer"
               >
                 Restore defaults
               </button>
               <button
                 type="button"
                 onClick={handleCheckNow}
-                className="px-3 py-1.5 rounded bg-[#222836] hover:bg-[#2c3444] text-[13px] cursor-pointer"
+                className="px-3 py-1.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] text-[13px] cursor-pointer"
               >
                 Check for updates
               </button>
               <button
                 type="button"
                 onClick={() => {
+                  const current = loadSettings();
+                  current.update_folder = updateFolder.trim() || DEFAULTS.update_folder;
+                  saveSettings(current);
                   onClose();
-                  onUsbUpdate();
+                  onUsbUpdate(current.update_folder);
                 }}
-                className="px-3 py-1.5 rounded bg-[#222836] hover:bg-[#2c3444] text-[13px] cursor-pointer"
+                className="px-3 py-1.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] text-[13px] cursor-pointer"
               >
-                Update from USB...
+                Update from folder...
               </button>
             </div>
             <div className="flex items-center gap-2">
               <button
                 type="button"
                 onClick={onClose}
-                className="px-4 py-1.5 rounded bg-[#222836] hover:bg-[#2c3444] text-[13px] cursor-pointer"
+                className="px-4 py-1.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] text-[13px] cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="button"
                 onClick={handleSave}
-                className="px-4 py-1.5 rounded bg-[#37d0e0] hover:bg-[#1d9aa8] text-[#06232a] font-semibold text-[13px] cursor-pointer"
+                className="px-4 py-1.5 rounded bg-[#0891b2] hover:bg-[#0e7490] text-white font-semibold text-[13px] cursor-pointer"
               >
                 Save
               </button>
