@@ -6,7 +6,7 @@
  */
 
 import { DirHandleWithPerm, FileHandleWithPerm } from './libraryLocator';
-import { APP_VERSION } from './settingsStore';
+import { APP_VERSION, GITHUB_RELEASES_URL } from './settingsStore';
 
 export { APP_VERSION };
 
@@ -17,6 +17,7 @@ export interface UpdateCheckResult {
   version?: string;
   notes?: string;
   url?: string;
+  releasePage?: string;
   sha256?: string;
   size?: number;
   local?: string;
@@ -107,6 +108,7 @@ export function parseUpdateJson(raw: string, localName?: string): UpdateCheckRes
       version: String(data.version),
       notes: String(notes),
       url: String(data.url || ''),
+      releasePage: String(data.releasePage || ''),
       sha256: String(data.sha256 || '').toLowerCase(),
       size: Number(data.size || 0),
       local: localName,
@@ -158,15 +160,52 @@ export async function computeSha256Hex(blob: Blob): Promise<string> {
     .join('');
 }
 
+export function resolveOnlineDownloadUrl(
+  info: UpdateCheckResult,
+  manifestUrl?: string
+): string {
+  const direct = (info.url || '').trim();
+  if (/^https?:\/\//i.test(direct)) return direct;
+  const relPage = (info.releasePage || '').trim();
+  if (/^https?:\/\//i.test(relPage)) return relPage;
+
+  const src = (manifestUrl || '').trim();
+  const ghMatch = src.match(
+    /^https?:\/\/(?:raw\.githubusercontent\.com|github\.com)\/([^/]+)\/([^/]+)/i
+  );
+  if (ghMatch) {
+    const [, owner, repo] = ghMatch;
+    return `https://github.com/${owner}/${repo}/releases`;
+  }
+  if (direct && /^https?:\/\//i.test(src)) {
+    try {
+      return new URL(direct, src).href;
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  return GITHUB_RELEASES_URL;
+}
+
+function safeUrlTail(url: string): string {
+  const raw = url.split('?')[0].split('/').pop() || '';
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 function pickInstallerNameCandidates(info: UpdateCheckResult): string[] {
   const out: string[] = [];
   if (info.url) {
-    const tail = info.url.split('?')[0].split('/').pop();
+    const tail = safeUrlTail(info.url);
     if (tail) out.push(tail.toLowerCase());
   }
   if (info.version) {
     out.push(`rollin cue generator setup ${info.version}.exe`.toLowerCase());
     out.push(`rollin-cue-generator-setup-${info.version}.exe`.toLowerCase());
+    out.push(`rollin.cue.generator.setup.${info.version}.exe`.toLowerCase());
     out.push(`autocue-enginedj-setup-${info.version}.exe`.toLowerCase());
     out.push(`rollin cue generator setup ${info.version}.msi`.toLowerCase());
     out.push(`rollin-cue-generator-${info.version}.zip`.toLowerCase());
@@ -181,7 +220,7 @@ function installerMatchesManifestVersion(
 ): boolean {
   if (!manifest.version) return true;
   if (manifest.url) {
-    const tail = manifest.url.split('?')[0].split('/').pop()?.toLowerCase();
+    const tail = safeUrlTail(manifest.url).toLowerCase();
     if (tail && tail === installerFilename.toLowerCase()) return true;
   }
   const fileVer = extractVersionFromFilename(installerFilename);

@@ -52,6 +52,9 @@ for (const rel of [
       const m = JSON.parse(fs.readFileSync(p, 'utf8'));
       m.version = next;
       m.url = `Rollin Cue Generator Setup ${next}.exe`;
+      if (!m.releasePage && rel !== 'windows-installer/updates/update.json') {
+        m.releasePage = 'https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases';
+      }
       fs.writeFileSync(p, JSON.stringify(m, null, 2) + '\n');
     } catch {
       // ignore invalid json

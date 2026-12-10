@@ -76,6 +76,7 @@ import {
   findDesktopUpdatesInFolder,
   isUpdatePackageFilename,
   parseUpdateJson,
+  resolveOnlineDownloadUrl,
   runDesktopUpdateInstaller,
   scanDirectoryForUpdates,
   scanFileListForUpdates,
@@ -483,6 +484,40 @@ export default function App() {
     let cancelled = false;
     (async () => {
       const startupCfg = loadSettings();
+
+      // Silent daily GitHub update check when enabled
+      const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+      if (
+        startupCfg.check_updates &&
+        startupCfg.update_url?.trim() &&
+        Date.now() - Number(startupCfg.last_update_check || 0) > ONE_DAY_MS
+      ) {
+        const checkedAt = Date.now();
+        checkUpdatesOnline(startupCfg.update_url)
+          .then(async (res) => {
+            if (cancelled) return;
+            const latest = loadSettings();
+            latest.last_update_check = checkedAt;
+            saveSettings(latest);
+            setCfg((prev) => ({ ...prev, last_update_check: checkedAt }));
+            if (res.ok && res.newer) {
+              const dlUrl = resolveOnlineDownloadUrl(res, latest.update_url);
+              const go = await askConfirm(
+                'Update available',
+                `A newer version is available: v${res.version} (you have v${APP_VERSION}).\n\n${res.notes || ''}\n\nOpen download link now?`,
+                { confirmLabel: 'Download update' }
+              );
+              if (go && dlUrl) {
+                const a = document.createElement('a');
+                a.href = dlUrl;
+                a.target = '_blank';
+                a.rel = 'noopener noreferrer';
+                a.click();
+              }
+            }
+          })
+          .catch(() => {});
+      }
 
       // 1. Desktop Electron: ensure update folder + open remembered DB or auto-scan
       if (isDesktopApp()) {
@@ -1895,6 +1930,8 @@ export default function App() {
     }
     setStatus('Checking for updates ...');
     const res = await checkUpdatesOnline(url);
+    const checkedAt = Date.now();
+    persistConfig({ last_update_check: checkedAt });
     if (!res.ok) {
       showAlert('Updates', res.error || 'Could not check for updates.', 'warning');
       setStatus('Update check failed.');
@@ -1905,10 +1942,20 @@ export default function App() {
       setStatus(`Up to date - version ${APP_VERSION}.`);
       return;
     }
-    showAlert(
+    const dlUrl = resolveOnlineDownloadUrl(res, url);
+    const go = await askConfirm(
       'Update available',
-      `A newer version is available: ${res.version}\nYou have ${APP_VERSION}.\n\n${res.notes || ''}`
+      `A newer version is available: ${res.version}\nYou have ${APP_VERSION}.\n\n${res.notes || ''}\n\nDownload update from GitHub now?`,
+      { confirmLabel: 'Download update' }
     );
+    if (go && dlUrl) {
+      const a = document.createElement('a');
+      a.href = dlUrl;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.click();
+      setStatus(`Opened update download: v${res.version}`);
+    }
   };
 
   const handleBrowseUpdateFolder = async (

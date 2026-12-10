@@ -77,6 +77,12 @@ export interface AppSettings {
   window: string;
 }
 
+export const GITHUB_REPO = 'markclarke2-prog/Rolling-Cue-Gen';
+export const GITHUB_URL = `https://github.com/${GITHUB_REPO}`;
+export const GITHUB_RELEASES_URL = `${GITHUB_URL}/releases`;
+export const DEFAULT_UPDATE_URL = `https://raw.githubusercontent.com/${GITHUB_REPO}/main/updates/update.json`;
+const UPDATE_URL_WIRED_KEY = 'RollinCue_github_wired_v1';
+
 export const DEFAULTS: AppSettings = {
   db_path: 'Engine Library/Database2/m.db (Demo Library)',
   mode: 'arrangement',
@@ -96,7 +102,7 @@ export const DEFAULTS: AppSettings = {
   cue_labels: [],
   cue_colours: [],
   cue_font_size: 0,
-  update_url: '',
+  update_url: DEFAULT_UPDATE_URL,
   update_folder: 'Rollin Cue Generator Updates',
   check_updates: true,
   last_update_check: 0,
@@ -134,6 +140,12 @@ export function loadSettings(): AppSettings {
         }
       }
     }
+    if (!localStorage.getItem(UPDATE_URL_WIRED_KEY)) {
+      if (!data.update_url || !String(data.update_url).trim()) {
+        data.update_url = DEFAULT_UPDATE_URL;
+      }
+      localStorage.setItem(UPDATE_URL_WIRED_KEY, '1');
+    }
   } catch {
     // ignore corrupted storage
   }
@@ -156,6 +168,7 @@ export function saveSettings(data: AppSettings): boolean {
       clean[k] = data[k] !== undefined ? data[k] : DEFAULTS[k];
     }
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(clean, null, 2));
+    localStorage.setItem(UPDATE_URL_WIRED_KEY, '1');
     return true;
   } catch {
     return false;

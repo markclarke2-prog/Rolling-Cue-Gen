@@ -3,13 +3,14 @@ import * as autocue from '../core/autocue';
 import {
   AppSettings,
   DEFAULTS,
+  DEFAULT_UPDATE_URL,
   LearnedStyleProfile,
   SETTINGS_KEY,
   TemplateItem,
   loadSettings,
   saveSettings,
 } from '../core/settingsStore';
-import { APP_VERSION, checkUpdatesOnline } from '../core/updater';
+import { APP_VERSION, checkUpdatesOnline, resolveOnlineDownloadUrl } from '../core/updater';
 
 export const AUDIO_TYPES: [string, string][] = [
   ['MP3', '.mp3'],
@@ -153,7 +154,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [cueFontSize, setCueFontSize] = useState(Number(initial.cue_font_size || 0));
 
   // Updates
-  const [updateUrl, setUpdateUrl] = useState(initial.update_url || '');
+  const [updateUrl, setUpdateUrl] = useState(initial.update_url ?? DEFAULT_UPDATE_URL);
   const [updateFolder, setUpdateFolder] = useState(
     initial.update_folder || DEFAULTS.update_folder
   );
@@ -235,7 +236,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setImportExts(new Set(AUDIO_TYPES.map(([, ext]) => ext)));
     applyPreset('arrangement');
     resetCustom();
-    setUpdateUrl('');
+    setUpdateUrl(DEFAULT_UPDATE_URL);
     setUpdateFolder(DEFAULTS.update_folder);
     setCheckUpdates(true);
     setReadAudio(true);
@@ -252,7 +253,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const handleCheckNow = async () => {
     if (!updateUrl.trim()) {
-      onNotify('Updates', 'Put the update.json address in first, or press Cancel.', 'info');
+      onNotify('Updates', 'Put the update.json address in first, or click "Use GitHub URL".', 'info');
       return;
     }
     const res = await checkUpdatesOnline(updateUrl);
@@ -264,9 +265,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onNotify('Updates', `You have the latest version (${APP_VERSION}).`, 'info');
       return;
     }
+    const dlUrl = resolveOnlineDownloadUrl(res, updateUrl);
+    if (dlUrl) {
+      const a = document.createElement('a');
+      a.href = dlUrl;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.click();
+    }
     onNotify(
       'Updates',
-      `A newer version is available: ${res.version}\n\n${res.notes || ''}`,
+      `A newer version is available: ${res.version}\n\n${res.notes || ''}${
+        dlUrl ? `\n\nDownload: ${dlUrl}` : ''
+      }`,
       'info'
     );
   };
@@ -758,13 +769,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <fieldset className="border border-[#d6deea] bg-[#ffffff] rounded p-3 space-y-2.5">
             <legend className="px-1.5 text-[13px] font-semibold text-[#0891b2]">Updates</legend>
             <div>Update address (update.json):</div>
-            <input
-              type="text"
-              value={updateUrl}
-              onChange={(e) => setUpdateUrl(e.target.value)}
-              placeholder="https://example.com/update.json"
-              className={`w-full ${inputCls}`}
-            />
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={updateUrl}
+                onChange={(e) => setUpdateUrl(e.target.value)}
+                placeholder={DEFAULT_UPDATE_URL}
+                className={`flex-1 min-w-[240px] ${inputCls}`}
+              />
+              <button
+                type="button"
+                onClick={() => setUpdateUrl(DEFAULT_UPDATE_URL)}
+                className={`${secBtnCls} whitespace-nowrap`}
+              >
+                Use GitHub URL
+              </button>
+            </div>
 
             <div className="pt-1">Update folder path (USB stick / local folder):</div>
             <div className="flex flex-wrap items-center gap-2">
