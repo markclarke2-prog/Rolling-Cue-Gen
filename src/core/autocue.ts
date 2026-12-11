@@ -8,6 +8,12 @@ import { DEFAULT_COLOURS, type BeatData, type QuickCueSlot } from './engineLib';
 import type { BandCurves } from './energy';
 import { analyseStructure } from './structure';
 import type { MikOptions, TemplateItem } from './settingsStore';
+import {
+  analyzeTrackSense,
+  fluidBeatTimes,
+  fluidBeatToSample,
+  fluidSampleToBeat,
+} from './djayPro';
 
 export const BEATS_PER_BAR = 4;
 export const MAX_CUES = 8;
@@ -249,6 +255,24 @@ export const PRESETS: Record<string, PresetDef> = {
     },
     note: 'intro, build, drop, second drop, outro',
   },
+  djay_tracksense: {
+    mode: 'djay_tracksense',
+    label: 'djay Pro 6 (TrackSense + Fluid Grid)',
+    opts: {
+      mode: 'djay_tracksense',
+      max_cues: 8,
+      snap: 'bar',
+      min_gap_bars: 4,
+      naming: 'labels',
+      colour_by: 'section',
+      main_cue: 'first',
+      structure_min_bars: 8,
+      structure_max_bars: 64,
+      breakdown_min_bars: 16,
+      energy_weighted: true,
+    },
+    note: 'TrackSense adaptive cues mapped across Song Structure & Fluid Beatgrid phrase boundaries',
+  },
   engine: {
     mode: 'engine',
     label: 'Engine DJ (8 pads, phrases)',
@@ -338,41 +362,48 @@ export function effectiveOpts(mode: string, opts?: GenOpts): GenOpts {
 // ------------------------------------------------------------------- grid
 
 export function gridOrigin(beat: BeatData): number {
-  const grid = beat.grid || [];
-  if (grid.length < 2) return 0.0;
-  const { pos: p0, beat: b0 } = grid[0];
-  const { pos: p1, beat: b1 } = grid[grid.length - 1];
+  const markers = [...(beat.grid || [])].sort((a, b) => a.beat - b.beat || a.pos - b.pos);
+  if (markers.length < 2) return 0.0;
+  const { pos: p0, beat: b0 } = markers[0];
+  const { pos: p1, beat: b1 } = markers[1];
   if (b1 === b0) return 0.0;
   const step = (p1 - p0) / (b1 - b0);
   return p0 + (0 - b0) * step;
 }
 
 export function beatTimes(beat: BeatData): [number, number][] {
-  const grid = beat.grid;
-  if (!grid || grid.length < 2) return [];
-  const { pos: p0, beat: b0 } = grid[0];
-  const { pos: p1, beat: b1 } = grid[grid.length - 1];
-  if (b1 === b0) return [];
-  const step = (p1 - p0) / (b1 - b0);
-  if (step <= 0) return [];
-  const out: [number, number][] = [];
-  let b = 0;
-  let pos = p0 + (b - b0) * step;
-  const end = beat.length || p1;
-  while (pos < end && out.length < 200000) {
-    out.push([pos, b]);
-    b += 1;
-    pos = p0 + (b - b0) * step;
-  }
-  return out;
+  return fluidBeatTimes(beat);
+}
+
+export function snapPosFluid(
+  beat: BeatData,
+  pos: number,
+  unit: 'bar' | 'beat'
+): number {
+  const beatNum = fluidSampleToBeat(beat, pos);
+  const snappedBeat =
+    unit === 'beat'
+      ? Math.round(beatNum)
+      : Math.round(beatNum / BEATS_PER_BAR) * BEATS_PER_BAR;
+  return Math.max(0, Math.round(fluidBeatToSample(beat, snappedBeat) * 1000) / 1000);
+}
+
+export function barNumberForPos(beat: BeatData, pos: number): number | null {
+  if (!beat.grid || beat.grid.length < 2) return null;
+  const b = fluidSampleToBeat(beat, pos);
+  return Math.max(1, Math.round(b / BEATS_PER_BAR) + 1);
 }
 
 export function snapPos(
   pos: number,
   step: number,
   unit: 'bar' | 'beat',
-  origin = 0.0
+  origin = 0.0,
+  beat?: BeatData | null
 ): number {
+  if (beat && beat.grid && beat.grid.length > 2) {
+    return snapPosFluid(beat, pos, unit);
+  }
   if (step <= 0) return pos;
   const unitBeats = unit === 'beat' ? 1 : BEATS_PER_BAR;
   let n = Math.round((pos - origin) / step);
@@ -829,7 +860,7 @@ function structureCues(
     const pad: GenOpts = { ...o, _section: s.label };
     cues.push({
       label: s.label.slice(0, 40),
-      pos: snapPos(s.pos, step, o.snap || 'bar', origin),
+      pos: snapPos(s.pos, step, o.snap || 'bar', origin, beat),
       colour: colourFor(cues.length, pad, energy),
       energy,
       section: s.label,
@@ -1069,13 +1100,91 @@ function arrangementCues(
     };
     cues.push({
       label,
-      pos,
+      pos: snapPosFluid(beat, fluidBeatToSample(beat, bar * BEATS_PER_BAR), 'bar'),
       colour: colourFor(cues.length, pad, energy),
       energy,
       group,
     });
   }
   return cues;
+}
+
+function djayTrackSenseCues(
+  beat: BeatData,
+  samples: [number, number][] | null | undefined,
+  o: GenOpts,
+  step: number,
+  origin: number,
+  bands?: BandCurves | null
+): QuickCueSlot[] {
+  const points = arrangementPoints(
+    beat,
+    samples,
+    o.structure_min_bars ?? 8,
+    o.structure_max_bars ?? 64,
+    bands
+  );
+  if (!points.length) {
+    return structureCues(beat, samples, o, step, origin);
+  }
+  const ts = analyzeTrackSense(
+    {
+      id: 0,
+      title: '',
+      artist: '',
+      bpmAnalyzed: beat.sample_rate && step ? (beat.sample_rate * 60) / step : 128,
+      length: Math.round((beat.length || 0) / (beat.sample_rate || 44100)),
+      path: '',
+      key: null,
+      quickCues: null,
+      full_path: '',
+      sample_rate: beat.sample_rate || 44100,
+    },
+    beat,
+    bands
+  );
+
+  const labelByPoint = (idx: number, rawLabel: string): string => {
+    switch (idx) {
+      case 0:
+        return 'Mix In';
+      case 1:
+        return ts && ts.vocalPresence >= 62 ? 'Vocal / Groove' : 'Phrase 1';
+      case 2:
+        return 'Build-Up';
+      case 3:
+        return 'Drop 1';
+      case 4:
+        return 'Breakdown';
+      case 5:
+        return 'Rebuild';
+      case 6:
+        return ts && ts.energyRating >= 8 ? 'Peak Drop 2' : 'Drop 2';
+      case 7:
+        return 'Mix Out';
+      default:
+        return rawLabel;
+    }
+  };
+
+  const sectionForIdx = (idx: number): string =>
+    ['Intro', 'Groove', 'Build', 'Drop', 'Breakdown', 'Build', 'Chorus', 'Outro'][idx] ||
+    'Groove';
+
+  return points.slice(0, MAX_CUES).map(([, , bar], idx) => {
+    const rawPos = fluidBeatToSample(beat, bar * BEATS_PER_BAR);
+    const pos = snapPosFluid(beat, rawPos, o.snap === 'beat' ? 'beat' : 'bar');
+    const energy = energyOf(samples || [], step, pos);
+    const section = sectionForIdx(idx);
+    const pad: GenOpts = { ...o, colour_by: 'section', _section: section };
+    return {
+      label: labelByPoint(idx, section),
+      pos,
+      colour: colourFor(idx, pad, energy),
+      energy,
+      section,
+    };
+  });
 }
 
 function templateCues(
@@ -1154,6 +1263,8 @@ export function generateCues(
     return structureCues(beat, samples, o, step, origin);
   } else if (effectiveMode === 'arrangement') {
     return arrangementCues(beat, samples, o, step, origin, bands);
+  } else if (effectiveMode === 'djay_tracksense') {
+    return djayTrackSenseCues(beat, samples, o, step, origin, bands);
   } else if (effectiveMode === 'template') {
     const tpl = templateCues(beat, samples, o);
     if (!tpl.length) return [];
@@ -1162,21 +1273,21 @@ export function generateCues(
     for (let i = 0; i < Math.min(tpl.length, maxCues); i++) {
       const c = tpl[i];
       const energy = energyOf(samples || [], step, c.pos);
-      out.push({
-        label: o.cue_labels && o.cue_labels.length ? cueLabel(i, o, energy) : c.label,
-        pos: snapPos(c.pos, step, o.snap || 'bar', origin),
-        colour: colourFor(i, o, energy),
-        energy,
-      });
+    out.push({
+      label: o.cue_labels && o.cue_labels.length ? cueLabel(i, o, energy) : c.label,
+      pos: snapPos(c.pos, step, o.snap || 'bar', origin, beat),
+      colour: colourFor(i, o, energy),
+      energy,
+    });
+  }
+  const gap = (o.min_gap_bars ?? 2) * BEATS_PER_BAR * step;
+  const kept: QuickCueSlot[] = [];
+  for (const c of out) {
+    if (!kept.length || Math.abs(c.pos - kept[kept.length - 1].pos) >= gap - 1e-6) {
+      kept.push(c);
     }
-    const gap = (o.min_gap_bars ?? 2) * BEATS_PER_BAR * step;
-    const kept: QuickCueSlot[] = [];
-    for (const c of out) {
-      if (!kept.length || Math.abs(c.pos - kept[kept.length - 1].pos) >= gap - 1e-6) {
-        kept.push(c);
-      }
-    }
-    return kept;
+  }
+  return kept;
   } else if (effectiveMode === 'mik') {
     positions = mikPositions(beats, step, o, samples);
   } else {
@@ -1187,7 +1298,7 @@ export function generateCues(
   }
 
   const unit = effectiveMode === 'mik' ? o.snap || 'bar' : 'beat';
-  positions = positions.map((p) => snapPos(p, step, unit, origin));
+  positions = positions.map((p) => snapPos(p, step, unit, origin, beat));
   const gap =
     (effectiveMode === 'mik' ? o.min_gap_bars ?? 4 : minGapBars) *
     BEATS_PER_BAR *

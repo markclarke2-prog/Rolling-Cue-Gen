@@ -132,12 +132,37 @@ function isLikelyUpdateManifestObject(raw: string): boolean {
   }
 }
 
+export function normalizeUpdateManifestUrl(rawUrl: string): string {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+
+  // Allow pasting a GitHub repository URL directly (e.g. https://github.com/owner/repo)
+  const repoRoot = trimmed.match(
+    /^https?:\/\/github\.com\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/i
+  );
+  if (repoRoot) {
+    return `https://raw.githubusercontent.com/${repoRoot[1]}/${repoRoot[2]}/main/updates/update.json`;
+  }
+
+  // Convert GitHub /blob/<branch>/... URLs to raw.githubusercontent.com
+  const blobMatch = trimmed.match(
+    /^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/(.+)$/i
+  );
+  if (blobMatch) {
+    return `https://raw.githubusercontent.com/${blobMatch[1]}/${blobMatch[2]}/${blobMatch[3]}`;
+  }
+
+  return trimmed;
+}
+
 export async function checkUpdatesOnline(url: string): Promise<UpdateCheckResult> {
-  if (!url.trim()) {
+  const normalized = normalizeUpdateManifestUrl(url);
+  if (!normalized) {
     return { ok: false, error: 'No update address is set.' };
   }
   try {
-    const resp = await fetch(url.trim(), { cache: 'no-store' });
+    const fetchUrl = `${normalized}${normalized.includes('?') ? '&' : '?'}t=${Date.now()}`;
+    const resp = await fetch(fetchUrl, { cache: 'no-store' });
     if (!resp.ok) {
       return { ok: false, error: `The update server answered ${resp.status}.` };
     }
@@ -166,17 +191,8 @@ export function resolveOnlineDownloadUrl(
 ): string {
   const direct = (info.url || '').trim();
   if (/^https?:\/\//i.test(direct)) return direct;
-  const relPage = (info.releasePage || '').trim();
-  if (/^https?:\/\//i.test(relPage)) return relPage;
 
-  const src = (manifestUrl || '').trim();
-  const ghMatch = src.match(
-    /^https?:\/\/(?:raw\.githubusercontent\.com|github\.com)\/([^/]+)\/([^/]+)/i
-  );
-  if (ghMatch) {
-    const [, owner, repo] = ghMatch;
-    return `https://github.com/${owner}/${repo}/releases`;
-  }
+  const src = normalizeUpdateManifestUrl(manifestUrl || '');
   if (direct && /^https?:\/\//i.test(src)) {
     try {
       return new URL(direct, src).href;
@@ -184,7 +200,68 @@ export function resolveOnlineDownloadUrl(
       // ignore invalid URL
     }
   }
+
+  const relPage = (info.releasePage || '').trim();
+  if (/^https?:\/\//i.test(relPage)) return relPage;
+
+  const ghMatch = src.match(
+    /^https?:\/\/(?:raw\.githubusercontent\.com|github\.com)\/([^/]+)\/([^/]+)/i
+  );
+  if (ghMatch) {
+    const [, owner, repo] = ghMatch;
+    return `https://github.com/${owner}/${repo}/releases`;
+  }
   return GITHUB_RELEASES_URL;
+}
+
+export async function triggerOnlinePackageDownload(
+  dlUrl: string,
+  expectedFilename?: string
+): Promise<'downloaded' | 'opened'> {
+  const cleanName =
+    expectedFilename ||
+    safeUrlTail(dlUrl) ||
+    'Rollin-Cue-Generator-update.zip';
+
+  const cleanUrlPath = dlUrl.split('?')[0];
+  const isDirectPackage =
+    /\.(zip|exe|msi|json)$/i.test(cleanUrlPath) &&
+    /^https?:\/\//i.test(dlUrl);
+
+  if (isDirectPackage) {
+    try {
+      const fetchUrl = `${dlUrl}${dlUrl.includes('?') ? '&' : '?'}t=${Date.now()}`;
+      const resp = await fetch(fetchUrl, { cache: 'no-store' });
+      if (resp.ok) {
+        const blob = await resp.blob();
+        if (/\.zip$/i.test(cleanUrlPath)) {
+          const head = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
+          if (blob.size < 64 || head[0] !== 0x50 || head[1] !== 0x4b) {
+            throw new Error('Not a valid ZIP archive');
+          }
+        }
+        const objUrl = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = objUrl;
+        a.download = cleanName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+        return 'downloaded';
+      }
+    } catch {
+      // fall back to opening link directly
+    }
+  }
+
+  const a = document.createElement('a');
+  a.href = dlUrl;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  if (isDirectPackage) a.download = cleanName;
+  a.click();
+  return 'opened';
 }
 
 function safeUrlTail(url: string): string {
@@ -655,4 +732,26 @@ export async function runDesktopUpdateInstaller(
     return { ok: false, launched: false };
   }
   return window.electronAPI.runUpdateInstaller(installerPath);
+}
+
+export async function openDesktopUpdateFolder(
+  folderPath?: string
+): Promise<{ folderPath: string; opened: boolean } | null> {
+  if (!window.electronAPI?.openUpdateFolder) return null;
+  return window.electronAPI.openUpdateFolder(folderPath);
+}
+
+export async function downloadDesktopUpdateToFolder(
+  downloadUrl: string,
+  folderPath?: string,
+  expectedSha256?: string
+) {
+  if (!window.electronAPI?.downloadUpdateToFolder) {
+    return null;
+  }
+  return window.electronAPI.downloadUpdateToFolder(
+    downloadUrl,
+    folderPath,
+    expectedSha256
+  );
 }

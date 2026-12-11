@@ -53,34 +53,123 @@ function resolveDistDir() {
   return path.resolve(__dirname, '..', 'dist');
 }
 
+const { execSync } = require('child_process');
+
+const ENGINE_SKIP_DIRS = new Set([
+  'windows',
+  'program files',
+  'program files (x86)',
+  'programdata',
+  'appdata',
+  '$recycle.bin',
+  'system volume information',
+  'recovery',
+  'node_modules',
+  '.git',
+  '.cache',
+]);
+
 function libraryRootFromDb(dbPath) {
-  return path.dirname(path.dirname(path.resolve(dbPath)));
+  const abs = path.resolve(dbPath);
+  const parent = path.dirname(abs);
+  if (path.basename(parent).toLowerCase() === 'database2') {
+    return path.dirname(parent);
+  }
+  return parent;
+}
+
+function resolveWindowsShellFolders() {
+  const dirs = [];
+  if (process.platform !== 'win32') return dirs;
+  try {
+    const out = execSync(
+      'reg query "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders"',
+      { encoding: 'utf8', windowsHide: true, timeout: 1500 }
+    );
+    const keys = ['My Music', 'Personal', 'Desktop', '{374DE290-123F-4565-9164-39C4925E467B}'];
+    for (const line of out.split(/\r?\n/)) {
+      for (const k of keys) {
+        if (line.includes(k)) {
+          const m = line.match(/REG_(?:EXPAND_)?SZ\s+(.+)$/i);
+          if (m && m[1]) {
+            const expanded = m[1]
+              .trim()
+              .replace(/%([^%]+)%/g, (_full, name) => process.env[name] || _full);
+            if (expanded && !expanded.includes('%')) {
+              dirs.push(expanded);
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore registry query errors
+  }
+  return dirs;
 }
 
 function findEngineLibraries() {
   const home = os.homedir();
-  const roots = [
-    path.join(home, 'Music', 'Engine Library'),
-    path.join(home, 'OneDrive', 'Music', 'Engine Library'),
-    path.join(home, 'OneDrive', 'Documents', 'Engine Library'),
-    path.join(home, 'Documents', 'Engine Library'),
-  ];
+  const baseHomes = new Set([home]);
+  if (process.env.USERPROFILE) baseHomes.add(process.env.USERPROFILE);
+  if (process.env.OneDrive) baseHomes.add(process.env.OneDrive);
+  if (process.env.OneDriveConsumer) baseHomes.add(process.env.OneDriveConsumer);
+  if (process.env.OneDriveCommercial) baseHomes.add(process.env.OneDriveCommercial);
 
-  if (process.env.USERPROFILE) {
-    roots.push(path.join(process.env.USERPROFILE, 'Music', 'Engine Library'));
-    roots.push(path.join(process.env.USERPROFILE, 'OneDrive', 'Music', 'Engine Library'));
+  try {
+    for (const entry of fs.readdirSync(home)) {
+      if (entry.toLowerCase().startsWith('onedrive')) {
+        baseHomes.add(path.join(home, entry));
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  const candidateRoots = [];
+  const addRootAndSub = (dir) => {
+    if (!dir) return;
+    candidateRoots.push(dir);
+    candidateRoots.push(path.join(dir, 'Engine Library'));
+  };
+
+  for (const h of baseHomes) {
+    addRootAndSub(h);
+    addRootAndSub(path.join(h, 'Music'));
+    addRootAndSub(path.join(h, 'Documents'));
+    addRootAndSub(path.join(h, 'Desktop'));
+    addRootAndSub(path.join(h, 'Downloads'));
+    addRootAndSub(path.join(h, 'OneDrive', 'Music'));
+    addRootAndSub(path.join(h, 'OneDrive', 'Documents'));
+  }
+
+  for (const shellDir of resolveWindowsShellFolders()) {
+    addRootAndSub(shellDir);
   }
 
   if (process.platform === 'win32') {
     for (const letter of 'CDEFGHIJKLMNOPQRSTUVWXYZ') {
-      roots.push(`${letter}:\\Music\\Engine Library`);
-      roots.push(`${letter}:\\Engine Library`);
+      const drive = `${letter}:\\`;
+      try {
+        if (!fs.existsSync(drive)) continue;
+        candidateRoots.push(path.join(drive, 'Engine Library'));
+        candidateRoots.push(path.join(drive, 'Music', 'Engine Library'));
+        for (const ent of fs.readdirSync(drive, { withFileTypes: true })) {
+          if (!ent.isDirectory()) continue;
+          const low = ent.name.toLowerCase();
+          if (ENGINE_SKIP_DIRS.has(low) || low.startsWith('.')) continue;
+          const sub = path.join(drive, ent.name);
+          candidateRoots.push(path.join(sub, 'Engine Library'));
+        }
+      } catch {
+        // inaccessible drive or folder
+      }
     }
   } else if (process.platform === 'darwin') {
     try {
       for (const vol of fs.readdirSync('/Volumes')) {
-        roots.push(path.join('/Volumes', vol, 'Engine Library'));
-        roots.push(path.join('/Volumes', vol, 'Music', 'Engine Library'));
+        candidateRoots.push(path.join('/Volumes', vol, 'Engine Library'));
+        candidateRoots.push(path.join('/Volumes', vol, 'Music', 'Engine Library'));
       }
     } catch {
       // ignore
@@ -89,7 +178,8 @@ function findEngineLibraries() {
     for (const base of ['/media', '/mnt']) {
       try {
         for (const entry of fs.readdirSync(base)) {
-          roots.push(path.join(base, entry, 'Engine Library'));
+          candidateRoots.push(path.join(base, entry, 'Engine Library'));
+          candidateRoots.push(path.join(base, entry, 'Music', 'Engine Library'));
         }
       } catch {
         // ignore
@@ -100,25 +190,43 @@ function findEngineLibraries() {
   const found = [];
   const seen = new Set();
 
-  for (const r of roots) {
-    const db = path.join(r, 'Database2', 'm.db');
+  const tryPushDb = (dbCandidate, libRoot) => {
     try {
-      const stat = fs.statSync(db);
-      if (!stat.isFile()) continue;
-      const abs = path.resolve(db);
+      const stat = fs.statSync(dbCandidate);
+      if (!stat.isFile() || stat.size < 1024) return false;
+      const abs = path.resolve(dbCandidate);
       const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
-      if (seen.has(key)) continue;
+      if (seen.has(key)) return true;
       seen.add(key);
       found.push({
         dbPath: abs,
-        libraryRoot: path.resolve(r),
+        libraryRoot: path.resolve(libRoot),
         size: stat.size,
         mtimeMs: stat.mtimeMs,
       });
+      return true;
     } catch {
-      // path doesn't exist
+      return false;
+    }
+  };
+
+  for (const r of candidateRoots) {
+    if (!tryPushDb(path.join(r, 'Database2', 'm.db'), r)) {
+      if (path.basename(r).toLowerCase() === 'engine library') {
+        tryPushDb(path.join(r, 'm.db'), r);
+      }
     }
   }
+
+  found.sort((a, b) => {
+    const aPop = a.size >= 16384 ? 1 : 0;
+    const bPop = b.size >= 16384 ? 1 : 0;
+    if (aPop !== bPop) return bPop - aPop;
+    const aDb2 = a.dbPath.toLowerCase().includes('database2') ? 1 : 0;
+    const bDb2 = b.dbPath.toLowerCase().includes('database2') ? 1 : 0;
+    if (aDb2 !== bDb2) return bDb2 - aDb2;
+    return (b.mtimeMs || 0) - (a.mtimeMs || 0);
+  });
 
   return found;
 }
@@ -231,6 +339,7 @@ function registerEngineIpc() {
       path.join(chosenDir, 'm.db'),
       path.join(chosenDir, 'Database2', 'm.db'),
       path.join(chosenDir, 'Engine Library', 'Database2', 'm.db'),
+      path.join(chosenDir, 'Engine Library', 'm.db'),
       path.join(chosenDir, 'Music', 'Engine Library', 'Database2', 'm.db'),
     ];
     for (const cand of dbCandidates) {
@@ -250,10 +359,58 @@ function registerEngineIpc() {
       }
     }
 
+    // Fallback recursive scan inside chosenDir up to depth 3
+    const queue = [{ dir: chosenDir, depth: 0 }];
+    while (queue.length > 0) {
+      const { dir, depth } = queue.shift();
+      if (depth > 3) continue;
+      try {
+        for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (!ent.isDirectory()) continue;
+          const low = ent.name.toLowerCase();
+          if (ENGINE_SKIP_DIRS.has(low) || low.startsWith('.')) continue;
+          const sub = path.join(dir, ent.name);
+          const db2 = path.join(sub, 'm.db');
+          if (low === 'database2' && fs.existsSync(db2) && fs.statSync(db2).isFile()) {
+            const buf = await fs.promises.readFile(db2);
+            return {
+              kind: 'library',
+              folderPath: chosenDir,
+              dbPath: path.resolve(db2),
+              libraryRoot: libraryRootFromDb(db2),
+              bytes: new Uint8Array(buf),
+            };
+          }
+          queue.push({ dir: sub, depth: depth + 1 });
+        }
+      } catch {
+        // ignore unreadable dir
+      }
+    }
+
     return {
       kind: 'folder',
       folderPath: chosenDir,
     };
+  });
+
+  ipcMain.handle('engine:pickFolder', async (_event, defaultPath) => {
+    const musicDir = path.join(os.homedir(), 'Music');
+    let initialDir = fs.existsSync(musicDir) ? musicDir : os.homedir();
+    if (typeof defaultPath === 'string' && defaultPath.trim() && fs.existsSync(defaultPath.trim())) {
+      const p = path.resolve(defaultPath.trim());
+      initialDir = fs.statSync(p).isDirectory() ? p : path.dirname(p);
+    }
+
+    const res = await dialog.showOpenDialog(mainWindow || undefined, {
+      title: 'Select folder',
+      defaultPath: initialDir,
+      properties: ['openDirectory'],
+    });
+    if (res.canceled || !res.filePaths.length) {
+      return null;
+    }
+    return path.resolve(res.filePaths[0]);
   });
 
   ipcMain.handle('engine:readDb', async (_event, dbPath) => {
@@ -285,7 +442,102 @@ function registerEngineIpc() {
     await fs.promises.writeFile(tmpPath, Buffer.from(bytes));
     await fs.promises.rename(tmpPath, abs);
 
+    // Clear stale SQLite WAL/SHM/journal files so Engine DJ never replays deleted rows
+    for (const suffix of ['-wal', '-shm', '-journal']) {
+      try {
+        await fs.promises.unlink(`${abs}${suffix}`);
+      } catch {
+        // ignore ENOENT or locked sidecars
+      }
+    }
+
     return { ok: true, backupPath };
+  });
+
+  function isProtectedDiskPath(absTarget, dbPath) {
+    const norm = path.resolve(absTarget);
+    const parsed = path.parse(norm);
+    // Never allow deleting filesystem roots (C:\, /)
+    if (norm.toLowerCase() === parsed.root.toLowerCase()) return true;
+    const home = path.resolve(os.homedir());
+    if (norm.toLowerCase() === home.toLowerCase()) return true;
+    if (dbPath) {
+      const absDb = path.resolve(String(dbPath));
+      const dbDir = path.dirname(absDb);
+      if (
+        norm.toLowerCase() === absDb.toLowerCase() ||
+        norm.toLowerCase() === dbDir.toLowerCase() ||
+        absDb.toLowerCase().startsWith(norm.toLowerCase() + path.sep)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  ipcMain.handle('engine:deleteDiskPaths', async (_event, payload) => {
+    const { paths, libraryRoot, dbPath, permanently } = payload || {};
+    const list = Array.isArray(paths) ? paths : [];
+    const trashed = [];
+    const missing = [];
+    const errors = [];
+    const seen = new Set();
+
+    for (const raw of list) {
+      if (!raw) continue;
+      const cleanRel = String(raw).replace(/[\\/]+/g, path.sep);
+      const candidates = [];
+      if (path.isAbsolute(cleanRel)) {
+        candidates.push(path.resolve(cleanRel));
+      } else {
+        if (libraryRoot) {
+          candidates.push(path.resolve(String(libraryRoot), cleanRel));
+          candidates.push(path.resolve(String(libraryRoot), 'Database2', cleanRel));
+        }
+        if (dbPath) {
+          candidates.push(path.resolve(path.dirname(String(dbPath)), cleanRel));
+        }
+      }
+
+      let foundPath = null;
+      for (const cand of candidates) {
+        try {
+          if (fs.existsSync(cand)) {
+            foundPath = cand;
+            break;
+          }
+        } catch {
+          // try next
+        }
+      }
+
+      if (!foundPath) {
+        missing.push(String(raw));
+        continue;
+      }
+
+      const key = foundPath.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      if (isProtectedDiskPath(foundPath, dbPath)) {
+        errors.push(`Refused to delete protected folder: ${foundPath}`);
+        continue;
+      }
+
+      try {
+        if (permanently) {
+          await fs.promises.rm(foundPath, { recursive: true, force: true });
+        } else {
+          await shell.trashItem(foundPath);
+        }
+        trashed.push(foundPath);
+      } catch (err) {
+        errors.push(`${foundPath}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    return { trashed, missing, errors };
   });
 
   ipcMain.handle('engine:readTrackAudio', async (_event, payload) => {
@@ -331,7 +583,7 @@ function registerEngineIpc() {
   }
 
   function readAppVersionString() {
-    let appVersion = '1.8.2';
+    let appVersion = '1.8.6';
     try {
       const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
       if (pkg && pkg.version) appVersion = String(pkg.version);
@@ -444,29 +696,78 @@ function registerEngineIpc() {
       );
     }
 
-    // Seed bundled update files (e.g. Rollin-Cue-Generator-<ver>.zip & update.json) if missing in user folder
+    // Seed bundled update files (e.g. Rollin-Cue-Generator-<ver>.zip & update.json) into user folder
     const seedDirs = [
       path.join(__dirname, 'updates'),
+      process.resourcesPath ? path.join(process.resourcesPath, 'updates') : '',
       path.resolve(__dirname, '..', 'updates'),
-    ];
+      path.resolve(__dirname, '..', 'public', 'updates'),
+    ].filter(Boolean);
+
     for (const seedDir of seedDirs) {
       if (!fs.existsSync(seedDir)) continue;
       if (path.resolve(seedDir).toLowerCase() === path.resolve(dir).toLowerCase()) continue;
+      let foundPkgOrManifest = false;
       try {
-        for (const entry of fs.readdirSync(seedDir, { withFileTypes: true })) {
+        const entries = fs.readdirSync(seedDir, { withFileTypes: true });
+        for (const entry of entries) {
           if (!entry.isFile()) continue;
           const low = entry.name.toLowerCase();
           if (!isUpdatePkgExt(entry.name) && low !== 'update.json') continue;
+          foundPkgOrManifest = true;
+
           const srcFile = path.join(seedDir, entry.name);
           const dstFile = path.join(dir, entry.name);
-          if (!fs.existsSync(dstFile)) {
-            fs.copyFileSync(srcFile, dstFile);
+          const srcStat = fs.statSync(srcFile);
+          if (srcStat.size === 0) continue;
+
+          if (low === 'update.json') {
+            let shouldWriteJson = !fs.existsSync(dstFile);
+            if (!shouldWriteJson) {
+              try {
+                const srcRaw = fs.readFileSync(srcFile, 'utf8');
+                const dstRaw = fs.readFileSync(dstFile, 'utf8');
+                const srcVer = JSON.parse(srcRaw)?.version || '';
+                const dstVer = JSON.parse(dstRaw)?.version || '';
+                if (!dstVer || isVersionNewer(srcVer, dstVer)) {
+                  shouldWriteJson = true;
+                } else if (srcVer && srcVer === dstVer && srcRaw !== dstRaw) {
+                  shouldWriteJson = true;
+                }
+              } catch {
+                shouldWriteJson = true;
+              }
+            }
+            if (shouldWriteJson) {
+              fs.copyFileSync(srcFile, dstFile);
+            }
+          } else {
+            // Remove older Rollin-Cue-Generator-*.zip archives when seeding the current version
+            if (/^rollin-cue-generator-.*\.zip$/i.test(entry.name)) {
+              try {
+                for (const existing of fs.readdirSync(dir)) {
+                  if (
+                    /^rollin-cue-generator-.*\.zip$/i.test(existing) &&
+                    existing.toLowerCase() !== low
+                  ) {
+                    fs.unlinkSync(path.join(dir, existing));
+                  }
+                }
+              } catch {
+                // ignore cleanup errors
+              }
+            }
+            const needsCopy =
+              !fs.existsSync(dstFile) || fs.statSync(dstFile).size !== srcStat.size;
+            if (needsCopy) {
+              fs.copyFileSync(srcFile, dstFile);
+            }
           }
         }
       } catch {
         // ignore read/copy issues on seed dir
       }
-      break;
+      if (foundPkgOrManifest) break;
     }
 
     return { folderPath: dir, created: !existed };
@@ -838,6 +1139,31 @@ function registerEngineIpc() {
       }
     }
 
+    // If the configured folder had no update packages yet, also scan bundled updates/, USB drives, Downloads, and Desktop
+    if (candidates.length === 0 && resolvedTarget) {
+      const fallbackRoots = [];
+      const seedUpdates = path.join(__dirname, 'updates');
+      if (fs.existsSync(seedUpdates)) fallbackRoots.push({ dir: seedUpdates, targeted: true });
+      const defDir = getDefaultUpdateFolderPath();
+      if (fs.existsSync(defDir)) fallbackRoots.push({ dir: defDir, targeted: true });
+      if (process.platform === 'win32') {
+        for (const letter of 'DEFGHIJKLMNOPQRSTUVWXYZ') {
+          const drive = `${letter}:\\`;
+          if (fs.existsSync(drive)) fallbackRoots.push({ dir: drive, targeted: false });
+        }
+      }
+      const downloadsDir = path.join(os.homedir(), 'Downloads');
+      const desktopDir = path.join(os.homedir(), 'Desktop');
+      if (fs.existsSync(downloadsDir)) fallbackRoots.push({ dir: downloadsDir, targeted: false });
+      if (fs.existsSync(desktopDir)) fallbackRoots.push({ dir: desktopDir, targeted: false });
+
+      for (const root of fallbackRoots) {
+        if (fs.existsSync(root.dir)) {
+          walkFolder(root.dir, 0, 1, root.targeted);
+        }
+      }
+    }
+
     return {
       checkedFolder: resolvedTarget,
       candidates,
@@ -880,6 +1206,61 @@ function registerEngineIpc() {
     }
     shell.showItemInFolder(abs);
     return { ok: true, launched: false };
+  });
+
+  ipcMain.handle('updater:openFolder', async (_event, requestedPath) => {
+    const res = ensureUpdateFolderOnDisk(requestedPath);
+    const errStr = await shell.openPath(res.folderPath);
+    return {
+      folderPath: res.folderPath,
+      opened: !errStr,
+    };
+  });
+
+  ipcMain.handle('updater:downloadToFolder', async (_event, payload) => {
+    const downloadUrl = String(payload?.downloadUrl || '').trim();
+    const expectedSha256 = String(payload?.expectedSha256 || '').trim().toLowerCase();
+    if (!downloadUrl) {
+      return { ok: false, error: 'Missing download URL.' };
+    }
+    const { folderPath } = ensureUpdateFolderOnDisk(payload?.folderPath);
+    try {
+      const resp = await fetch(downloadUrl, { redirect: 'follow' });
+      if (!resp.ok) {
+        return { ok: false, error: `Download failed (${resp.status}).` };
+      }
+      const arrBuf = await resp.arrayBuffer();
+      const buf = Buffer.from(arrBuf);
+      const urlObj = new URL(downloadUrl);
+      const rawName = decodeURIComponent(path.basename(urlObj.pathname) || 'Rollin-Cue-Generator-update.zip');
+      const safeName = rawName.replace(/[<>:"/\\|?*]+/g, '_') || 'Rollin-Cue-Generator-update.zip';
+      const filePath = path.join(folderPath, safeName);
+      fs.writeFileSync(filePath, buf);
+      const actualSha = crypto.createHash('sha256').update(buf).digest('hex').toLowerCase();
+      if (expectedSha256 && actualSha !== expectedSha256) {
+        return {
+          ok: false,
+          filePath,
+          folderPath,
+          filename: safeName,
+          sha256Match: false,
+          error: 'Downloaded file checksum did not match update.json.',
+        };
+      }
+      return {
+        ok: true,
+        filePath,
+        folderPath,
+        filename: safeName,
+        sha256Match: expectedSha256 ? actualSha === expectedSha256 : undefined,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        folderPath,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   });
 }
 

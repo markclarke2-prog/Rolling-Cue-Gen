@@ -43,7 +43,7 @@ if errorlevel 1 (
 )
 
 for /f "delims=" %%V in ('node -p "require('./package.json').version"') do set "APP_VER=%%V"
-if "%APP_VER%"=="" set "APP_VER=1.7.2"
+if "%APP_VER%"=="" set "APP_VER=1.8.4"
 
 set "EXE_SRC=%~dp0output\Rollin Cue Generator Setup %APP_VER%.exe"
 if exist "%EXE_SRC%" (

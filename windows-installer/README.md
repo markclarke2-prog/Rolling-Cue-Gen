@@ -1,6 +1,6 @@
 # Rollin Cue Generator — Windows `.exe` Installer Builder
 
-This folder packages **Rollin Cue Generator** into a standalone Windows setup program (`Rollin Cue Generator Setup 1.8.2.exe`) with folder selection, Start Menu & Desktop shortcuts, automatic Engine DJ database detection, and a standard Windows uninstaller.
+This folder packages **Rollin Cue Generator** into a standalone Windows setup program (`Rollin Cue Generator Setup 1.8.5.exe`) with folder selection, Start Menu & Desktop shortcuts, automatic Engine DJ database detection, and a standard Windows uninstaller.
 
 ## Requirements (on your Windows PC)
 - **Windows 10 / 11 (64-bit)**
@@ -10,9 +10,9 @@ This folder packages **Rollin Cue Generator** into a standalone Windows setup pr
 1. Place this folder on your Windows Desktop (or anywhere on your PC).
 2. Open the folder and double-click **`build-installer.bat`** (or run `.\build-installer.ps1` in PowerShell).
 
-When finished, **`Rollin Cue Generator Setup 1.8.2.exe`** will appear right inside this folder (and in `output\`). Double-click it to install Rollin Cue Generator onto Windows.
+When finished, **`Rollin Cue Generator Setup 1.8.5.exe`** will appear right inside this folder (and in `output\`). Double-click it to install Rollin Cue Generator onto Windows.
 
 ## Optional Commands
 - `npm run start` — Launch the desktop Electron version immediately without building an installer.
-- `npm run build:exe` — Build the NSIS Windows setup `.exe` (`Rollin Cue Generator Setup 1.8.2.exe`).
+- `npm run build:exe` — Build the NSIS Windows setup `.exe` (`Rollin Cue Generator Setup 1.8.5.exe`).
 - `npm run build:portable` — Build a single-file portable `.exe` that runs without installation.

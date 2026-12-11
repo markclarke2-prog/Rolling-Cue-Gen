@@ -1,7 +1,7 @@
 {
   "name": "rollin-cue-generator",
   "private": true,
-  "version": "1.8.2",
+  "version": "1.8.6",
   "type": "module",
   "homepage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen#readme",
   "repository": {

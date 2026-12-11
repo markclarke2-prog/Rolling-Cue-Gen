@@ -18,6 +18,8 @@ export interface BandCurves {
   high: number[];
   first: number;
   last: number;
+  tempoFps?: number;
+  tempoEnv?: Float32Array;
 }
 
 const bandCache = new Map<string, BandCurves>();
@@ -157,6 +159,19 @@ export async function readBandsFromAudioBuffer(
   const high = rmsWindows(highPcm, n);
   const [w0, w1] = soundEdges(mono, n, full.length);
 
+  // Fast 100 Hz (10 ms) onset RMS envelope for Fluid Beatgrid drift detection without re-decoding
+  const tempoFps = 100;
+  const tempoStep = Math.max(1, Math.floor(SAMPLE_RATE / tempoFps));
+  const tempoLen = Math.floor(mono.length / tempoStep);
+  const tempoEnv = new Float32Array(tempoLen);
+  for (let f = 0; f < tempoLen; f++) {
+    const start = f * tempoStep;
+    const end = Math.min(mono.length, start + tempoStep);
+    let sq = 0;
+    for (let i = start; i < end; i++) sq += mono[i] * mono[i];
+    tempoEnv[f] = Math.sqrt(sq / Math.max(1, end - start));
+  }
+
   return {
     hop,
     full,
@@ -164,6 +179,8 @@ export async function readBandsFromAudioBuffer(
     high,
     first: w0 * hop,
     last: (w1 + 1) * hop,
+    tempoFps,
+    tempoEnv,
   };
 }
 

@@ -10,7 +10,14 @@ import {
   loadSettings,
   saveSettings,
 } from '../core/settingsStore';
-import { APP_VERSION, checkUpdatesOnline, resolveOnlineDownloadUrl } from '../core/updater';
+import {
+  APP_VERSION,
+  checkUpdatesOnline,
+  downloadDesktopUpdateToFolder,
+  resolveOnlineDownloadUrl,
+  triggerOnlinePackageDownload,
+} from '../core/updater';
+import { isDesktopApp } from '../core/libraryLocator';
 
 export const AUDIO_TYPES: [string, string][] = [
   ['MP3', '.mp3'],
@@ -21,10 +28,20 @@ export const AUDIO_TYPES: [string, string][] = [
   ['AIFF', '.aiff'],
 ];
 
-const PRESET_ORDER = ['arrangement', 'structure', 'mik', 'rekordbox', 'serato', 'djay', 'engine'];
+const PRESET_ORDER = [
+  'arrangement',
+  'djay_tracksense',
+  'structure',
+  'mik',
+  'rekordbox',
+  'serato',
+  'djay',
+  'engine',
+];
 
 const SETTINGS_MODES: [string, string][] = [
   ['arrangement', 'DJ Arrangement - named mix points through the whole track'],
+  ['djay_tracksense', 'djay Pro 6 - TrackSense + Fluid Beatgrid + Song Structure'],
   ['structure', 'Song Structure - intro, build, drop, groove, breakdown, outro'],
   ['mik', 'Mixed In Key 11 - phrase starts, energy names + colours'],
   ['rekordbox', 'rekordbox - CUE Analysis: intro, verse, chorus, outro'],
@@ -43,6 +60,8 @@ interface SettingsModalProps {
   onBrowseDb: () => void;
   onBrowseUpdateFolder: (currentPath: string) => Promise<string | null>;
   onCreateUpdateFolder: (currentPath: string) => Promise<string | null>;
+  onOpenUpdateFolder: (currentPath: string) => void;
+  savedBrowserUpdateName?: string;
   onLearnStyle: () => Promise<LearnedStyleProfile | null>;
   onUsbUpdate: (folderPath?: string) => void;
   onNotify: (title: string, message: string, tone?: 'info' | 'warning' | 'error') => void;
@@ -98,6 +117,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onBrowseDb,
   onBrowseUpdateFolder,
   onCreateUpdateFolder,
+  onOpenUpdateFolder,
+  savedBrowserUpdateName,
   onLearnStyle,
   onUsbUpdate,
   onNotify,
@@ -152,6 +173,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   });
   const [cueLabels, setCueLabels] = useState((initial.cue_labels || []).join(', '));
   const [cueFontSize, setCueFontSize] = useState(Number(initial.cue_font_size || 0));
+
+  // djay Pro 6 engine toggles
+  const [fluidBeatgrid, setFluidBeatgrid] = useState(
+    Boolean(initial.fluid_beatgrid ?? true)
+  );
+  const [phraseSync, setPhraseSync] = useState(
+    Boolean(initial.phrase_sync ?? true)
+  );
+  const [tracksenseAuto, setTracksenseAuto] = useState(
+    Boolean(initial.tracksense_auto ?? true)
+  );
 
   // Updates
   const [updateUrl, setUpdateUrl] = useState(initial.update_url ?? DEFAULT_UPDATE_URL);
@@ -241,6 +273,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setCheckUpdates(true);
     setReadAudio(true);
     setPreviewBeforeWrite(true);
+    setFluidBeatgrid(true);
+    setPhraseSync(true);
+    setTracksenseAuto(true);
   };
 
   const handleLearnStyleClick = async () => {
@@ -261,22 +296,36 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onNotify('Updates', res.error || 'Update check failed.', 'warning');
       return;
     }
+    const dlUrl = resolveOnlineDownloadUrl(res, updateUrl);
+    const activeFolder = savedBrowserUpdateName || updateFolder.trim() || DEFAULTS.update_folder;
     if (!res.newer) {
-      onNotify('Updates', `You have the latest version (${APP_VERSION}).`, 'info');
+      onNotify(
+        'Updates',
+        `You have the latest version (v${APP_VERSION}).\n\nGitHub version: v${res.version}\nUpdate folder: ${activeFolder}${dlUrl ? `\nGitHub package: ${dlUrl}` : ''}`,
+        'info'
+      );
       return;
     }
-    const dlUrl = resolveOnlineDownloadUrl(res, updateUrl);
+
+    if (dlUrl && isDesktopApp()) {
+      const saved = await downloadDesktopUpdateToFolder(dlUrl, updateFolder.trim(), res.sha256);
+      if (saved?.ok && saved.filePath) {
+        onNotify(
+          'Updates',
+          `Downloaded v${res.version} to your update folder:\n${saved.filePath}\n\nClick "Update from folder..." to install or open it.`,
+          'info'
+        );
+        return;
+      }
+    }
+
     if (dlUrl) {
-      const a = document.createElement('a');
-      a.href = dlUrl;
-      a.target = '_blank';
-      a.rel = 'noopener noreferrer';
-      a.click();
+      await triggerOnlinePackageDownload(dlUrl);
     }
     onNotify(
       'Updates',
-      `A newer version is available: ${res.version}\n\n${res.notes || ''}${
-        dlUrl ? `\n\nDownload: ${dlUrl}` : ''
+      `A newer version is available: v${res.version}\n\n${res.notes || ''}${
+        dlUrl ? `\n\nDownloaded from: ${dlUrl}\nUpdate folder: ${activeFolder}` : ''
       }`,
       'info'
     );
@@ -339,6 +388,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     };
     cfg.read_audio = readAudio;
     cfg.preview_before_write = previewBeforeWrite;
+    cfg.fluid_beatgrid = fluidBeatgrid;
+    cfg.phrase_sync = phraseSync;
+    cfg.tracksense_auto = tracksenseAuto;
     cfg.update_url = updateUrl.trim();
     cfg.update_folder = updateFolder.trim() || DEFAULTS.update_folder;
     cfg.check_updates = checkUpdates;
@@ -574,6 +626,46 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
               <div className="text-[12px] text-[#4b586e]">{styleSummary}</div>
             </div>
+          </fieldset>
+
+          {/* djay Pro 6 Intelligence */}
+          <fieldset className="border border-[#d6deea] bg-[#ffffff] rounded p-3 space-y-2">
+            <legend className="px-1.5 text-[13px] font-semibold text-[#0891b2]">
+              djay Pro 6 Engine (TrackSense, Fluid Beatgrid, Phrase Sync)
+            </legend>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={fluidBeatgrid}
+                onChange={(e) => setFluidBeatgrid(e.target.checked)}
+                className="accent-[#0891b2]"
+              />
+              <span>
+                Fluid Beatgrid — track elastic tempo shifts and write multi-anchor Engine DJ beatgrids
+              </span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={tracksenseAuto}
+                onChange={(e) => setTracksenseAuto(e.target.checked)}
+                className="accent-[#0891b2]"
+              />
+              <span>
+                TrackSense & Song Structure — show colored section ribbon, spectral balance, and mix-out tips
+              </span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={phraseSync}
+                onChange={(e) => setPhraseSync(e.target.checked)}
+                className="accent-[#0891b2]"
+              />
+              <span>
+                Phrase Sync — lock a Reference Deck to compute phrase-aligned Mix-In / Mix-Out bars
+              </span>
+            </label>
           </fieldset>
 
           {/* Mixed In Key 11 style cues */}
@@ -819,6 +911,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               >
                 Create folder...
               </button>
+              <button
+                type="button"
+                onClick={() => onOpenUpdateFolder(updateFolder)}
+                className={`${secBtnCls} whitespace-nowrap`}
+              >
+                Show / open folder
+              </button>
+            </div>
+            <div className="rounded bg-[#f8fafc] border border-[#d6deea] px-2.5 py-1.5 text-[12px] text-[#4b586e] space-y-0.5">
+              <div>
+                <span className="font-medium text-[#141b26]">Active update folder: </span>
+                <span className="font-mono-num text-[#0891b2] break-all">
+                  {savedBrowserUpdateName || updateFolder || DEFAULTS.update_folder}
+                </span>
+              </div>
+              {!isDesktopApp() && (
+                <div className="text-[11px] text-[#64748b]">
+                  Windows desktop default: Documents\Rollin Cue Generator Updates (or your chosen USB / local folder).
+                </div>
+              )}
             </div>
             <div className="text-[12px] text-[#4b586e]">
               When using &ldquo;Update from a USB stick / folder...&rdquo;, the app checks this path first for a setup file (.exe, .msi, .zip) or update.json.

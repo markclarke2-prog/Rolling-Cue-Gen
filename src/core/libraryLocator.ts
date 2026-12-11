@@ -44,6 +44,7 @@ export interface ElectronEngineAPI {
   findLibraries: () => Promise<FoundDesktopLibrary[]>;
   browseDb: (defaultPath?: string) => Promise<DesktopDbReadResult | null>;
   browseFolder?: (defaultPath?: string) => Promise<DesktopFolderBrowseResult | null>;
+  pickFolder?: (defaultPath?: string) => Promise<string | null>;
   readDb: (dbPath: string) => Promise<DesktopDbReadResult>;
   writeDb: (
     dbPath: string,
@@ -55,6 +56,12 @@ export interface ElectronEngineAPI {
     libraryRoot: string,
     trackPath: string
   ) => Promise<DesktopTrackAudioResult | null>;
+  deleteDiskPaths?: (
+    paths: string[],
+    libraryRoot?: string | null,
+    dbPath?: string | null,
+    permanently?: boolean
+  ) => Promise<{ trashed: string[]; missing: string[]; errors: string[] }>;
   browseUpdateFolder?: (defaultPath?: string) => Promise<string | null>;
   browseUpdateFile?: (defaultPath?: string) => Promise<{
     localPath: string;
@@ -84,6 +91,21 @@ export interface ElectronEngineAPI {
   runUpdateInstaller?: (
     installerPath: string
   ) => Promise<{ ok: boolean; launched: boolean; error?: string }>;
+  openUpdateFolder?: (
+    folderPath?: string
+  ) => Promise<{ folderPath: string; opened: boolean } | null>;
+  downloadUpdateToFolder?: (
+    downloadUrl: string,
+    folderPath?: string,
+    expectedSha256?: string
+  ) => Promise<{
+    ok: boolean;
+    filePath?: string;
+    folderPath?: string;
+    filename?: string;
+    sha256Match?: boolean;
+    error?: string;
+  }>;
 }
 
 declare global {
@@ -115,6 +137,13 @@ export async function browseDesktopFolder(
   return window.electronAPI.browseFolder(defaultPath);
 }
 
+export async function pickDesktopFolder(
+  defaultPath?: string
+): Promise<string | null> {
+  if (!window.electronAPI?.pickFolder) return null;
+  return window.electronAPI.pickFolder(defaultPath);
+}
+
 export async function readDesktopDb(
   dbPath: string
 ): Promise<DesktopDbReadResult | null> {
@@ -140,6 +169,22 @@ export async function readDesktopTrackAudio(
 ): Promise<DesktopTrackAudioResult | null> {
   if (!window.electronAPI) return null;
   return window.electronAPI.readTrackAudio(libraryRoot, trackPath);
+}
+
+export async function deleteDesktopDiskPaths(
+  paths: string[],
+  libraryRoot?: string | null,
+  dbPath?: string | null,
+  permanently = false
+): Promise<{ trashed: string[]; missing: string[]; errors: string[] }> {
+  if (!window.electronAPI?.deleteDiskPaths) {
+    return {
+      trashed: [],
+      missing: paths,
+      errors: ['Disk deletion requires Desktop mode or folder write permission.'],
+    };
+  }
+  return window.electronAPI.deleteDiskPaths(paths, libraryRoot, dbPath, permanently);
 }
 
 // ---------------------------------------------------------------- Browser File System Access & IndexedDB
@@ -492,10 +537,10 @@ export interface BrowserDirectoryScanResult {
 export async function scanDirectoryForEngineDbs(
   rootDir: DirHandleWithPerm
 ): Promise<BrowserDirectoryScanResult> {
-  const candidates: BrowserDirectoryScanResult['candidates'] = [];
+  const candidates: (BrowserDirectoryScanResult['candidates'][0] & { size: number })[] = [];
   const seen = new Set<string>();
 
-  const pushCandidate = (
+  const pushCandidate = async (
     displayPath: string,
     dbHandle: FileHandleWithPerm,
     dbDirHandle: DirHandleWithPerm | null,
@@ -504,13 +549,20 @@ export async function scanDirectoryForEngineDbs(
     const key = displayPath.toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);
-    candidates.push({ displayPath, dbHandle, dbDirHandle, libraryDirHandle });
+    let size = 0;
+    try {
+      const f = await dbHandle.getFile();
+      size = f.size;
+    } catch {
+      size = 0;
+    }
+    candidates.push({ displayPath, dbHandle, dbDirHandle, libraryDirHandle, size });
   };
 
-  // 1. Direct m.db (if user selected Database2/)
+  // 1. Direct m.db (if user selected Database2/ or Engine Library/)
   const directMdb = await getFileInDir(rootDir, 'm.db');
   if (directMdb) {
-    pushCandidate(`${rootDir.name}/m.db`, directMdb, rootDir, rootDir);
+    await pushCandidate(`${rootDir.name}/m.db`, directMdb, rootDir, rootDir);
   }
 
   // 2. Database2/m.db (if user selected Engine Library/)
@@ -518,16 +570,19 @@ export async function scanDirectoryForEngineDbs(
   if (db2) {
     const f = await getFileInDir(db2, 'm.db');
     if (f) {
-      pushCandidate(`${rootDir.name}/Database2/m.db`, f, db2, rootDir);
+      await pushCandidate(`${rootDir.name}/Database2/m.db`, f, db2, rootDir);
     }
   }
 
-  // 3. Common relative layouts inside Music / Home / Drive root
+  // 3. Common Engine DJ layouts inside Music / Home / Drive root / OneDrive
   const commonPaths: string[][] = [
     ['Engine Library', 'Database2'],
     ['Music', 'Engine Library', 'Database2'],
-    ['OneDrive', 'Music', 'Engine Library', 'Database2'],
     ['Documents', 'Engine Library', 'Database2'],
+    ['Desktop', 'Engine Library', 'Database2'],
+    ['Downloads', 'Engine Library', 'Database2'],
+    ['OneDrive', 'Music', 'Engine Library', 'Database2'],
+    ['OneDrive', 'Documents', 'Engine Library', 'Database2'],
   ];
 
   for (const segs of commonPaths) {
@@ -544,7 +599,7 @@ export async function scanDirectoryForEngineDbs(
     if (cur) {
       const f = await getFileInDir(cur, 'm.db');
       if (f) {
-        pushCandidate(
+        await pushCandidate(
           `${rootDir.name}/${segs.join('/')}/m.db`,
           f,
           cur,
@@ -554,41 +609,62 @@ export async function scanDirectoryForEngineDbs(
     }
   }
 
-  // 4. Fallback recursive walk up to depth 4
+  // 4. Walk nested folders up to depth 4 so custom locations (e.g. OneDrive - Personal, D:\DJ) are also discovered
   const walk = async (
     dir: DirHandleWithPerm,
-    parentDir: DirHandleWithPerm | null,
     prefix: string,
     depth: number
   ) => {
-    if (depth > 4 || !dir.entries) return;
+    if (depth > 4 || !dir.entries || candidates.length >= 16) return;
     try {
       for await (const [name, handle] of dir.entries()) {
         if (handle.kind !== 'directory') continue;
         const lower = name.toLowerCase();
-        if (SKIP_DIRS.has(lower)) continue;
+        if (SKIP_DIRS.has(lower) || lower.startsWith('.')) continue;
         const sub = handle as DirHandleWithPerm;
         const nextPrefix = `${prefix}/${name}`;
         if (lower === 'database2') {
           const f = await getFileInDir(sub, 'm.db');
           if (f) {
-            pushCandidate(`${nextPrefix}/m.db`, f, sub, dir);
+            await pushCandidate(`${nextPrefix}/m.db`, f, sub, dir);
           }
         } else {
-          await walk(sub, dir, nextPrefix, depth + 1);
+          if (lower === 'engine library') {
+            const legacyMdb = await getFileInDir(sub, 'm.db');
+            if (legacyMdb) {
+              await pushCandidate(`${nextPrefix}/m.db`, legacyMdb, sub, sub);
+            }
+          }
+          await walk(sub, nextPrefix, depth + 1);
         }
       }
     } catch {
       // ignore unreadable subdirs
     }
-    void parentDir;
   };
 
-  if (candidates.length === 0) {
-    await walk(rootDir, null, rootDir.name, 0);
-  }
+  await walk(rootDir, rootDir.name, 0);
 
-  return { candidates, rootDir };
+  // Rank populated Database2/m.db files above tiny/empty stubs
+  candidates.sort((a, b) => {
+    const aPop = a.size >= 16384 ? 1 : 0;
+    const bPop = b.size >= 16384 ? 1 : 0;
+    if (aPop !== bPop) return bPop - aPop;
+    const aDb2 = a.displayPath.toLowerCase().includes('database2/m.db') ? 1 : 0;
+    const bDb2 = b.displayPath.toLowerCase().includes('database2/m.db') ? 1 : 0;
+    if (aDb2 !== bDb2) return bDb2 - aDb2;
+    return b.size - a.size;
+  });
+
+  return {
+    candidates: candidates.map(({ displayPath, dbHandle, dbDirHandle, libraryDirHandle }) => ({
+      displayPath,
+      dbHandle,
+      dbDirHandle,
+      libraryDirHandle,
+    })),
+    rootDir,
+  };
 }
 
 export function locateFromFileList(files: FileList): {
@@ -600,10 +676,13 @@ export function locateFromFileList(files: FileList): {
   const dbCandidates = arr
     .filter((f) => f.name.toLowerCase() === 'm.db')
     .sort((a, b) => {
+      const aPop = a.size >= 16384 ? 1 : 0;
+      const bPop = b.size >= 16384 ? 1 : 0;
+      if (aPop !== bPop) return bPop - aPop;
       const aInDb2 = a.webkitRelativePath.toLowerCase().includes('database2/m.db') ? 0 : 1;
       const bInDb2 = b.webkitRelativePath.toLowerCase().includes('database2/m.db') ? 0 : 1;
       if (aInDb2 !== bInDb2) return aInDb2 - bInDb2;
-      return a.webkitRelativePath.length - b.webkitRelativePath.length;
+      return b.size - a.size || a.webkitRelativePath.length - b.webkitRelativePath.length;
     });
 
   const dbFile = dbCandidates[0] || null;
@@ -613,3 +692,103 @@ export function locateFromFileList(files: FileList): {
   );
   return { dbFile, displayPath, audioFiles };
 }
+
+export async function deleteBrowserTrackFiles(
+  rootDir: DirHandleWithPerm | null,
+  trackPaths: string[]
+): Promise<{ removed: string[]; missing: string[]; errors: string[] }> {
+  const removed: string[] = [];
+  const missing: string[] = [];
+  const errors: string[] = [];
+  if (!rootDir || !trackPaths.length) {
+    return { removed, missing: trackPaths, errors };
+  }
+
+  try {
+    if (rootDir.queryPermission) {
+      const p = await rootDir.queryPermission({ mode: 'readwrite' });
+      if (p !== 'granted' && rootDir.requestPermission) {
+        const nextP = await rootDir.requestPermission({ mode: 'readwrite' });
+        if (nextP !== 'granted') {
+          return {
+            removed,
+            missing: trackPaths,
+            errors: ['Browser folder write permission was denied.'],
+          };
+        }
+      }
+    }
+  } catch (e) {
+    errors.push(e instanceof Error ? e.message : String(e));
+    return { removed, missing: trackPaths, errors };
+  }
+
+  // Build lookup of relative path segments from the indexed root
+  const dirCache = new Map<string, DirHandleWithPerm>();
+  const walkDirs = async (dir: DirHandleWithPerm, prefix: string, depth: number) => {
+    dirCache.set(prefix.toLowerCase(), dir);
+    if (depth > 5 || !dir.entries) return;
+    try {
+      for await (const [name, h] of dir.entries()) {
+        if (h.kind !== 'directory') continue;
+        const low = name.toLowerCase();
+        if (SKIP_DIRS.has(low) || low === 'database2') continue;
+        const next = prefix ? `${prefix}/${name}` : name;
+        await walkDirs(h as DirHandleWithPerm, next, depth + 1);
+      }
+    } catch {
+      // ignore unreadable subdirs
+    }
+  };
+  await walkDirs(rootDir, '', 0);
+
+  for (const raw of trackPaths) {
+    const clean = String(raw || '')
+      .replace(/\\/g, '/')
+      .replace(/^(\.\.\/)+/, '')
+      .replace(/^\/+/, '');
+    const parts = clean.split('/').filter(Boolean);
+    const filename = parts.pop();
+    if (!filename) {
+      missing.push(raw);
+      continue;
+    }
+
+    let deletedHere = false;
+    // Try exact relative dir match first, then suffix match inside dirCache
+    const dirRel = parts.join('/').toLowerCase();
+    const candidates: DirHandleWithPerm[] = [];
+    if (dirCache.has(dirRel)) {
+      candidates.push(dirCache.get(dirRel)!);
+    }
+    for (const [key, dh] of dirCache.entries()) {
+      if (key && dirRel && (dirRel.endsWith(`/${key}`) || key.endsWith(`/${dirRel}`))) {
+        if (!candidates.includes(dh)) candidates.push(dh);
+      }
+    }
+    if (!candidates.length && dirCache.has('')) {
+      candidates.push(dirCache.get('')!);
+    }
+
+    for (const dh of candidates) {
+      try {
+        await dh.getFileHandle(filename);
+        await (dh as DirHandleWithPerm & { removeEntry: (n: string) => Promise<void> }).removeEntry(
+          filename
+        );
+        removed.push(raw);
+        deletedHere = true;
+        break;
+      } catch {
+        // try next candidate
+      }
+    }
+
+    if (!deletedHere) {
+      missing.push(raw);
+    }
+  }
+
+  return { removed, missing, errors };
+}
+

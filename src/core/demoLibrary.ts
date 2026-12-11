@@ -11,6 +11,7 @@ import {
   buildBeatData,
   buildTrackData,
   emptyCues,
+  encodeBeatData,
   encodeQuickCues,
   getSqlJs,
 } from './engineLib';
@@ -21,6 +22,7 @@ export interface DemoTrackSpec {
   title: string;
   artist: string;
   bpm: number;
+  bpmEnd?: number;
   key: number; // Camelot 0..23
   bars: number;
   rootHz: number;
@@ -141,23 +143,31 @@ export const DEMO_TRACKS: DemoTrackSpec[] = [
     hasPreCues: false,
     path: 'Music/Unsorted Crate Track.wav',
   },
+  {
+    id: 11,
+    title: 'Elastic Horizon (122-128 Transition)',
+    artist: 'Klara & Volt',
+    bpm: 122,
+    bpmEnd: 128,
+    key: 14, // 8A
+    bars: 96,
+    rootHz: 55.0,
+    hasPreCues: false,
+    path: 'Music/Club Sets/Elastic Horizon.wav',
+  },
 ];
 
 /**
  * Synthesizes a multi-section dance track AudioBuffer whose structure genuinely
- * mirrors a real DJ track:
- *   - Bars 0..15:  Quiet intro (filtered pulse + sparse kick after bar 8)
- *   - Bars 16..31: Build-up (rising high-frequency noise/hats + snare roll)
- *   - Bars 32..55: Drop 1 (heavy sub kick + bassline + bright hats)
- *   - Bars 56..71: Breakdown (kick drops out, atmospheric pad only)
- *   - Bars 72..79: Rebuild (rising snare & hats)
- *   - Bars 80..95+: Drop 2 / Last Drop (full kick + bass + hats)
- *   - Last 16 bars: Mix-out outro (kick continues, melody fades down)
+ * mirrors a real DJ track (including optional variable tempo shift for Fluid Beatgrid).
  */
 export function synthesizeDemoAudio(spec: DemoTrackSpec, sampleRate = 22050): AudioBuffer {
-  const spb = 60.0 / spec.bpm;
-  const barSec = spb * 4;
-  const duration = spec.bars * barSec;
+  const splitBar = Math.floor(spec.bars / 2);
+  const spb1 = 60.0 / spec.bpm;
+  const spb2 = 60.0 / (spec.bpmEnd || spec.bpm);
+  const dur1 = splitBar * 4 * spb1;
+  const dur2 = (spec.bars - splitBar) * 4 * spb2;
+  const duration = spec.bpmEnd ? dur1 + dur2 : spec.bars * 4 * spb1;
   const totalSamples = Math.floor(duration * sampleRate);
   const ctx = new OfflineAudioContext(1, totalSamples, sampleRate);
   const buf = ctx.createBuffer(1, totalSamples, sampleRate);
@@ -178,7 +188,10 @@ export function synthesizeDemoAudio(spec: DemoTrackSpec, sampleRate = 22050): Au
 
   for (let i = 0; i < totalSamples; i++) {
     const t = i / sampleRate;
-    const beatPos = t / spb;
+    const spb = spec.bpmEnd && t >= dur1 ? spb2 : spb1;
+    const beatPos = spec.bpmEnd && t >= dur1
+      ? splitBar * 4 + (t - dur1) / spb2
+      : t / spb1;
     const bar = Math.floor(beatPos / 4);
     const beatInBar = beatPos - bar * 4;
     const fracBeat = beatPos - Math.floor(beatPos);
@@ -350,7 +363,12 @@ export async function createDemoLibrary(): Promise<{
   >();
 
   for (const t of DEMO_TRACKS) {
-    const duration = (t.bars * 4 * 60) / t.bpm;
+    const splitBar = Math.floor(t.bars / 2);
+    const spb1 = 60 / t.bpm;
+    const spb2 = 60 / (t.bpmEnd || t.bpm);
+    const duration = t.bpmEnd
+      ? splitBar * 4 * spb1 + (t.bars - splitBar) * 4 * spb2
+      : (t.bars * 4 * 60) / t.bpm;
     const lengthSamples = Math.round(duration * sampleRate);
 
     db.run(
@@ -374,6 +392,18 @@ export async function createDemoLibrary(): Promise<{
 
     const spb = (sampleRate * 60) / t.bpm;
     const barSamples = spb * 4;
+    const beatDataBlob = t.bpmEnd
+      ? encodeBeatData({
+          sample_rate: sampleRate,
+          length: lengthSamples,
+          grid: [
+            { pos: -4 * spb1 * sampleRate, beat: -4 },
+            { pos: 0, beat: 0 },
+            { pos: splitBar * 4 * spb1 * sampleRate, beat: splitBar * 4 },
+            { pos: lengthSamples, beat: t.bars * 4 },
+          ],
+        })
+      : buildBeatData(sampleRate, lengthSamples, t.bpm);
     let quickCuesBlob: Uint8Array;
     if (t.hasPreCues) {
       const preCues = [
@@ -409,7 +439,7 @@ export async function createDemoLibrary(): Promise<{
       [
         t.id,
         buildTrackData(sampleRate, lengthSamples),
-        buildBeatData(sampleRate, lengthSamples, t.bpm),
+        beatDataBlob,
         quickCuesBlob,
         new Uint8Array(0),
       ]
@@ -461,6 +491,9 @@ export async function createDemoLibrary(): Promise<{
     [16, 5, 1, 17],
     [17, 5, 8, 18],
     [18, 5, 3, 0],
+    // Elastic Horizon track in Club Sets & Progressive Melodic
+    [19, 1, 11, 0],
+    [20, 3, 11, 0],
   ];
   for (const [id, listId, trackId, nextId] of entities) {
     db.run(

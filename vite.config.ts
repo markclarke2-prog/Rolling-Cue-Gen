@@ -76,7 +76,8 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,wasm}'],
-          globIgnores: ['**/installer-kit.zip', '**/assets/aistudio/**'],
+          globIgnores: ['**/installer-kit.zip', '**/updates/**', '**/assets/aistudio/**'],
+          navigateFallbackDenylist: [/^\/updates\//, /^\/installer-kit\.zip/, /\.(?:zip|exe|msi|json)$/i],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           runtimeCaching: [
             {
@@ -174,13 +175,19 @@ export default defineConfig(() => {
             // Only update update.json to point at the .zip if a Windows .exe installer isn't already present here
             const hasExe = fs.existsSync(path.join(targetDir, exeName));
             const manifestPath = path.join(targetDir, 'update.json');
-            let existingNotes = `Rollin Cue Generator v${appVersion} — Startup now displays only Engine DJ playlists from your library, with a Library / folder dropdown to switch locations or views.`;
+            let existingNotes = `Rollin Cue Generator v${appVersion} — Dexicon file and folder deletions now sync and commit directly to Engine DJ (m.db), relink playlist chains, and clear stale WAL/journal files alongside Dexicon Library Manager & auto-locator.`;
             let existingReleasePage =
               'https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases';
             if (fs.existsSync(manifestPath)) {
               try {
                 const prev = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-                if (prev?.notes) existingNotes = String(prev.notes);
+                if (
+                  prev?.notes &&
+                  prev?.version === appVersion &&
+                  String(prev.notes).includes(`v${appVersion}`)
+                ) {
+                  existingNotes = String(prev.notes);
+                }
                 if (
                   prev?.releasePage &&
                   !String(prev.releasePage).includes('Rollout-Cue-Generator-')
@@ -204,6 +211,14 @@ export default defineConfig(() => {
               }
               manifest.notes = existingNotes;
               fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+            }
+
+            const rootReadme = path.resolve(__dirname, 'updates/README.txt');
+            const dstReadme = path.join(targetDir, 'README.txt');
+            if (fs.existsSync(rootReadme) && path.resolve(rootReadme) !== path.resolve(dstReadme)) {
+              if (!fs.existsSync(dstReadme)) {
+                fs.copyFileSync(rootReadme, dstReadme);
+              }
             }
           }
         },

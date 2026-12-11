@@ -4,20 +4,24 @@
  */
 
 import {
+  BeatData,
   EngineLibrary,
   PerformanceRow,
   TrackRow,
   decodeBeatData,
   decodeQuickCues,
+  encodeBeatData,
   encodeQuickCues,
 } from './engineLib';
 import * as autocue from './autocue';
 import * as energy from './energy';
 import { AppSettings } from './settingsStore';
 import { styleCues } from './styleLearner';
+import { analyzeFluidBeatgridFromEnvelope, inspectBeatgrid } from './djayPro';
 
 export const MODES = [
   'arrangement',
+  'djay_tracksense',
   'structure',
   'mik',
   'rekordbox',
@@ -31,6 +35,7 @@ export const MODES = [
 
 export const MODE_LABELS = [
   'DJ Arrangement (named mix points)',
+  'djay Pro 6 (TrackSense + Fluid Grid)',
   'Song Structure (intro/drop/groove...)',
   'Mixed In Key 11',
   'rekordbox',
@@ -171,7 +176,6 @@ export function trackCuePreview(
     const { cues } = decodeQuickCues(pd.quickCues);
     const bt = beat ? autocue.beatTimes(beat) : [];
     const stepB = bt.length > 1 ? bt[1][0] - bt[0][0] : 0;
-    const org = beat && stepB ? autocue.gridOrigin(beat) : 0;
 
     const rawList: { tuple: CuePreviewTuple; bar: number | null }[] = [];
     for (const c of cues) {
@@ -180,7 +184,8 @@ export function trackCuePreview(
         c.colour && c.colour.length === 4
           ? [c.colour[0], c.colour[1], c.colour[2], c.colour[3]]
           : [0xff, 0xea, 0xc5, 0x32];
-      const barNum = stepB ? Math.round((c.pos - org) / (stepB * 4)) + 1 : null;
+      const barNum =
+        beat && stepB ? autocue.barNumberForPos(beat, c.pos) : null;
       rawList.push({
         tuple: [c.label || '', c.pos / sr, rgba, 0],
         bar: barNum,
@@ -241,10 +246,12 @@ export async function buildPlan(
   shouldStop?: () => boolean
 ): Promise<{
   updates: Map<number, Uint8Array>;
+  beatUpdates: Map<number, { beatData: Uint8Array; bpm?: number }>;
   report: PlanReportRow[];
   previews: Map<number, PreviewPlanItem>;
 }> {
   const updates = new Map<number, Uint8Array>();
+  const beatUpdates = new Map<number, { beatData: Uint8Array; bpm?: number }>();
   const report: PlanReportRow[] = [];
   const previews = new Map<number, PreviewPlanItem>();
   const total = tracks.length;
@@ -326,14 +333,36 @@ export async function buildPlan(
       audioNote = 'beat grid only (audio could not be read)';
     }
 
+    let activeBeat: BeatData = beat;
+    let fluidNote = '';
+    if (cfg.fluid_beatgrid && bands?.tempoEnv && bands.tempoFps) {
+      const existingInfo = inspectBeatgrid(beat);
+      if (!existingInfo.isFluid) {
+        const res = analyzeFluidBeatgridFromEnvelope(
+          bands.tempoFps,
+          bands.tempoEnv,
+          beat,
+          t.bpmAnalyzed || existingInfo.avgBpm || 128
+        );
+        if (res.changed && res.info.isFluid) {
+          activeBeat = res.beatData;
+          beatUpdates.set(tid, {
+            beatData: encodeBeatData(res.beatData),
+            bpm: res.info.avgBpm,
+          });
+          fluidNote = ` · Fluid ${res.info.minBpm.toFixed(1)}–${res.info.maxBpm.toFixed(1)} BPM`;
+        }
+      }
+    }
+
     const useLearnedStyle = Boolean(
       cfg.use_style && cfg.learned_style && cfg.learned_style.pads && cfg.learned_style.pads.length
     );
 
     const cues = useLearnedStyle
-      ? styleCues(beat, cfg.learned_style!, phraseBars, mikOpts.snap === 'beat' ? 'beat' : 'bar')
+      ? styleCues(activeBeat, cfg.learned_style!, phraseBars, mikOpts.snap === 'beat' ? 'beat' : 'bar')
       : autocue.generateCues(
-          beat,
+          activeBeat,
           mode,
           phraseBars,
           8,
@@ -367,7 +396,7 @@ export async function buildPlan(
 
     const { main: oldMain, overridden } = decodeQuickCues(pd.quickCues);
     let mc = autocue.mainCueFrom(
-      beat,
+      activeBeat,
       activeCues,
       (mikOpts.main_cue as 'first' | 'start') || 'first'
     );
@@ -375,12 +404,7 @@ export async function buildPlan(
     const blob = encodeQuickCues(cues, mc, overridden);
     updates.set(tid, blob);
 
-    const bt = autocue.beatTimes(beat);
-    const stepB = bt.length > 1 ? bt[1][0] - bt[0][0] : 0;
-    const org = stepB ? autocue.gridOrigin(beat) : 0;
-    const bars = activeCues.map((c) =>
-      stepB ? Math.round((c.pos - org) / (stepB * 4)) + 1 : null
-    );
+    const bars = activeCues.map((c) => autocue.barNumberForPos(activeBeat, c.pos));
 
     previews.set(tid, {
       bars,
@@ -388,7 +412,7 @@ export async function buildPlan(
       artist: t.artist || '',
       length: lengthS,
       cover,
-      audio: audioNote,
+      audio: `${audioNote}${fluidNote}`,
       cues: activeCues.map((c) => [
         c.label || '',
         c.pos / sr,
@@ -402,7 +426,7 @@ export async function buildPlan(
     report.push({
       trackId: tid,
       title,
-      status: `queued ${activeCues.length} cues - ${audioNote}`,
+      status: `queued ${activeCues.length} cues - ${audioNote}${fluidNote}`,
       cueCount: activeCues.length,
       existingCount: existingN,
     });
@@ -411,5 +435,5 @@ export async function buildPlan(
     await new Promise((r) => setTimeout(r, 0));
   }
 
-  return { updates, report, previews };
+  return { updates, beatUpdates, report, previews };
 }

@@ -4,7 +4,7 @@ const path = require('path');
 
 const installerDir = __dirname;
 const pkg = JSON.parse(fs.readFileSync(path.join(installerDir, 'package.json'), 'utf8'));
-const version = String(pkg.version || '1.8.2');
+const version = String(pkg.version || '1.8.4');
 const productName = String(pkg.productName || 'Rollin Cue Generator');
 const outDir = path.join(installerDir, 'output');
 const exeName = `${productName} Setup ${version}.exe`;

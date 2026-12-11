@@ -1,7 +1,7 @@
 {
-  "version": "1.8.2",
-  "url": "Rollin-Cue-Generator-1.8.2.zip",
-  "sha256": "55ec02b77852aa58ccfdc4cc637eec82495f614111eb4571c72db18e95eede37",
-  "size": 610359,
-  "notes": "Rollin Cue Generator v1.8.2 — Startup now displays only Engine DJ playlists from your library, with a Library / folder dropdown to switch locations or views."
+  "version": "1.8.5",
+  "url": "Rollin Cue Generator Setup 1.8.5.exe",
+  "sha256": "bd813ebe7a78b6ebb4b07e210ccec46f746ac3c6eb19845a2e6c4348defafd11",
+  "size": 624309,
+  "notes": "Rollin Cue Generator v1.8.4 — Integrated Algoriddim djay Pro 6 TrackSense profiling, multi-anchor Fluid Beatgrid tracking, Song Structure waveform timeline, and Phrase Sync deck alignment."
 }

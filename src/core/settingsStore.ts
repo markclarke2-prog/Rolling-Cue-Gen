@@ -6,7 +6,7 @@
 
 export const APP_NAME = 'Rollin Cue Generator';
 export const APP_VERSION =
-  typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.8.2';
+  typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.8.6';
 export const SETTINGS_KEY = 'AutoCueEngineDJ_settings_v1';
 
 export interface TemplateItem {
@@ -68,6 +68,9 @@ export interface AppSettings {
   cue_labels: string[];
   cue_colours: string[];
   cue_font_size: number;
+  fluid_beatgrid: boolean;
+  phrase_sync: boolean;
+  tracksense_auto: boolean;
   update_url: string;
   update_folder: string;
   check_updates: boolean;
@@ -85,7 +88,7 @@ export const DEFAULT_UPDATE_URL = `https://raw.githubusercontent.com/${GITHUB_RE
 const UPDATE_URL_WIRED_KEY = 'RollinCue_github_wired_v3';
 
 export const DEFAULTS: AppSettings = {
-  db_path: 'Engine Library/Database2/m.db (Demo Library)',
+  db_path: '',
   mode: 'arrangement',
   phrase_bars: 8,
   overwrite: false,
@@ -103,6 +106,9 @@ export const DEFAULTS: AppSettings = {
   cue_labels: [],
   cue_colours: [],
   cue_font_size: 0,
+  fluid_beatgrid: true,
+  phrase_sync: true,
+  tracksense_auto: true,
   update_url: DEFAULT_UPDATE_URL,
   update_folder: 'Rollin Cue Generator Updates',
   check_updates: true,
@@ -120,6 +126,7 @@ const KNOWN_MODES = new Set([
   'rekordbox',
   'serato',
   'djay',
+  'djay_tracksense',
   'engine',
   'template',
   'phrases',

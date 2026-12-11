@@ -77,11 +77,15 @@ export function extractZipEntries(zipBytes: Uint8Array): ExtractedZipFile[] {
 }
 
 export async function fetchInstallerZipBytes(): Promise<Uint8Array> {
-  const res = await fetch('/installer-kit.zip', { cache: 'no-store' });
+  const res = await fetch(`/installer-kit.zip?t=${Date.now()}`, { cache: 'no-store' });
   if (!res.ok) {
     throw new Error(`Could not fetch installer package (HTTP ${res.status}).`);
   }
-  return new Uint8Array(await res.arrayBuffer());
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (bytes.length < 64 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
+    throw new Error('Downloaded installer package is incomplete or not a valid ZIP archive.');
+  }
+  return bytes;
 }
 
 export async function downloadInstallerZip(): Promise<void> {
