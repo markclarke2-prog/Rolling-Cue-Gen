@@ -441,7 +441,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <legend className="px-1.5 text-[13px] font-semibold text-[#0891b2]">
               Customise cues
             </legend>
-            <div className="grid grid-cols-[150px_1fr] gap-y-2.5 gap-x-3 items-center text-[13px]">
+            <div className="grid grid-cols-1 sm:grid-cols-[150px_1fr] gap-y-2.5 gap-x-3 items-center text-[13px]">
               <label className="text-[#141b26]">Cue names:</label>
               <div className="flex items-center gap-3">
                 <input
@@ -673,7 +673,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <legend className="px-1.5 text-[13px] font-semibold text-[#0891b2]">
               Mixed In Key 11 style cues
             </legend>
-            <div className="grid grid-cols-[240px_100px_1fr] gap-y-2 gap-x-3 items-center">
+            <div className="grid grid-cols-1 sm:grid-cols-[240px_100px_1fr] gap-y-2 gap-x-3 items-center">
               <label>Cue points per track:</label>
               <input
                 type="number"
@@ -1000,19 +1000,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <div className="text-[11px] text-[#64748b]">
             Saved to browser storage ({SETTINGS_KEY})
           </div>
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={restoreDefaults}
-                className="px-3 py-1.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] text-[13px] cursor-pointer"
+                className="px-3 py-1.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] text-[13px] cursor-pointer whitespace-nowrap shrink-0"
               >
                 Restore defaults
               </button>
               <button
                 type="button"
                 onClick={handleCheckNow}
-                className="px-3 py-1.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] text-[13px] cursor-pointer"
+                className="px-3 py-1.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] text-[13px] cursor-pointer whitespace-nowrap shrink-0"
               >
                 Check for updates
               </button>
@@ -1025,7 +1025,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   onClose();
                   onUsbUpdate(current.update_folder);
                 }}
-                className="px-3 py-1.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] text-[13px] cursor-pointer"
+                className="px-3 py-1.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] text-[13px] cursor-pointer whitespace-nowrap shrink-0"
               >
                 Update from folder...
               </button>
@@ -1034,14 +1034,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <button
                 type="button"
                 onClick={onClose}
-                className="px-4 py-1.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] text-[13px] cursor-pointer"
+                className="px-4 py-1.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] text-[13px] cursor-pointer whitespace-nowrap shrink-0"
               >
                 Cancel
               </button>
               <button
                 type="button"
                 onClick={handleSave}
-                className="px-4 py-1.5 rounded bg-[#0891b2] hover:bg-[#0e7490] text-white font-semibold text-[13px] cursor-pointer"
+                className="px-4 py-1.5 rounded bg-[#0891b2] hover:bg-[#0e7490] text-white font-semibold text-[13px] cursor-pointer whitespace-nowrap shrink-0"
               >
                 Save
               </button>

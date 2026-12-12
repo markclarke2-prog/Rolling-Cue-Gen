@@ -5,7 +5,9 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Compass,
   CopyPlus,
+  Disc3,
   Download,
   Edit3,
   FileCode2,
@@ -16,6 +18,7 @@ import {
   ListMinus,
   ListMusic,
   Lock,
+  Pin,
   Play,
   Plus,
   RotateCcw,
@@ -27,6 +30,7 @@ import {
   Unlock,
   Upload,
   Wand2,
+  Zap,
 } from 'lucide-react';
 import {
   EngineLibrary,
@@ -34,6 +38,14 @@ import {
   TrackRow,
   decodeQuickCues,
 } from '../core/engineLib';
+import {
+  PLAYLIST_COLOR_SWATCHES,
+  buildTrackPlaylistsIndex,
+  evaluateSmartlist,
+  findRelatedTracks,
+  matchesParsedQuery,
+  parseNaturalLibraryQuery,
+} from '../core/djDiscovery';
 import {
   AuditBucket,
   EditableTagField,
@@ -52,6 +64,7 @@ import {
   previewDexiconRecipe,
 } from '../core/lexiconEngine';
 import { KEY_NAMES, existingCueCount, fmtTime, keyName } from '../core/planRunner';
+import { SmartlistDefinition } from '../core/settingsStore';
 
 type SortColumn =
   | 'order'
@@ -68,7 +81,7 @@ type SortColumn =
   | 'year'
   | 'label';
 
-type InspectorTab = 'tags' | 'cleanup' | 'sync';
+type InspectorTab = 'tags' | 'cleanup' | 'radar' | 'sync';
 
 interface DexiconWorkspaceProps {
   lib: EngineLibrary | null;
@@ -76,6 +89,14 @@ interface DexiconWorkspaceProps {
   playlists: PlaylistRow[];
   currentList: number | null;
   playingTrackId: number | null;
+  favoritePlaylists: number[];
+  playlistColors: Record<string, string>;
+  smartlists: SmartlistDefinition[];
+  onToggleFavoritePlaylist: (listId: number) => void;
+  onSetPlaylistColor: (listId: number, hex: string | null) => void;
+  onSaveSmartlist: (def: SmartlistDefinition) => void;
+  onDeleteSmartlist: (id: string) => void;
+  onStageDualDeck?: (slot: 'A' | 'B', track: TrackRow) => void;
   onSelectPlaylist: (listId: number) => void;
   onRefreshLibrary: (rememberListId?: number | null) => void;
   onSaveToDisk: (backupName?: string | null, opts?: { quiet?: boolean }) => Promise<void>;
@@ -92,6 +113,11 @@ interface DexiconWorkspaceProps {
     folderPath?: string,
     opts?: { trashFolderOnDisk?: boolean }
   ) => Promise<void>;
+  plTicks: Set<number>;
+  onTogglePlTick: (listId: number) => void;
+  onSetPlTicks: (next: Set<number>) => void;
+  onCuePlaylists: (listIds: number[]) => Promise<void>;
+  busy?: boolean;
   onStatus: (msg: string) => void;
   onAlert: (title: string, message: string, kind?: 'info' | 'warning' | 'error') => void;
   onConfirm: (
@@ -121,6 +147,14 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
   playlists,
   currentList,
   playingTrackId,
+  favoritePlaylists,
+  playlistColors,
+  smartlists,
+  onToggleFavoritePlaylist,
+  onSetPlaylistColor,
+  onSaveSmartlist,
+  onDeleteSmartlist,
+  onStageDualDeck,
   onSelectPlaylist,
   onRefreshLibrary,
   onSaveToDisk,
@@ -128,6 +162,11 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
   onDeleteTracks,
   onDeletePlaylists,
   onDeleteFolder,
+  plTicks,
+  onTogglePlTick,
+  onSetPlTicks,
+  onCuePlaylists,
+  busy = false,
   onStatus,
   onAlert,
   onConfirm,
@@ -138,6 +177,8 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
   const [auditBucket, setAuditBucket] = useState<AuditBucket>(
     currentList !== null ? 'playlist' : 'all'
   );
+  const [activeSmartlistId, setActiveSmartlistId] = useState<string | null>(null);
+  const [smartlistModalName, setSmartlistModalName] = useState<string | null>(null);
   const [expandedPl, setExpandedPl] = useState<Set<number>>(() => new Set());
   const [searchQuery, setSearchQuery] = useState('');
   const [minBpmFilter, setMinBpmFilter] = useState('');
@@ -285,46 +326,60 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
     return map;
   }, [lib, currentList, auditBucket, rows, playlists]);
 
+  const trackPlaylistsMap = useMemo(
+    () => buildTrackPlaylistsIndex(lib, playlists),
+    [lib, playlists, rows]
+  );
+
+  const activeSmartlist = useMemo(
+    () => (activeSmartlistId ? smartlists.find((s) => s.id === activeSmartlistId) || null : null),
+    [activeSmartlistId, smartlists]
+  );
+
+  const smartlistCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    if (!lib) return counts;
+    for (const sl of smartlists) {
+      counts.set(sl.id, evaluateSmartlist(lib, rows, sl).length);
+    }
+    return counts;
+  }, [lib, rows, smartlists]);
+
   const baseTracks = useMemo(() => {
     if (!lib) return [];
+    if (activeSmartlist) {
+      return evaluateSmartlist(lib, rows, activeSmartlist);
+    }
     if (auditBucket === 'playlist' && currentList !== null) {
       return rows.filter((r) => playlistOrderMap.has(r.id));
     }
     return filterByAuditBucket(lib, rows, auditBucket, duplicateIdSet);
-  }, [lib, rows, auditBucket, currentList, playlistOrderMap, duplicateIdSet]);
+  }, [lib, rows, activeSmartlist, auditBucket, currentList, playlistOrderMap, duplicateIdSet]);
+
+  const parsedQuery = useMemo(
+    () => parseNaturalLibraryQuery(searchQuery),
+    [searchQuery]
+  );
 
   const displayedTracks = useMemo(() => {
-    const q = searchQuery.toLowerCase().trim();
     const minB = parseFloat(minBpmFilter);
     const maxB = parseFloat(maxBpmFilter);
 
-    const filtered = baseTracks.filter((t) => {
-      if (Number.isFinite(minB) && (t.bpmAnalyzed || 0) < minB) return false;
-      if (Number.isFinite(maxB) && (t.bpmAnalyzed || 0) > maxB) return false;
-      if (!q) return true;
-      const hay = [
-        t.id,
-        t.title,
-        t.artist,
-        t.album,
-        t.genre,
-        t.label,
-        t.comment,
-        t.remixer,
-        keyName(t.key),
-        t.filename,
-        t.path,
-      ]
-        .join(' ')
-        .toLowerCase();
-      return hay.includes(q);
-    });
+    const filtered = baseTracks.filter((t) =>
+      matchesParsedQuery(
+        t,
+        parsedQuery,
+        lib,
+        Number.isFinite(minB) ? minB : undefined,
+        Number.isFinite(maxB) ? maxB : undefined
+      )
+    );
 
     const sorted = filtered.slice().sort((a, b) => {
       let cmp = 0;
       switch (sortCol) {
         case 'order':
-          if (auditBucket === 'playlist' && currentList !== null) {
+          if (!activeSmartlist && auditBucket === 'playlist' && currentList !== null) {
             cmp = (playlistOrderMap.get(a.id) ?? 0) - (playlistOrderMap.get(b.id) ?? 0);
           } else {
             cmp = a.id - b.id;
@@ -376,11 +431,12 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
     return sorted;
   }, [
     baseTracks,
-    searchQuery,
+    parsedQuery,
     minBpmFilter,
     maxBpmFilter,
     sortCol,
     sortAsc,
+    activeSmartlist,
     auditBucket,
     currentList,
     playlistOrderMap,
@@ -391,6 +447,11 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
     () => rows.filter((t) => selectedIds.has(t.id)),
     [rows, selectedIds]
   );
+
+  const relatedMatches = useMemo(() => {
+    if (!lib || selectedTrackList.length !== 1) return [];
+    return findRelatedTracks(selectedTrackList[0], rows, lib, { limit: 35 });
+  }, [lib, rows, selectedTrackList]);
 
   // Populate Tag Inspector when selection changes
   useEffect(() => {
@@ -814,22 +875,36 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
 
   // ------------------------------------------------------------- Playlist Tree Render
 
+  const favSet = useMemo(() => new Set(favoritePlaylists), [favoritePlaylists]);
+  const favoritePlaylistRows = useMemo(
+    () => playlists.filter((p) => favSet.has(p.id)),
+    [playlists, favSet]
+  );
+
   const renderPlTree = (parentId: number | null, depth = 0): React.ReactNode => {
     const kids = playlistsByParent.get(parentId) || [];
     return kids.map((p) => {
       const sub = playlistsByParent.get(p.id) || [];
       const hasKids = sub.length > 0;
       const isExpanded = expandedPl.has(p.id);
-      const isActive = auditBucket === 'playlist' && currentList === p.id;
+      const isActive = !activeSmartlist && auditBucket === 'playlist' && currentList === p.id;
+      const isTicked = plTicks.has(p.id);
+      const isFav = favSet.has(p.id);
+      const colorHex = playlistColors[String(p.id)] || '';
 
       return (
         <React.Fragment key={p.id}>
           <div
-            onClick={() => {
-              setAuditBucket('playlist');
-              onSelectPlaylist(p.id);
+            onClick={(e) => {
+              if (e.ctrlKey || e.metaKey) {
+                onTogglePlTick(p.id);
+              } else {
+                setActiveSmartlistId(null);
+                setAuditBucket('playlist');
+                onSelectPlaylist(p.id);
+              }
             }}
-            className={`flex items-center justify-between pr-2 py-1 text-[12.5px] cursor-pointer transition-colors ${
+            className={`group flex items-center justify-between pr-2 py-1 text-[12.5px] cursor-pointer transition-colors ${
               isActive
                 ? 'bg-[#e0f2fe] text-[#0c2432] font-semibold'
                 : 'hover:bg-[#f1f5f9] text-[#141b26]'
@@ -856,6 +931,12 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               ) : (
                 <span className="w-[14px] shrink-0" />
               )}
+              {colorHex && (
+                <span
+                  className="w-2 h-2 rounded-full shrink-0 border border-black/10"
+                  style={{ backgroundColor: colorHex }}
+                />
+              )}
               {hasKids ? (
                 isExpanded ? (
                   <FolderOpen size={13} className="text-[#0891b2] shrink-0" />
@@ -870,9 +951,41 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               )}
               <span className="truncate">{p.title}</span>
             </div>
-            <span className="font-mono-num text-[11px] text-[#4b586e] ml-1 shrink-0">
-              {p.count}
-            </span>
+            <div className="flex items-center gap-1 shrink-0 ml-1">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleFavoritePlaylist(p.id);
+                }}
+                title={isFav ? 'Unpin Favorite playlist' : 'Pin playlist to Favorites'}
+                className={`p-0.5 cursor-pointer transition-opacity ${
+                  isFav
+                    ? 'text-[#f59e0b] opacity-100'
+                    : 'text-[#cbd5e1] opacity-0 group-hover:opacity-100 hover:text-[#f59e0b]'
+                }`}
+              >
+                <Pin size={11} />
+              </button>
+              <span className="font-mono-num text-[11px] text-[#4b586e]">
+                {p.count}
+              </span>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onTogglePlTick(p.id);
+                }}
+                title="Tick playlist for batch hot-cue generation"
+                className={`w-6 text-center font-mono-num text-[11px] cursor-pointer ${
+                  isTicked
+                    ? 'text-[#0891b2] font-bold'
+                    : 'text-[#64748b]/60 hover:text-[#141b26]'
+                }`}
+              >
+                {isTicked ? '[x]' : '[ ]'}
+              </button>
+            </div>
           </div>
           {hasKids && isExpanded && renderPlTree(p.id, depth + 1)}
         </React.Fragment>
@@ -1070,7 +1183,84 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               </button>
             </div>
           </div>
+          {activePlaylist && (
+            <div className="px-2.5 py-1 bg-[#f8fafc] border-b border-[#e2e8f0] flex items-center justify-between gap-1 shrink-0 text-[11px]">
+              <span className="text-[#64748b] truncate">Color:</span>
+              <div className="flex items-center gap-1">
+                {PLAYLIST_COLOR_SWATCHES.map((sw) => {
+                  const isCurrent = playlistColors[String(activePlaylist.id)] === sw.hex;
+                  return (
+                    <button
+                      key={sw.id}
+                      type="button"
+                      title={`Tag "${activePlaylist.title}" ${sw.label}`}
+                      onClick={() =>
+                        onSetPlaylistColor(activePlaylist.id, isCurrent ? null : sw.hex)
+                      }
+                      className={`w-3.5 h-3.5 rounded-full cursor-pointer border transition-transform hover:scale-110 ${
+                        isCurrent ? 'border-[#141b26] ring-1 ring-[#0891b2]' : 'border-black/15'
+                      }`}
+                      style={{ backgroundColor: sw.hex }}
+                    />
+                  );
+                })}
+                {playlistColors[String(activePlaylist.id)] && (
+                  <button
+                    type="button"
+                    onClick={() => onSetPlaylistColor(activePlaylist.id, null)}
+                    className="ml-0.5 text-[10px] text-[#64748b] hover:text-[#141b26] cursor-pointer"
+                    title="Clear playlist color"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           <div className="flex-1 overflow-y-auto py-1">
+            {favoritePlaylistRows.length > 0 && (
+              <div className="mb-1 border-b border-[#eef2f7] pb-1">
+                <div className="px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#b45309] flex items-center gap-1">
+                  <Pin size={10} />
+                  Favorites
+                </div>
+                {favoritePlaylistRows.map((fp) => {
+                  const isActive =
+                    !activeSmartlist && auditBucket === 'playlist' && currentList === fp.id;
+                  const cHex = playlistColors[String(fp.id)];
+                  return (
+                    <div
+                      key={`fav-${fp.id}`}
+                      onClick={() => {
+                        setActiveSmartlistId(null);
+                        setAuditBucket('playlist');
+                        onSelectPlaylist(fp.id);
+                      }}
+                      className={`flex items-center justify-between px-2.5 py-1 text-[12px] cursor-pointer transition-colors ${
+                        isActive
+                          ? 'bg-[#e0f2fe] text-[#0c2432] font-semibold'
+                          : 'hover:bg-[#f1f5f9] text-[#141b26]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {cHex && (
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={{ backgroundColor: cHex }}
+                          />
+                        )}
+                        <span className="truncate">{fp.title}</span>
+                      </div>
+                      <span className="font-mono-num text-[11px] text-[#4b586e] shrink-0">
+                        {fp.count}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
             {playlists.length === 0 ? (
               <div className="p-3 text-[12px] text-[#4b586e]">
                 No synced playlists yet. Click + above to create one.
@@ -1078,6 +1268,90 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
             ) : (
               renderPlTree(null, 0)
             )}
+          </div>
+          {playlists.length > 0 && (
+            <div className="px-2 py-1.5 bg-[#f8fafc] border-t border-[#e2e8f0] flex items-center justify-between gap-1 shrink-0 text-[11.5px]">
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => onSetPlTicks(new Set())}
+                  className="px-1.5 py-0.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
+                >
+                  None
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSetPlTicks(new Set(playlists.map((p) => p.id)))}
+                  className="px-1.5 py-0.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
+                >
+                  All
+                </button>
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void onCuePlaylists(Array.from(plTicks))}
+                title="Apply automatic hot cues across all unique tracks in ticked playlists"
+                className={`px-2 py-0.5 rounded border font-medium flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50 whitespace-nowrap ${
+                  plTicks.size > 0
+                    ? 'bg-[#0891b2] hover:bg-[#0e7490] border-[#0891b2] text-white'
+                    : 'bg-[#ffffff] hover:bg-[#e0f2fe] border-[#cbd5e1] text-[#141b26]'
+                }`}
+              >
+                <Sparkles size={11} />
+                {plTicks.size > 0 ? `Cue ${plTicks.size} Ticked` : 'Cue Ticked'}
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Traktor-Style Dynamic Smartlists */}
+        <div className="bg-[#ffffff] border border-[#d6deea] rounded-md overflow-hidden shrink-0 shadow-2xs">
+          <div className="px-2.5 py-1.5 bg-[#eef2f7] border-b border-[#d6deea] flex items-center justify-between">
+            <span className="text-[11px] font-semibold tracking-wider text-[#0891b2] uppercase flex items-center gap-1">
+              <Zap size={11} />
+              Smartlists ({smartlists.length})
+            </span>
+          </div>
+          <div className="max-h-[118px] overflow-y-auto divide-y divide-[#eef2f7] text-[12px]">
+            {smartlists.map((sl) => {
+              const active = activeSmartlistId === sl.id;
+              const cnt = smartlistCounts.get(sl.id) ?? 0;
+              return (
+                <div
+                  key={sl.id}
+                  onClick={() => {
+                    setActiveSmartlistId(sl.id);
+                    setSelectedIds(new Set());
+                  }}
+                  title={`Rule: ${sl.query}`}
+                  className={`group px-2.5 py-1 flex items-center justify-between cursor-pointer transition-colors ${
+                    active
+                      ? 'bg-[#e0f2fe] text-[#0c2432] font-semibold'
+                      : 'hover:bg-[#f1f5f9] text-[#141b26]'
+                  }`}
+                >
+                  <span className="truncate">{sl.name}</span>
+                  <div className="flex items-center gap-1.5 shrink-0 ml-1">
+                    {!sl.isDefault && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (activeSmartlistId === sl.id) setActiveSmartlistId(null);
+                          onDeleteSmartlist(sl.id);
+                        }}
+                        title="Delete custom Smartlist"
+                        className="opacity-0 group-hover:opacity-100 text-[#64748b] hover:text-[#dc2626] cursor-pointer"
+                      >
+                        ✕
+                      </button>
+                    )}
+                    <span className="font-mono-num text-[11px] text-[#4b586e]">{cnt}</span>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </div>
 
@@ -1118,16 +1392,17 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 ],
               ] as [AuditBucket, string, number][]
             ).map(([bucketKey, label, count]) => {
-              const active = auditBucket === bucketKey;
+              const active = !activeSmartlist && auditBucket === bucketKey;
               return (
                 <button
                   key={bucketKey}
                   type="button"
                   onClick={() => {
+                    setActiveSmartlistId(null);
                     setAuditBucket(bucketKey);
                     setSelectedIds(new Set());
                   }}
-                  className={`w-full px-2.5 py-1.5 flex items-center justify-between text-left cursor-pointer transition-colors ${
+                  className={`w-full px-2.5 py-1 flex items-center justify-between text-left cursor-pointer transition-colors ${
                     active
                       ? 'bg-[#e0f2fe] text-[#0c2432] font-semibold'
                       : 'hover:bg-[#f1f5f9] text-[#141b26]'
@@ -1146,10 +1421,10 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
 
       {/* CENTER: Track Management Grid + Dexicon Action Bar */}
       <section className="flex-1 min-w-0 flex flex-col gap-2 h-full overflow-hidden">
-        {/* Search + Filter + Commit Bar */}
+        {/* Search + Natural Language Query + Filter + Commit Bar */}
         <div className="bg-[#ffffff] border border-[#d6deea] rounded-md px-3 py-2 flex flex-wrap items-center justify-between gap-2 shrink-0 shadow-2xs">
           <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
-            <div className="relative flex-1 min-w-[200px] max-w-[340px]">
+            <div className="relative flex-1 min-w-[230px] max-w-[400px]">
               <Search
                 size={13}
                 className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[#64748b]"
@@ -1158,7 +1433,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search title, artist, album, genre, label, key..."
+                placeholder='Search or filter: "house 122-128 8A 4+ stars no cues"'
                 className="w-full pl-8 pr-2.5 py-1 rounded bg-[#f8fafc] border border-[#cbd5e1] text-[12.5px] text-[#141b26] focus:outline-none focus:border-[#0891b2]"
               />
             </div>
@@ -1182,10 +1457,36 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               />
             </div>
 
+            {(searchQuery.trim() || minBpmFilter || maxBpmFilter) && (
+              <button
+                type="button"
+                onClick={() => {
+                  const parts: string[] = [];
+                  if (searchQuery.trim()) parts.push(searchQuery.trim());
+                  if (minBpmFilter && maxBpmFilter) parts.push(`${minBpmFilter}-${maxBpmFilter} bpm`);
+                  else if (minBpmFilter) parts.push(`>=${minBpmFilter} bpm`);
+                  else if (maxBpmFilter) parts.push(`<=${maxBpmFilter} bpm`);
+                  setSmartlistModalName(parts.join(' ').slice(0, 28) || 'Custom Smartlist');
+                }}
+                title="Save current natural-language & BPM filter as a dynamic Smartlist"
+                className="px-2 py-1 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] border border-[#7dd3fc] text-[#0c4a6e] text-[11.5px] font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Zap size={11} />
+                Save Smartlist
+              </button>
+            )}
+
             <span className="text-[12px] text-[#4b586e] font-mono-num whitespace-nowrap">
+              {activeSmartlist ? `${activeSmartlist.name}: ` : ''}
               {displayedTracks.length} track(s)
               {selectedIds.size > 0 ? ` · ${selectedIds.size} selected` : ''}
             </span>
+
+            {parsedQuery.tokensSummary.length > 0 && (
+              <span className="text-[11px] font-mono-num text-[#0891b2] truncate max-w-[260px]">
+                [{parsedQuery.tokensSummary.join(' · ')}]
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
@@ -1490,13 +1791,14 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
         </div>
       </section>
 
-      {/* RIGHT INSPECTOR: Tag Editor | Dexicon Cleanup | Interop & Sync */}
-      <aside className="w-[330px] shrink-0 bg-[#ffffff] border border-[#d6deea] rounded-md flex flex-col h-full overflow-hidden shadow-2xs">
-        <div className="grid grid-cols-3 bg-[#eef2f7] border-b border-[#d6deea] text-[12px] font-semibold shrink-0">
+      {/* RIGHT INSPECTOR: Tag Editor | Dexicon Cleanup | Collection Radar | Interop & Sync */}
+      <aside className="w-[338px] shrink-0 bg-[#ffffff] border border-[#d6deea] rounded-md flex flex-col h-full overflow-hidden shadow-2xs">
+        <div className="grid grid-cols-4 bg-[#eef2f7] border-b border-[#d6deea] text-[11.5px] font-semibold shrink-0">
           {(
             [
-              ['tags', 'Tag Editor'],
-              ['cleanup', 'Dexicon Cleanup'],
+              ['tags', 'Tags'],
+              ['cleanup', 'Cleanup'],
+              ['radar', 'Radar'],
               ['sync', 'XML & Sync'],
             ] as [InspectorTab, string][]
           ).map(([key, label]) => (
@@ -1504,7 +1806,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               key={key}
               type="button"
               onClick={() => setInspectorTab(key)}
-              className={`py-2 px-2 text-center border-b-2 cursor-pointer transition-colors whitespace-nowrap ${
+              className={`py-2 px-1 text-center border-b-2 cursor-pointer transition-colors whitespace-nowrap ${
                 inspectorTab === key
                   ? 'bg-[#ffffff] border-[#0891b2] text-[#0c4a6e]'
                   : 'border-transparent text-[#4b586e] hover:text-[#141b26]'
@@ -1675,30 +1977,87 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                   </div>
 
                   {singleSelected && (
-                    <div className="p-2 rounded bg-[#f8fafc] border border-[#e2e8f0] space-y-1">
-                      <div className="flex items-center justify-between text-[11px] text-[#4b586e]">
-                        <span className="font-semibold text-[#141b26]">
-                          Hot Cues ({singleCueCount})
-                        </span>
-                        <span className="font-mono-num">
-                          {fmtTime((singleSelected.length || 0) * 1000)}
-                        </span>
-                      </div>
-                      {singleCues.length === 0 ? (
-                        <div className="text-[11px] text-[#64748b]">No hot cues saved.</div>
-                      ) : (
-                        <div className="flex flex-wrap gap-1">
-                          {singleCues.slice(0, 8).map((c, idx) => (
-                            <span
-                              key={`${c.label}_${idx}`}
-                              className="px-1.5 py-0.5 rounded bg-[#ffffff] border border-[#cbd5e1] text-[10.5px] font-mono-num text-[#141b26]"
-                            >
-                              {c.label || `Cue ${idx + 1}`}
-                            </span>
-                          ))}
+                    <>
+                      <div className="p-2 rounded bg-[#f8fafc] border border-[#e2e8f0] space-y-1">
+                        <div className="flex items-center justify-between text-[11px] text-[#4b586e]">
+                          <span className="font-semibold text-[#141b26]">
+                            Hot Cues ({singleCueCount})
+                          </span>
+                          <span className="font-mono-num">
+                            {fmtTime((singleSelected.length || 0) * 1000)}
+                          </span>
                         </div>
-                      )}
-                    </div>
+                        {singleCues.length === 0 ? (
+                          <div className="text-[11px] text-[#64748b]">No hot cues saved.</div>
+                        ) : (
+                          <div className="grid grid-cols-2 gap-1">
+                            {singleCues.slice(0, 8).map((c, idx) => (
+                              <span
+                                key={`${c.label}_${idx}`}
+                                className="px-1.5 py-0.5 rounded bg-[#ffffff] border border-[#cbd5e1] text-[10.5px] font-mono-num text-[#141b26] truncate"
+                              >
+                                {c.label || `Cue ${idx + 1}`}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Serato DJ Pro 4-style: Show in Playlists */}
+                      <div className="p-2 rounded bg-[#f8fafc] border border-[#e2e8f0] space-y-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="font-semibold text-[#141b26]">
+                            Show in Playlists ({(trackPlaylistsMap.get(singleSelected.id) || []).length})
+                          </span>
+                          {onStageDualDeck && (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => onStageDualDeck('A', singleSelected)}
+                                className="px-1.5 py-0.5 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] text-[#0c4a6e] font-mono-num text-[10px] font-semibold cursor-pointer"
+                                title="Load into Dual Deck A"
+                              >
+                                Deck A
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onStageDualDeck('B', singleSelected)}
+                                className="px-1.5 py-0.5 rounded bg-[#d1fae5] hover:bg-[#a7f3d0] text-[#065f46] font-mono-num text-[10px] font-semibold cursor-pointer"
+                                title="Load into Dual Deck B"
+                              >
+                                Deck B
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                        {(trackPlaylistsMap.get(singleSelected.id) || []).length === 0 ? (
+                          <div className="text-[11px] text-[#64748b]">
+                            Not in any Engine DJ playlist yet.
+                          </div>
+                        ) : (
+                          <div className="flex flex-col gap-1 max-h-24 overflow-y-auto">
+                            {(trackPlaylistsMap.get(singleSelected.id) || []).map((pl) => (
+                              <button
+                                key={pl.id}
+                                type="button"
+                                onClick={() => {
+                                  setActiveSmartlistId(null);
+                                  setAuditBucket('playlist');
+                                  onSelectPlaylist(pl.id);
+                                  setSelectedIds(new Set([singleSelected.id]));
+                                }}
+                                className="text-left px-2 py-0.5 rounded bg-[#ffffff] hover:bg-[#e0f2fe] border border-[#cbd5e1] text-[11.5px] text-[#141b26] flex items-center justify-between gap-2 cursor-pointer"
+                              >
+                                <span className="truncate">{pl.title}</span>
+                                <span className="font-mono-num text-[10.5px] text-[#64748b] shrink-0">
+                                  Jump →
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </>
                   )}
 
                   <div className="grid grid-cols-2 gap-2 pt-1">
@@ -1902,6 +2261,147 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 </div>
               )}
             </>
+          )}
+
+          {inspectorTab === 'radar' && (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between border-b border-[#eef2f7] pb-2">
+                <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[#0c4a6e]">
+                  <Compass size={14} className="text-[#0891b2]" />
+                  Collection Radar (Related Tracks)
+                </div>
+                {singleSelected && onStageDualDeck && (
+                  <button
+                    type="button"
+                    onClick={() => onStageDualDeck('A', singleSelected)}
+                    className="px-2 py-0.5 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] border border-[#7dd3fc] text-[#0c4a6e] text-[11px] font-semibold cursor-pointer"
+                  >
+                    Lock Deck A
+                  </button>
+                )}
+              </div>
+
+              {!singleSelected ? (
+                <div className="py-8 text-center text-[#4b586e] text-[12.5px]">
+                  Select a track in your library to scan compatible Camelot keys, tempo matches (±6.5% &amp; half/double-time), and shared genres.
+                </div>
+              ) : (
+                <>
+                  <div className="p-2 rounded bg-[#f8fafc] border border-[#e2e8f0] text-[11.5px]">
+                    <div className="font-semibold text-[#141b26] truncate">
+                      Seed: {singleSelected.title || singleSelected.filename}
+                    </div>
+                    <div className="font-mono-num text-[#4b586e] mt-0.5">
+                      {singleSelected.bpmAnalyzed
+                        ? `${singleSelected.bpmAnalyzed.toFixed(1)} BPM`
+                        : 'No BPM'}
+                      {keyName(singleSelected.key) ? ` · ${keyName(singleSelected.key)}` : ''}
+                      {singleSelected.genre ? ` · ${singleSelected.genre}` : ''}
+                    </div>
+                  </div>
+
+                  {relatedMatches.length === 0 ? (
+                    <div className="py-6 text-center text-[12px] text-[#64748b]">
+                      No close BPM/harmonic matches found within ±6.5% BPM. Analyze BPM &amp; Keys across more tracks first.
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {relatedMatches.map((m) => (
+                        <div
+                          key={m.track.id}
+                          className="p-2 rounded bg-[#ffffff] hover:bg-[#f8fafc] border border-[#d6deea] space-y-1 transition-colors"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="font-semibold text-[12px] text-[#141b26] truncate">
+                                {m.track.title || m.track.filename}
+                              </div>
+                              <div className="text-[11px] text-[#4b586e] truncate">
+                                {m.track.artist || 'Unknown artist'}
+                              </div>
+                            </div>
+                            <span
+                              className={`font-mono-num text-[11px] font-bold shrink-0 ${
+                                m.score >= 80
+                                  ? 'text-[#059669]'
+                                  : m.score >= 60
+                                  ? 'text-[#0891b2]'
+                                  : 'text-[#4b586e]'
+                              }`}
+                            >
+                              {m.score}%
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-x-2 text-[10.5px] font-mono-num text-[#4b586e]">
+                            <span>
+                              {m.track.bpmAnalyzed ? m.track.bpmAnalyzed.toFixed(1) : '—'} BPM
+                            </span>
+                            {keyName(m.track.key) && (
+                              <span className="text-[#0891b2] font-semibold">
+                                {keyName(m.track.key)}
+                              </span>
+                            )}
+                            {m.keyMatchLabel && (
+                              <span className="text-[#059669]">{m.keyMatchLabel}</span>
+                            )}
+                            {m.bpmDeltaPct !== null && (
+                              <span>
+                                ({m.bpmDeltaPct >= 0 ? '+' : ''}
+                                {m.bpmDeltaPct.toFixed(1)}%{m.bpmMultiplier !== 1 ? ` ${m.bpmMultiplier}x` : ''})
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-1 pt-0.5">
+                            <button
+                              type="button"
+                              onClick={() => onPlayTrack(m.track)}
+                              className="px-2 py-0.5 rounded bg-[#f8fafc] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[10.5px] text-[#141b26] flex items-center gap-1 cursor-pointer"
+                            >
+                              <Play size={10} />
+                              Play
+                            </button>
+                            {onStageDualDeck && (
+                              <button
+                                type="button"
+                                onClick={() => onStageDualDeck('B', m.track)}
+                                className="px-2 py-0.5 rounded bg-[#d1fae5] hover:bg-[#a7f3d0] border border-[#6ee7b7] text-[10.5px] font-semibold text-[#065f46] flex items-center gap-1 cursor-pointer"
+                                title="Stage in Dual Deck B to audition transition"
+                              >
+                                <Disc3 size={10} />
+                                Deck B
+                              </button>
+                            )}
+                            {currentList !== null && auditBucket === 'playlist' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const { added } = lib.addTracksToPlaylist(
+                                    currentList,
+                                    [m.track.id],
+                                    true
+                                  );
+                                  onRefreshLibrary(currentList);
+                                  onStatus(
+                                    added
+                                      ? `Added "${m.track.title}" to active playlist.`
+                                      : `"${m.track.title}" is already in this playlist.`
+                                  );
+                                }}
+                                className="ml-auto px-2 py-0.5 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] border border-[#7dd3fc] text-[10.5px] font-medium text-[#0c4a6e] cursor-pointer"
+                              >
+                                + Playlist
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
           )}
 
           {inspectorTab === 'sync' && (
@@ -2148,6 +2648,88 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                   Delete Playlist + {deletePlaylistModal.trackCount} Track(s)
                 </button>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Save Dynamic Smartlist Modal */}
+      {smartlistModalName !== null && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 backdrop-blur-[1px] p-4">
+          <div className="w-full max-w-sm rounded-md bg-[#ffffff] border border-[#d6deea] shadow-xl overflow-hidden">
+            <div className="px-4 py-3 border-b border-[#e2e8f0] font-semibold text-[14px] text-[#141b26] flex items-center gap-1.5">
+              <Zap size={14} className="text-[#0891b2]" />
+              Save Dynamic Smartlist
+            </div>
+            <div className="p-4 space-y-2.5 text-[12.5px]">
+              <input
+                type="text"
+                autoFocus
+                value={smartlistModalName}
+                onChange={(e) => setSmartlistModalName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') setSmartlistModalName(null);
+                }}
+                placeholder="Smartlist name..."
+                className="w-full px-3 py-1.5 rounded bg-[#f8fafc] border border-[#cbd5e1] text-[13px] text-[#141b26] focus:outline-none focus:border-[#0891b2]"
+              />
+              <div className="p-2 rounded bg-[#f8fafc] border border-[#e2e8f0] font-mono-num text-[11px] text-[#4b586e]">
+                Rule:{' '}
+                {[
+                  searchQuery.trim(),
+                  minBpmFilter && maxBpmFilter
+                    ? `${minBpmFilter}-${maxBpmFilter} bpm`
+                    : minBpmFilter
+                    ? `>=${minBpmFilter} bpm`
+                    : maxBpmFilter
+                    ? `<=${maxBpmFilter} bpm`
+                    : '',
+                ]
+                  .filter(Boolean)
+                  .join(' ')}
+              </div>
+            </div>
+            <div className="px-4 py-2.5 bg-[#f4f6fa] border-t border-[#e2e8f0] flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setSmartlistModalName(null)}
+                className="px-3 py-1 rounded text-[12.5px] bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const name = smartlistModalName.trim() || 'Custom Smartlist';
+                  const minB = parseFloat(minBpmFilter);
+                  const maxB = parseFloat(maxBpmFilter);
+                  const queryStr = [
+                    searchQuery.trim(),
+                    Number.isFinite(minB) && Number.isFinite(maxB)
+                      ? `${minB}-${maxB} bpm`
+                      : Number.isFinite(minB)
+                      ? `>=${minB} bpm`
+                      : Number.isFinite(maxB)
+                      ? `<=${maxB} bpm`
+                      : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' ');
+                  const def: SmartlistDefinition = {
+                    id: `sl_${Date.now()}`,
+                    name,
+                    query: queryStr,
+                    minBpm: Number.isFinite(minB) ? minB : null,
+                    maxBpm: Number.isFinite(maxB) ? maxB : null,
+                  };
+                  onSaveSmartlist(def);
+                  setActiveSmartlistId(def.id);
+                  setSmartlistModalName(null);
+                }}
+                className="px-3.5 py-1 rounded text-[12.5px] font-semibold bg-[#0891b2] hover:bg-[#0e7490] text-white cursor-pointer"
+              >
+                Save Smartlist
+              </button>
             </div>
           </div>
         </div>

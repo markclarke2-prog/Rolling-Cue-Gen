@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ChevronDown,
   ChevronRight,
+  Compass,
   Disc3,
   Download,
   Folder,
@@ -10,15 +11,24 @@ import {
   Lock,
   Music2,
   Pause,
+  Pin,
   Play,
   Sparkles,
   Square,
   Trash2,
   Unlock,
   Waves,
+  X,
 } from 'lucide-react';
 import * as autocue from './core/autocue';
 import * as energy from './core/energy';
+import {
+  PLAYLIST_COLOR_SWATCHES,
+  buildTrackPlaylistsIndex,
+  findRelatedTracks,
+  matchesParsedQuery,
+  parseNaturalLibraryQuery,
+} from './core/djDiscovery';
 import {
   analyzeFluidBeatgridFromAudio,
   analyzeFluidBeatgridFromEnvelope,
@@ -80,7 +90,9 @@ import {
   APP_VERSION,
   AppSettings,
   DEFAULTS,
+  DEFAULT_SMARTLISTS,
   LearnedStyleProfile,
+  SmartlistDefinition,
   loadSettings,
   saveSettings,
 } from './core/settingsStore';
@@ -109,6 +121,7 @@ import {
 import { ConfirmModal, DialogState } from './components/ConfirmModal';
 import { CueCanvas } from './components/CueCanvas';
 import { CuePreviewDialog } from './components/CuePreviewDialog';
+import { DualDeckPlayer } from './components/DualDeckPlayer';
 import { DexiconWorkspace } from './components/LexiconWorkspace';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { AUDIO_TYPES, SettingsModal } from './components/SettingsModal';
@@ -194,6 +207,10 @@ export default function App() {
   );
   const seekDraggingRef = useRef<boolean>(false);
   const [phraseSyncDeckId, setPhraseSyncDeckId] = useState<number | null>(null);
+  const [showDualDeck, setShowDualDeck] = useState<boolean>(false);
+  const [deckATrackId, setDeckATrackId] = useState<number | null>(null);
+  const [deckBTrackId, setDeckBTrackId] = useState<number | null>(null);
+  const [showRadarDrawer, setShowRadarDrawer] = useState<boolean>(false);
 
   // Dialogs & Menus
   const [dialog, setDialog] = useState<DialogState | null>(null);
@@ -670,6 +687,75 @@ export default function App() {
     []
   );
 
+  const favoritePlaylists = useMemo(
+    () => (Array.isArray(cfg.favorite_playlists) ? cfg.favorite_playlists : []),
+    [cfg.favorite_playlists]
+  );
+
+  const playlistColors = useMemo(
+    () => (cfg.playlist_colors && typeof cfg.playlist_colors === 'object' ? cfg.playlist_colors : {}),
+    [cfg.playlist_colors]
+  );
+
+  const smartlists = useMemo(
+    () =>
+      Array.isArray(cfg.smartlists) && cfg.smartlists.length > 0
+        ? cfg.smartlists
+        : DEFAULT_SMARTLISTS,
+    [cfg.smartlists]
+  );
+
+  const toggleFavoritePlaylist = useCallback(
+    (listId: number) => {
+      const exists = favoritePlaylists.includes(listId);
+      const next = exists
+        ? favoritePlaylists.filter((id) => id !== listId)
+        : [...favoritePlaylists, listId];
+      persistConfig({ favorite_playlists: next });
+      const title = playlists.find((p) => p.id === listId)?.title || 'Playlist';
+      setStatus(exists ? `Unpinned "${title}" from Favorites.` : `Pinned "${title}" to Favorites.`);
+    },
+    [favoritePlaylists, persistConfig, playlists]
+  );
+
+  const setPlaylistColor = useCallback(
+    (listId: number, hex: string | null) => {
+      const next = { ...playlistColors };
+      if (hex) next[String(listId)] = hex;
+      else delete next[String(listId)];
+      persistConfig({ playlist_colors: next });
+    },
+    [persistConfig, playlistColors]
+  );
+
+  const handleSaveSmartlist = useCallback(
+    (def: SmartlistDefinition) => {
+      const next = [...smartlists.filter((s) => s.id !== def.id), def];
+      persistConfig({ smartlists: next });
+      setStatus(`Saved dynamic Smartlist "${def.name}".`);
+    },
+    [persistConfig, smartlists]
+  );
+
+  const handleDeleteSmartlist = useCallback(
+    (id: string) => {
+      const next = smartlists.filter((s) => s.id !== id);
+      persistConfig({ smartlists: next.length ? next : DEFAULT_SMARTLISTS });
+      setStatus('Removed custom Smartlist.');
+    },
+    [persistConfig, smartlists]
+  );
+
+  const handleStageDualDeck = useCallback(
+    (slot: 'A' | 'B', track: TrackRow) => {
+      setShowDualDeck(true);
+      if (slot === 'A') setDeckATrackId(track.id);
+      else setDeckBTrackId(track.id);
+      setStatus(`Staged "${track.title || track.filename}" on Dual Deck ${slot}.`);
+    },
+    []
+  );
+
   // Audio element setup
   useEffect(() => {
     const audio = new Audio();
@@ -860,8 +946,12 @@ export default function App() {
 
   // ------------------------------------------------------------- Derived lists
 
+  const parsedCueFilter = useMemo(
+    () => parseNaturalLibraryQuery(filterText),
+    [filterText]
+  );
+
   const visibleTracks = useMemo(() => {
-    const q = filterText.toLowerCase().trim();
     if (!lib) return [];
     let list: TrackRow[];
     if (currentList !== null) {
@@ -875,12 +965,9 @@ export default function App() {
     } else {
       return [];
     }
-    if (!q) return list;
-    return list.filter((t) => {
-      const hay = `${t.title || ''} ${t.artist || ''}`.toLowerCase();
-      return hay.includes(q);
-    });
-  }, [currentList, filterText, lib, rows, visibleIds]);
+    if (!filterText.trim()) return list;
+    return list.filter((t) => matchesParsedQuery(t, parsedCueFilter, lib));
+  }, [currentList, filterText, lib, parsedCueFilter, rows, visibleIds]);
 
   const selectedTrackCuePreview = useMemo(() => {
     const empty = {
@@ -992,6 +1079,40 @@ export default function App() {
     return rows.find((r) => r.id === tid)?.key ?? null;
   }, [rows, selectedTracks]);
 
+  const primarySelectedTrack = useMemo(() => {
+    if (selectedTracks.size === 0) return null;
+    const tid = Array.from(selectedTracks)[0];
+    return rows.find((r) => r.id === tid) || null;
+  }, [rows, selectedTracks]);
+
+  const trackPlaylistsIndex = useMemo(
+    () => buildTrackPlaylistsIndex(lib, playlists),
+    [lib, playlists, rows]
+  );
+
+  const cueGenRadarMatches = useMemo(() => {
+    if (!lib || !primarySelectedTrack || !showRadarDrawer) return [];
+    return findRelatedTracks(primarySelectedTrack, rows, lib, { limit: 25 });
+  }, [lib, primarySelectedTrack, rows, showRadarDrawer]);
+
+  const deckATrack = useMemo(
+    () => (deckATrackId !== null ? rows.find((r) => r.id === deckATrackId) || null : null),
+    [deckATrackId, rows]
+  );
+  const deckBTrack = useMemo(
+    () => (deckBTrackId !== null ? rows.find((r) => r.id === deckBTrackId) || null : null),
+    [deckBTrackId, rows]
+  );
+
+  const tickedPlaylistSummary = useMemo(() => {
+    if (!lib || plTicks.size === 0) {
+      return { playlistCount: 0, tracks: [] as TrackRow[] };
+    }
+    const idSet = new Set(lib.playlistTrackIdsRecursive(Array.from(plTicks)));
+    const tracks = rows.filter((r) => idSet.has(r.id));
+    return { playlistCount: plTicks.size, tracks };
+  }, [lib, plTicks, rows]);
+
   // Background audio band computation for RGB waveform preview & energy meter on selected track
   useEffect(() => {
     if (!lib || selectedTracks.size === 0) return;
@@ -1057,6 +1178,12 @@ export default function App() {
     });
   };
 
+  const favPlaylistSet = useMemo(() => new Set(favoritePlaylists), [favoritePlaylists]);
+  const favoritePlaylistRows = useMemo(
+    () => playlists.filter((p) => favPlaylistSet.has(p.id)),
+    [favPlaylistSet, playlists]
+  );
+
   const renderPlaylistNodes = (parentId: number | null, depth = 0): React.ReactNode => {
     const children = playlistsByParent.get(parentId) || [];
     return children.map((p) => {
@@ -1066,6 +1193,8 @@ export default function App() {
       const iid = `pl${p.id}`;
       const isSelected = selectedPlNode === iid;
       const isTicked = plTicks.has(p.id);
+      const isFav = favPlaylistSet.has(p.id);
+      const colorHex = playlistColors[String(p.id)] || '';
 
       return (
         <React.Fragment key={p.id}>
@@ -1083,7 +1212,7 @@ export default function App() {
               selectPlaylistNode(iid);
               setPlContextMenu({ x: e.clientX, y: e.clientY, lid: p.id });
             }}
-            className={`flex items-center justify-between pr-2 py-1 text-[13px] cursor-pointer select-none transition-colors ${
+            className={`group flex items-center justify-between pr-2 py-1 text-[13px] cursor-pointer select-none transition-colors ${
               isSelected
                 ? 'bg-[#e0f2fe] text-[#0c2432] font-medium'
                 : 'hover:bg-[#f1f5f9] text-[#141b26]'
@@ -1113,6 +1242,12 @@ export default function App() {
               ) : (
                 <span className="w-[15px] shrink-0" />
               )}
+              {colorHex && (
+                <span
+                  className="w-2 h-2 rounded-full shrink-0 border border-black/10"
+                  style={{ backgroundColor: colorHex }}
+                />
+              )}
               {hasKids ? (
                 isExpanded ? (
                   <FolderOpen size={13} className="text-[#0891b2] shrink-0" />
@@ -1135,19 +1270,36 @@ export default function App() {
               </span>
             </div>
 
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                togglePlTick(p.id);
-              }}
-              title="Tick playlist for batch actions"
-              className={`ml-1.5 w-6 text-center font-mono-num text-[11px] shrink-0 cursor-pointer ${
-                isTicked ? 'text-[#0891b2] font-bold' : 'text-[#64748b]/60 hover:text-[#141b26]'
-              }`}
-            >
-              {isTicked ? '[x]' : '[ ]'}
-            </button>
+            <div className="flex items-center gap-1 shrink-0 ml-1">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleFavoritePlaylist(p.id);
+                }}
+                title={isFav ? 'Unpin Favorite playlist' : 'Pin to Favorites'}
+                className={`p-0.5 cursor-pointer transition-opacity ${
+                  isFav
+                    ? 'text-[#f59e0b] opacity-100'
+                    : 'text-[#cbd5e1] opacity-0 group-hover:opacity-100 hover:text-[#f59e0b]'
+                }`}
+              >
+                <Pin size={11} />
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  togglePlTick(p.id);
+                }}
+                title="Tick playlist for batch actions"
+                className={`w-6 text-center font-mono-num text-[11px] shrink-0 cursor-pointer ${
+                  isTicked ? 'text-[#0891b2] font-bold' : 'text-[#64748b]/60 hover:text-[#141b26]'
+                }`}
+              >
+                {isTicked ? '[x]' : '[ ]'}
+              </button>
+            </div>
           </div>
           {hasKids && isExpanded && renderPlaylistNodes(p.id, depth + 1)}
         </React.Fragment>
@@ -1619,15 +1771,19 @@ export default function App() {
 
   // ------------------------------------------------------------- Cue Generation
 
-  const runCuePipeline = async (targetTracks: TrackRow[]) => {
+  const runCuePipeline = async (
+    targetTracks: TrackRow[],
+    opts?: { scopeLabel?: string }
+  ) => {
     if (!lib || busy) return { written: 0, skipped: 0 };
     if (!targetTracks.length) return { written: 0, skipped: 0 };
+    const scopeSuffix = opts?.scopeLabel ? ` across ${opts.scopeLabel}` : '';
 
     cancelFlagRef.current = false;
     setBusy(true);
     setProgressState({
       active: true,
-      label: 'Analysing',
+      label: opts?.scopeLabel ? `Analysing (${opts.scopeLabel})` : 'Analysing',
       done: 0,
       total: targetTracks.length,
       detail: '',
@@ -1649,7 +1805,7 @@ export default function App() {
         (done, total, detail) => {
           setProgressState({
             active: true,
-            label: 'Analysing',
+            label: opts?.scopeLabel ? `Analysing (${opts.scopeLabel})` : 'Analysing',
             done,
             total,
             detail,
@@ -1686,7 +1842,11 @@ export default function App() {
 
     if (updates.size === 0) {
       setStatus(
-        `Nothing to write - ${skipped} track(s) skipped because they already have cues. Tick 'Overwrite existing cues' to replace them.`
+        `Nothing to write${scopeSuffix} - ${skipped} track(s) skipped because they already have cues. Tick 'Overwrite existing cues' to replace them.`
+      );
+      showAlert(
+        APP_NAME,
+        `Nothing to write${scopeSuffix}.\n\n${skipped} track(s) already have hot cues.\nEnable "Overwrite existing cues" to replace existing cues.`
       );
       return { written: 0, skipped };
     }
@@ -1712,7 +1872,7 @@ export default function App() {
         return { written: 0, skipped };
       }
     } else {
-      let msg = `${updates.size} track(s) will get new hot cues.`;
+      let msg = `${updates.size} unique track(s)${scopeSuffix} will get new hot cues.`;
       if (beatUpdates.size > 0) {
         msg += `\n${beatUpdates.size} track(s) will also get Fluid Beatgrid multi-anchor timing.`;
       }
@@ -1752,24 +1912,30 @@ export default function App() {
       () => cancelFlagRef.current
     );
     setProgressState((p) => ({ ...p, active: false }));
-    const diskRes = await lib.saveToDisk(bak);
+    const diskRes = await persistDbChanges(bak, {
+      quiet: true,
+      downloadFallbackOnReadonly: true,
+    });
     refreshLibraryState(lib, currentList);
+    setBandVersion((v) => v + 1);
 
     const fluidSuffix =
       beatUpdates.size > 0 ? ` + ${beatUpdates.size} Fluid Beatgrid(s)` : '';
     const tail = skipped ? ` (${skipped} skipped)` : '';
     const savedNote = diskRes.saved
       ? `Saved directly to ${lib.dbPath}.`
+      : diskRes.downloaded
+      ? `Updated m.db was downloaded — replace Engine Library/Database2/m.db.`
       : `Use Export m.db in the Update menu to save to disk.`;
     setStatus(
       diskRes.saved
-        ? `Wrote cues to ${written} track(s)${fluidSuffix}${tail} and saved m.db. Backup: ${diskRes.backupPath || bak}`
-        : `Wrote cues to ${written} track(s)${fluidSuffix}${tail}. Backup: ${bak}`
+        ? `Wrote cues to ${written} track(s)${scopeSuffix}${fluidSuffix}${tail} and saved m.db. Backup: ${diskRes.backupPath || bak}`
+        : `Wrote cues to ${written} track(s)${scopeSuffix}${fluidSuffix}${tail}. Backup: ${bak}`
     );
     if (written === updates.size) {
       showAlert(
         APP_NAME,
-        `Wrote hot cues to ${written} track(s)${fluidSuffix}${tail}.\n\nBackup created: ${diskRes.backupPath || bak}\n${savedNote}`
+        `Wrote hot cues to ${written} track(s)${scopeSuffix}${fluidSuffix}${tail}.\n\nBackup created: ${diskRes.backupPath || bak}\n${savedNote}`
       );
     }
     return { written, skipped };
@@ -1885,6 +2051,42 @@ export default function App() {
     );
   };
 
+  const handleGenerateTickedPlaylists = async (explicitListIds?: number[]) => {
+    if (busy) return;
+    if (!lib) {
+      showAlert(APP_NAME, 'Load your Engine DJ database first.');
+      return;
+    }
+    const targetListIds =
+      explicitListIds && explicitListIds.length > 0
+        ? explicitListIds
+        : Array.from(plTicks);
+
+    if (targetListIds.length === 0) {
+      showAlert(
+        'Batch Cue Ticked Playlists',
+        'Tick one or more playlists on the left first (click [ ] beside a playlist, Ctrl+click, or press All), then click Cue Ticked Playlists.'
+      );
+      return;
+    }
+
+    const uniqueTrackIds = new Set(lib.playlistTrackIdsRecursive(targetListIds));
+    const targetTracks = rows.filter((r) => uniqueTrackIds.has(r.id));
+    if (targetTracks.length === 0) {
+      showAlert(
+        'Batch Cue Ticked Playlists',
+        'The ticked playlist(s) contain 0 tracks.'
+      );
+      return;
+    }
+
+    const scopeLabel =
+      targetListIds.length === 1
+        ? `playlist "${playlists.find((p) => p.id === targetListIds[0])?.title || `#${targetListIds[0]}`}"`
+        : `${targetListIds.length} ticked playlists`;
+    await runCuePipeline(targetTracks, { scopeLabel });
+  };
+
   const handleGenerate = async () => {
     if (busy) return;
     if (!lib) {
@@ -1892,7 +2094,14 @@ export default function App() {
       return;
     }
     if (selectedTracks.size === 0) {
-      showAlert(APP_NAME, 'Select one or more tracks first.');
+      if (plTicks.size > 0) {
+        await handleGenerateTickedPlaylists();
+        return;
+      }
+      showAlert(
+        APP_NAME,
+        'Select one or more tracks first — or tick multiple playlists on the left to batch-cue all of their tracks.'
+      );
       return;
     }
     const target = rows.filter((r) => selectedTracks.has(r.id));
@@ -3605,6 +3814,14 @@ export default function App() {
           playlists={playlists}
           currentList={currentList}
           playingTrackId={playingTrackId}
+          favoritePlaylists={favoritePlaylists}
+          playlistColors={playlistColors}
+          smartlists={smartlists}
+          onToggleFavoritePlaylist={toggleFavoritePlaylist}
+          onSetPlaylistColor={setPlaylistColor}
+          onSaveSmartlist={handleSaveSmartlist}
+          onDeleteSmartlist={handleDeleteSmartlist}
+          onStageDualDeck={handleStageDualDeck}
           onSelectPlaylist={(lid) => selectPlaylistNode(`pl${lid}`)}
           onRefreshLibrary={(rememberLid) => {
             if (lib) {
@@ -3623,6 +3840,11 @@ export default function App() {
           onDeleteTracks={(ids, opts) => handleDeleteTracks(ids, opts)}
           onDeletePlaylists={(ids, opts) => handleDeletePlaylists(ids, opts)}
           onDeleteFolder={(folderPath, opts) => handleDeleteFolderAndSyncDb(folderPath, opts)}
+          plTicks={plTicks}
+          onTogglePlTick={(lid) => togglePlTick(lid)}
+          onSetPlTicks={setPlTicks}
+          onCuePlaylists={(ids) => handleGenerateTickedPlaylists(ids)}
+          busy={busy}
           onStatus={setStatus}
           onAlert={showAlert}
           onConfirm={askConfirm}
@@ -3704,8 +3926,8 @@ export default function App() {
               type="text"
               value={filterText}
               onChange={(e) => setFilterText(e.target.value)}
-              placeholder="Title or artist..."
-              className="w-40 bg-[#ffffff] border border-[#cbd5e1] rounded px-2.5 py-1 text-[13px] text-[#141b26] focus:outline-none focus:border-[#0891b2]"
+              placeholder='Title, artist, "124-128 8A no cues"...'
+              className="w-56 bg-[#ffffff] border border-[#cbd5e1] rounded px-2.5 py-1 text-[13px] text-[#141b26] focus:outline-none focus:border-[#0891b2]"
             />
           </div>
         </div>
@@ -3816,7 +4038,7 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => void pendingReconnect.reconnect()}
-                          className="px-2.5 py-1 rounded bg-[#059669] hover:bg-[#047857] text-white font-medium cursor-pointer"
+                          className="px-2.5 py-1 rounded bg-[#059669] hover:bg-[#047857] text-white font-medium cursor-pointer whitespace-nowrap"
                         >
                           Reconnect saved library
                         </button>
@@ -3824,7 +4046,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={handleFindMyLibrary}
-                        className="px-2.5 py-1 rounded bg-[#0891b2] hover:bg-[#0e7490] text-white font-medium cursor-pointer"
+                        className="px-2.5 py-1 rounded bg-[#0891b2] hover:bg-[#0e7490] text-white font-medium cursor-pointer whitespace-nowrap"
                       >
                         Auto-locate library...
                       </button>
@@ -3837,7 +4059,7 @@ export default function App() {
                             void handleBrowseDb();
                           }
                         }}
-                        className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
+                        className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer whitespace-nowrap"
                       >
                         Browse m.db...
                       </button>
@@ -3848,7 +4070,46 @@ export default function App() {
                 )}
               </div>
             ) : (
-              renderPlaylistNodes(null, 0)
+              <>
+                {favoritePlaylistRows.length > 0 && (
+                  <div className="border-b border-[#e2e8f0] pb-1 mb-1">
+                    <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#b45309] flex items-center gap-1">
+                      <Pin size={10} />
+                      Favorites
+                    </div>
+                    {favoritePlaylistRows.map((fp) => {
+                      const iid = `pl${fp.id}`;
+                      const isSel = selectedPlNode === iid;
+                      const cHex = playlistColors[String(fp.id)];
+                      return (
+                        <div
+                          key={`cue-fav-${fp.id}`}
+                          onClick={() => selectPlaylistNode(iid)}
+                          className={`flex items-center justify-between px-2.5 py-1 text-[12.5px] cursor-pointer transition-colors ${
+                            isSel
+                              ? 'bg-[#e0f2fe] text-[#0c2432] font-medium'
+                              : 'hover:bg-[#f1f5f9] text-[#141b26]'
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            {cHex && (
+                              <span
+                                className="w-2 h-2 rounded-full shrink-0"
+                                style={{ backgroundColor: cHex }}
+                              />
+                            )}
+                            <span className="truncate">{fp.title}</span>
+                          </div>
+                          <span className="font-mono-num text-[11px] text-[#4b586e] shrink-0">
+                            {fp.count}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+                {renderPlaylistNodes(null, 0)}
+              </>
             )}
           </div>
         </div>
@@ -3866,16 +4127,29 @@ export default function App() {
 
         {/* Right: Tracks */}
         <div className="flex-1 min-w-0 flex flex-col h-full overflow-hidden">
-          <div className="flex items-center justify-between pb-1">
+          <div className="flex items-center justify-between pb-1 gap-2">
             <span className="text-[11px] font-semibold tracking-wider text-[#4b586e] truncate">
               {tracksHeader}
             </span>
-            <div className="flex items-center gap-3 shrink-0">
+            <div className="flex items-center gap-2 shrink-0">
               {selectedTrackKey !== null && (
-                <span className="text-[11px] text-[#64748b] hidden sm:inline">
+                <span className="text-[11px] text-[#64748b] hidden sm:inline whitespace-nowrap">
                   Camelot matches ({keyName(selectedTrackKey)})
                 </span>
               )}
+              <button
+                type="button"
+                onClick={() => setShowRadarDrawer((v) => !v)}
+                title="Rekordbox-style Collection Radar & Show-in-Playlists inspector"
+                className={`px-2 py-0.5 rounded text-[11px] border flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+                  showRadarDrawer
+                    ? 'bg-[#0891b2] border-[#0891b2] text-white font-medium'
+                    : 'bg-[#ffffff] hover:bg-[#e0f2fe] border-[#cbd5e1] text-[#141b26]'
+                }`}
+              >
+                <Compass size={11} />
+                Radar
+              </button>
               {cfg.phrase_sync !== false && (
                 <button
                   type="button"
@@ -3897,7 +4171,7 @@ export default function App() {
                     }
                   }}
                   title="Lock selected track as Reference Deck A for Phrase Sync comparison"
-                  className={`px-2 py-0.5 rounded text-[11px] border flex items-center gap-1 cursor-pointer transition-colors ${
+                  className={`px-2 py-0.5 rounded text-[11px] border flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
                     phraseSyncDeckId !== null
                       ? 'bg-[#e0f2fe] border-[#7dd3fc] text-[#0c4a6e] font-medium'
                       : 'bg-[#ffffff] hover:bg-[#eef2f7] border-[#cbd5e1] text-[#141b26]'
@@ -4043,6 +4317,178 @@ export default function App() {
             </div>
           </div>
         </div>
+
+        {/* Optional Collection Radar + Show in Playlists Side Panel */}
+        {showRadarDrawer && (
+          <aside className="ml-2.5 w-[285px] shrink-0 bg-[#ffffff] border border-[#d6deea] rounded-md flex flex-col h-full overflow-hidden shadow-2xs">
+            <div className="px-2.5 py-1.5 bg-[#eef2f7] border-b border-[#d6deea] flex items-center justify-between shrink-0">
+              <span className="text-[11px] font-semibold tracking-wider text-[#0891b2] uppercase flex items-center gap-1">
+                <Compass size={12} />
+                Collection Radar
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowRadarDrawer(false)}
+                className="p-0.5 text-[#4b586e] hover:text-[#141b26] cursor-pointer"
+                title="Close Collection Radar"
+              >
+                <X size={13} />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-2.5 space-y-2.5 text-[12px]">
+              {!primarySelectedTrack ? (
+                <div className="py-8 text-center text-[#4b586e]">
+                  Select any track to find harmonically &amp; tempo-compatible tracks across your Engine DJ library.
+                </div>
+              ) : (
+                <>
+                  <div className="p-2 rounded bg-[#f8fafc] border border-[#e2e8f0]">
+                    <div className="font-semibold text-[#141b26] truncate">
+                      {primarySelectedTrack.title || primarySelectedTrack.filename}
+                    </div>
+                    <div className="font-mono-num text-[11px] text-[#4b586e]">
+                      {primarySelectedTrack.bpmAnalyzed
+                        ? `${primarySelectedTrack.bpmAnalyzed.toFixed(1)} BPM`
+                        : 'No BPM'}
+                      {keyName(primarySelectedTrack.key)
+                        ? ` · ${keyName(primarySelectedTrack.key)}`
+                        : ''}
+                    </div>
+                    <div className="mt-1.5 flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => handleStageDualDeck('A', primarySelectedTrack)}
+                        className="px-2 py-0.5 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] border border-[#7dd3fc] text-[#0c4a6e] text-[10.5px] font-semibold cursor-pointer"
+                      >
+                        Load Deck A
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleStageDualDeck('B', primarySelectedTrack)}
+                        className="px-2 py-0.5 rounded bg-[#d1fae5] hover:bg-[#a7f3d0] border border-[#6ee7b7] text-[#065f46] text-[10.5px] font-semibold cursor-pointer"
+                      >
+                        Load Deck B
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Serato Show in Playlists */}
+                  <div className="space-y-1">
+                    <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[#4b586e]">
+                      Show in Playlists ({(trackPlaylistsIndex.get(primarySelectedTrack.id) || []).length})
+                    </div>
+                    {(trackPlaylistsIndex.get(primarySelectedTrack.id) || []).length === 0 ? (
+                      <div className="text-[11px] text-[#64748b]">Not in any playlist.</div>
+                    ) : (
+                      <div className="flex flex-col gap-1 max-h-24 overflow-y-auto">
+                        {(trackPlaylistsIndex.get(primarySelectedTrack.id) || []).map((pl) => (
+                          <button
+                            key={pl.id}
+                            type="button"
+                            onClick={() => {
+                              selectPlaylistNode(`pl${pl.id}`);
+                              setSelectedTracks(new Set([primarySelectedTrack.id]));
+                            }}
+                            className="text-left px-2 py-0.5 rounded bg-[#f8fafc] hover:bg-[#e0f2fe] border border-[#cbd5e1] text-[11px] text-[#141b26] flex items-center justify-between gap-2 cursor-pointer"
+                          >
+                            <span className="truncate">{pl.title}</span>
+                            <span className="font-mono-num text-[10px] text-[#64748b] shrink-0">
+                              Open
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Related Tracks */}
+                  <div className="space-y-1.5 border-t border-[#e2e8f0] pt-2">
+                    <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[#0891b2]">
+                      Related Tracks ({cueGenRadarMatches.length})
+                    </div>
+                    {cueGenRadarMatches.length === 0 ? (
+                      <div className="text-[11px] text-[#64748b]">
+                        No close key/BPM matches found across library.
+                      </div>
+                    ) : (
+                      cueGenRadarMatches.map((m) => (
+                        <div
+                          key={m.track.id}
+                          className="p-1.5 rounded bg-[#f8fafc] border border-[#e2e8f0] space-y-1"
+                        >
+                          <div className="flex items-start justify-between gap-1.5">
+                            <div className="min-w-0">
+                              <div className="font-semibold text-[11.5px] text-[#141b26] truncate">
+                                {m.track.title || m.track.filename}
+                              </div>
+                              <div className="text-[10.5px] text-[#4b586e] truncate">
+                                {m.track.artist}
+                              </div>
+                            </div>
+                            <span
+                              className={`font-mono-num text-[11px] font-bold shrink-0 ${
+                                m.score >= 80 ? 'text-[#059669]' : 'text-[#0891b2]'
+                              }`}
+                            >
+                              {m.score}%
+                            </span>
+                          </div>
+                          <div className="font-mono-num text-[10px] text-[#4b586e] flex flex-wrap gap-x-1.5">
+                            <span>{m.track.bpmAnalyzed ? m.track.bpmAnalyzed.toFixed(1) : '—'} BPM</span>
+                            {keyName(m.track.key) && (
+                              <span className="text-[#0891b2] font-semibold">
+                                {keyName(m.track.key)}
+                              </span>
+                            )}
+                            {m.keyMatchLabel && <span className="text-[#059669]">{m.keyMatchLabel}</span>}
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => void playTrackAt(m.track)}
+                              className="px-1.5 py-0.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[10px] cursor-pointer"
+                            >
+                              Play
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleStageDualDeck('B', m.track)}
+                              className="px-1.5 py-0.5 rounded bg-[#d1fae5] hover:bg-[#a7f3d0] border border-[#6ee7b7] text-[#065f46] text-[10px] font-semibold cursor-pointer"
+                            >
+                              Deck B
+                            </button>
+                            {currentList !== null && lib && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const { added } = lib.addTracksToPlaylist(
+                                    currentList,
+                                    [m.track.id],
+                                    true
+                                  );
+                                  refreshLibraryState(lib, currentList);
+                                  setVisibleIds(new Set(lib.playlistTracks(currentList)));
+                                  setStatus(
+                                    added
+                                      ? `Added "${m.track.title}" to active playlist.`
+                                      : `"${m.track.title}" is already in this playlist.`
+                                  );
+                                }}
+                                className="ml-auto px-1.5 py-0.5 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] text-[#0c4a6e] text-[10px] font-medium cursor-pointer"
+                              >
+                                + Playlist
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          </aside>
+        )}
       </div>
 
       {/* Action Buttons Row */}
@@ -4051,60 +4497,60 @@ export default function App() {
           <button
             type="button"
             onClick={selectAll}
-            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
+            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer whitespace-nowrap shrink-0"
           >
             Select all
           </button>
           <button
             type="button"
             onClick={selectNone}
-            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
+            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer whitespace-nowrap shrink-0"
           >
             Select none
           </button>
           <button
             type="button"
             onClick={selectWithoutCues}
-            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
+            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer whitespace-nowrap shrink-0"
           >
             Without cues
           </button>
           <button
             type="button"
             onClick={selectWholePlaylist}
-            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
+            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer whitespace-nowrap shrink-0"
           >
             Whole playlist
           </button>
           <button
             type="button"
             onClick={() => addFilesInputRef.current?.click()}
-            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer ml-1"
+            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer ml-1 whitespace-nowrap shrink-0"
           >
             Add files...
           </button>
           <button
             type="button"
             onClick={() => addFolderInputRef.current?.click()}
-            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] flex items-center gap-1 cursor-pointer"
+            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
           >
             <FolderOpen size={13} className="text-[#0891b2]" />
             Add folder...
           </button>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => handleDeletePlaylists()}
-            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
+            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer whitespace-nowrap shrink-0"
           >
             Remove playlists...
           </button>
           <button
             type="button"
             onClick={() => void handleDeleteTracks()}
-            className="px-2.5 py-1 rounded bg-[#fee2e2] hover:bg-[#fecaca] border border-[#fca5a5] text-[#b91c1c] flex items-center gap-1 cursor-pointer"
+            className="px-2.5 py-1 rounded bg-[#fee2e2] hover:bg-[#fecaca] border border-[#fca5a5] text-[#b91c1c] flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
           >
             <Trash2 size={13} />
             Delete selected...
@@ -4114,7 +4560,7 @@ export default function App() {
             disabled={busy}
             onClick={handleAnalyzeFluidBeatgrid}
             title="Track tempo shifts across selected tracks and save multi-anchor Fluid Beatgrids into m.db"
-            className="px-3 py-1 rounded bg-[#ffffff] hover:bg-[#e0f2fe] border border-[#7dd3fc] text-[#0c4a6e] font-medium flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50"
+            className="px-3 py-1 rounded bg-[#ffffff] hover:bg-[#e0f2fe] border border-[#7dd3fc] text-[#0c4a6e] font-medium flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             <Waves size={13} className="text-[#0891b2]" />
             Fluid Beatgrid
@@ -4122,8 +4568,24 @@ export default function App() {
           <button
             type="button"
             disabled={busy}
+            onClick={() => void handleGenerateTickedPlaylists()}
+            title="Apply automatic hot cues to all unique tracks across all ticked playlists on the left"
+            className={`px-3 py-1 rounded border font-medium flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+              plTicks.size > 0
+                ? 'bg-[#e0f2fe] hover:bg-[#bae6fd] border-[#7dd3fc] text-[#0c4a6e]'
+                : 'bg-[#ffffff] hover:bg-[#eef2f7] border-[#cbd5e1] text-[#141b26]'
+            }`}
+          >
+            <ListMusic size={13} className="text-[#0891b2]" />
+            {plTicks.size > 0
+              ? `Cue ${plTicks.size} Ticked (${tickedPlaylistSummary.tracks.length})`
+              : 'Cue Ticked Playlists'}
+          </button>
+          <button
+            type="button"
+            disabled={busy}
             onClick={handleGenerate}
-            className="px-4 py-1.5 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:bg-[#cbd5e1] disabled:text-[#64748b] text-white font-semibold flex items-center gap-1.5 cursor-pointer shadow-xs transition-colors"
+            className="px-4 py-1.5 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:bg-[#cbd5e1] disabled:text-[#64748b] text-white font-semibold flex items-center gap-1.5 cursor-pointer shadow-xs transition-colors whitespace-nowrap shrink-0"
           >
             <Sparkles size={14} />
             Generate cues
@@ -4133,60 +4595,88 @@ export default function App() {
       </>
       )}
 
-      {/* Preview Player Bar */}
-      <div className="mx-4 px-3 py-1.5 rounded-md bg-[#ffffff] border border-[#d6deea] flex items-center gap-2.5 shrink-0 text-[13px] shadow-2xs">
-        <button
-          type="button"
-          onClick={togglePlay}
-          className={`px-3 py-1 rounded font-semibold flex items-center gap-1.5 cursor-pointer w-[84px] justify-center shrink-0 transition-colors ${
-            isPlaying
-              ? 'bg-[#059669] hover:bg-[#047857] text-white'
-              : 'bg-[#0891b2] hover:bg-[#0e7490] text-white'
-          }`}
-        >
-          {isPlaying ? <Pause size={13} /> : <Play size={13} />}
-          {isPlaying ? 'Pause' : 'Play'}
-        </button>
-        <button
-          type="button"
-          onClick={stopPlay}
-          className="px-3 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] flex items-center gap-1.5 cursor-pointer shrink-0"
-        >
-          <Square size={12} />
-          Stop
-        </button>
-
-        <input
-          type="range"
-          min={0}
-          max={Math.max(1, playLenMs)}
-          value={Math.min(playPosMs, Math.max(1, playLenMs))}
-          onMouseDown={() => {
-            seekDraggingRef.current = true;
-          }}
-          onMouseUp={() => {
-            seekDraggingRef.current = false;
-            if (audioElRef.current && playingTrackId !== null) {
-              audioElRef.current.currentTime = playPosMs / 1000;
-            }
-          }}
-          onChange={(e) => {
-            const v = Number(e.target.value);
-            setPlayPosMs(v);
-            if (!seekDraggingRef.current && audioElRef.current && playingTrackId !== null) {
-              audioElRef.current.currentTime = v / 1000;
-            }
-          }}
-          className="rcg-slider flex-1"
+      {/* Preview Player Bar OR Rekordbox 7 Dual Deck A/B Transition Audition */}
+      {showDualDeck ? (
+        <DualDeckPlayer
+          lib={lib}
+          deckATrack={deckATrack}
+          deckBTrack={deckBTrack}
+          selectedTrack={primarySelectedTrack}
+          onAssignDeckA={(t) => setDeckATrackId(t.id)}
+          onAssignDeckB={(t) => setDeckBTrackId(t.id)}
+          resolveAudioForTrack={resolveAudioForTrack}
+          onStatus={setStatus}
+          onClose={() => setShowDualDeck(false)}
         />
+      ) : (
+        <div className="mx-4 px-3 py-1.5 rounded-md bg-[#ffffff] border border-[#d6deea] flex items-center gap-2.5 shrink-0 text-[13px] shadow-2xs">
+          <button
+            type="button"
+            onClick={togglePlay}
+            className={`px-3 py-1 rounded font-semibold flex items-center gap-1.5 cursor-pointer w-[84px] justify-center shrink-0 transition-colors ${
+              isPlaying
+                ? 'bg-[#059669] hover:bg-[#047857] text-white'
+                : 'bg-[#0891b2] hover:bg-[#0e7490] text-white'
+            }`}
+          >
+            {isPlaying ? <Pause size={13} /> : <Play size={13} />}
+            {isPlaying ? 'Pause' : 'Play'}
+          </button>
+          <button
+            type="button"
+            onClick={stopPlay}
+            className="px-3 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] flex items-center gap-1.5 cursor-pointer shrink-0"
+          >
+            <Square size={12} />
+            Stop
+          </button>
 
-        <span className="font-mono-num text-[12px] text-[#4b586e] w-[96px] text-center shrink-0">
-          {fmtTime(playPosMs)} / {fmtTime(playLenMs)}
-        </span>
-        <span className="text-[12px] text-[#4b586e] truncate max-w-[280px]">
-          {nowPlayingText}
-        </span>
-      </div>
+          <input
+            type="range"
+            min={0}
+            max={Math.max(1, playLenMs)}
+            value={Math.min(playPosMs, Math.max(1, playLenMs))}
+            onMouseDown={() => {
+              seekDraggingRef.current = true;
+            }}
+            onMouseUp={() => {
+              seekDraggingRef.current = false;
+              if (audioElRef.current && playingTrackId !== null) {
+                audioElRef.current.currentTime = playPosMs / 1000;
+              }
+            }}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              setPlayPosMs(v);
+              if (!seekDraggingRef.current && audioElRef.current && playingTrackId !== null) {
+                audioElRef.current.currentTime = v / 1000;
+              }
+            }}
+            className="rcg-slider flex-1"
+          />
+
+          <span className="font-mono-num text-[12px] text-[#4b586e] w-[96px] text-center shrink-0">
+            {fmtTime(playPosMs)} / {fmtTime(playLenMs)}
+          </span>
+          <span className="text-[12px] text-[#4b586e] truncate max-w-[260px]">
+            {nowPlayingText}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              if (!deckATrack && primarySelectedTrack) {
+                setDeckATrackId(primarySelectedTrack.id);
+              }
+              setShowDualDeck(true);
+            }}
+            title="Open Rekordbox-style Dual Deck A/B crossfader audition"
+            className="px-2.5 py-1 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] border border-[#7dd3fc] text-[#0c4a6e] text-[12px] font-medium flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Disc3 size={12} />
+            Dual Deck A/B
+          </button>
+        </div>
+      )}
 
       {/* Cue Points Strip */}
       <div className="px-4 py-1.5 shrink-0">
@@ -4268,6 +4758,30 @@ export default function App() {
             onClick={() => {
               const lid = plContextMenu.lid;
               setPlContextMenu(null);
+              void handleGenerateTickedPlaylists([lid]);
+            }}
+            className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] hover:text-[#0c4a6e] font-medium cursor-pointer"
+          >
+            Generate hot cues for this playlist...
+          </button>
+          {plTicks.size > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setPlContextMenu(null);
+                void handleGenerateTickedPlaylists(Array.from(plTicks));
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] hover:text-[#0c4a6e] font-medium text-[#0c4a6e] cursor-pointer"
+            >
+              Generate hot cues for {plTicks.size} ticked playlist(s) ({tickedPlaylistSummary.tracks.length} tracks)...
+            </button>
+          )}
+          <div className="my-1 h-px bg-[#e2e8f0]" />
+          <button
+            type="button"
+            onClick={() => {
+              const lid = plContextMenu.lid;
+              setPlContextMenu(null);
               handleFindDuplicates([lid]);
             }}
             className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] hover:text-[#0c4a6e] cursor-pointer"
@@ -4285,6 +4799,40 @@ export default function App() {
           >
             {plTicks.has(plContextMenu.lid) ? 'Untick this playlist' : 'Tick this playlist'}
           </button>
+          <button
+            type="button"
+            onClick={() => {
+              toggleFavoritePlaylist(plContextMenu.lid);
+              setPlContextMenu(null);
+            }}
+            className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] hover:text-[#0c4a6e] cursor-pointer"
+          >
+            {favPlaylistSet.has(plContextMenu.lid)
+              ? 'Unpin from Favorites'
+              : 'Pin to Favorites'}
+          </button>
+          <div className="px-3 py-1.5 flex items-center justify-between gap-2">
+            <span className="text-[11.5px] text-[#4b586e]">Color:</span>
+            <div className="flex items-center gap-1">
+              {PLAYLIST_COLOR_SWATCHES.map((sw) => (
+                <button
+                  key={sw.id}
+                  type="button"
+                  title={sw.label}
+                  onClick={() => {
+                    const current = playlistColors[String(plContextMenu.lid)];
+                    setPlaylistColor(
+                      plContextMenu.lid,
+                      current === sw.hex ? null : sw.hex
+                    );
+                    setPlContextMenu(null);
+                  }}
+                  className="w-3.5 h-3.5 rounded-full border border-black/15 cursor-pointer hover:scale-110 transition-transform"
+                  style={{ backgroundColor: sw.hex }}
+                />
+              ))}
+            </div>
+          </div>
           <div className="my-1 h-px bg-[#e2e8f0]" />
           <button
             type="button"

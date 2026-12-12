@@ -106,9 +106,9 @@ export const CuePreviewDialog: React.FC<CuePreviewDialogProps> = ({
         </div>
 
         {/* Body */}
-        <div className="flex-1 min-h-0 flex gap-4 px-5 py-3 overflow-hidden">
+        <div className="flex-1 min-h-0 flex flex-col md:flex-row gap-4 px-5 py-3 overflow-hidden">
           {/* Left: Track checklist */}
-          <div className="w-[46%] min-w-[320px] bg-[#ffffff] border border-[#d6deea] rounded flex flex-col overflow-hidden">
+          <div className="w-full md:w-[46%] md:min-w-[300px] max-h-[240px] md:max-h-none bg-[#ffffff] border border-[#d6deea] rounded flex flex-col overflow-hidden">
             <div className="grid grid-cols-[54px_1fr_155px] bg-[#eef2f7] text-[#4b586e] text-[12px] font-semibold border-b border-[#d6deea] px-2 py-1.5 select-none">
               <div className="text-center">Write</div>
               <div>Track</div>
@@ -256,26 +256,26 @@ export const CuePreviewDialog: React.FC<CuePreviewDialogProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3 border-t border-[#e2e8f0] flex items-center justify-between bg-[#ffffff]">
+        <div className="px-5 py-3 border-t border-[#e2e8f0] flex flex-wrap items-center justify-between gap-2 bg-[#ffffff]">
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={() => tickAll(true)}
-              className="px-3 py-1.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] text-[13px] cursor-pointer"
+              className="px-3 py-1.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] text-[13px] cursor-pointer whitespace-nowrap shrink-0"
             >
               Tick all
             </button>
             <button
               type="button"
               onClick={() => tickAll(false)}
-              className="px-3 py-1.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] text-[13px] cursor-pointer"
+              className="px-3 py-1.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] text-[13px] cursor-pointer whitespace-nowrap shrink-0"
             >
               Untick all
             </button>
           </div>
 
           <div className="flex items-center gap-3">
-            <span className="text-[13px] text-[#4b586e] font-mono-num">
+            <span className="text-[13px] text-[#4b586e] font-mono-num whitespace-nowrap">
               {ticked.size} of {ids.length} ticked
             </span>
             <button
@@ -284,7 +284,7 @@ export const CuePreviewDialog: React.FC<CuePreviewDialogProps> = ({
                 handleStop();
                 onCancel();
               }}
-              className="px-4 py-1.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] text-[13px] cursor-pointer"
+              className="px-4 py-1.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] text-[13px] cursor-pointer whitespace-nowrap shrink-0"
             >
               Cancel
             </button>
@@ -294,7 +294,7 @@ export const CuePreviewDialog: React.FC<CuePreviewDialogProps> = ({
                 handleStop();
                 onApprove(ticked);
               }}
-              className="px-4 py-1.5 rounded bg-[#0891b2] hover:bg-[#0e7490] text-white text-[13px] font-semibold cursor-pointer"
+              className="px-4 py-1.5 rounded bg-[#0891b2] hover:bg-[#0e7490] text-white text-[13px] font-semibold cursor-pointer whitespace-nowrap shrink-0"
             >
               Write to Engine DJ
             </button>

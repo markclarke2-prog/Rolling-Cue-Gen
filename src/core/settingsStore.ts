@@ -49,6 +49,18 @@ export interface MikOptions {
   preset?: string;
 }
 
+export interface SmartlistDefinition {
+  id: string;
+  name: string;
+  query: string;
+  minBpm?: number | null;
+  maxBpm?: number | null;
+  minRating?: number | null;
+  camelotKeys?: string[];
+  requireCues?: 'any' | 'cued' | 'uncued';
+  isDefault?: boolean;
+}
+
 export interface AppSettings {
   db_path: string;
   mode: string;
@@ -71,6 +83,9 @@ export interface AppSettings {
   fluid_beatgrid: boolean;
   phrase_sync: boolean;
   tracksense_auto: boolean;
+  favorite_playlists: number[];
+  playlist_colors: Record<string, string>;
+  smartlists: SmartlistDefinition[];
   update_url: string;
   update_folder: string;
   check_updates: boolean;
@@ -86,6 +101,33 @@ export const GITHUB_URL = `https://github.com/${GITHUB_REPO}`;
 export const GITHUB_RELEASES_URL = `${GITHUB_URL}/releases`;
 export const DEFAULT_UPDATE_URL = `https://raw.githubusercontent.com/${GITHUB_REPO}/main/updates/update.json`;
 const UPDATE_URL_WIRED_KEY = 'RollinCue_github_wired_v3';
+
+export const DEFAULT_SMARTLISTS: SmartlistDefinition[] = [
+  {
+    id: 'sl_peak_time',
+    name: 'Peak Time Drivers',
+    query: '124-134 bpm 4+ stars',
+    minBpm: 124,
+    maxBpm: 134,
+    minRating: 4,
+    isDefault: true,
+  },
+  {
+    id: 'sl_warmup',
+    name: 'Warm-Up & Deep',
+    query: '112-123 bpm',
+    minBpm: 112,
+    maxBpm: 123,
+    isDefault: true,
+  },
+  {
+    id: 'sl_five_star',
+    name: '5-Star Weapons',
+    query: '5 stars',
+    minRating: 5,
+    isDefault: true,
+  },
+];
 
 export const DEFAULTS: AppSettings = {
   db_path: '',
@@ -109,6 +151,9 @@ export const DEFAULTS: AppSettings = {
   fluid_beatgrid: true,
   phrase_sync: true,
   tracksense_auto: true,
+  favorite_playlists: [],
+  playlist_colors: {},
+  smartlists: DEFAULT_SMARTLISTS,
   update_url: DEFAULT_UPDATE_URL,
   update_folder: 'Rollin Cue Generator Updates',
   check_updates: true,
