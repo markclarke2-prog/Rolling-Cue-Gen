@@ -1,7 +1,7 @@
 {
   "name": "rollin-cue-generator-desktop",
   "productName": "Rollin Cue Generator",
-  "version": "1.8.6",
+  "version": "1.8.7",
   "description": "Engine DJ 5.x Hot-Cue Generator & Library Tool",
   "author": "Rollin Cue Generator",
   "main": "main.cjs",

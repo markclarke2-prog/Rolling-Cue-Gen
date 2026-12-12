@@ -175,7 +175,7 @@ export default defineConfig(() => {
             // Only update update.json to point at the .zip if a Windows .exe installer isn't already present here
             const hasExe = fs.existsSync(path.join(targetDir, exeName));
             const manifestPath = path.join(targetDir, 'update.json');
-            let existingNotes = `Rollin Cue Generator v${appVersion} — Dexicon file and folder deletions now sync and commit directly to Engine DJ (m.db), relink playlist chains, and clear stale WAL/journal files alongside Dexicon Library Manager & auto-locator.`;
+            let existingNotes = `Rollin Cue Generator v${appVersion} — Added Rekordbox-style Collection Radar & Related Tracks transition matching, Dual Deck A/B audition player with equal-power crossfader, Serato-style pinned Favorite & color-coded playlists with Show in Playlists navigation, Traktor/VirtualDJ Dynamic Smartlists & natural-language library search, batch multi-playlist cueing, and UI/accessibility polish.`;
             let existingReleasePage =
               'https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases';
             if (fs.existsSync(manifestPath)) {

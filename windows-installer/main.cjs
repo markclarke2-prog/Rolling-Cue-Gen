@@ -583,7 +583,7 @@ function registerEngineIpc() {
   }
 
   function readAppVersionString() {
-    let appVersion = '1.8.6';
+    let appVersion = '1.8.7';
     try {
       const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
       if (pkg && pkg.version) appVersion = String(pkg.version);
