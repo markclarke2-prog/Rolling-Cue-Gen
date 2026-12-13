@@ -252,15 +252,230 @@ export function fluidBeatToSample(beat: BeatData, beatNum: number): number {
   return last.pos + (beatNum - last.beat) * lastStep;
 }
 
+function buildOnsetCurve(
+  fps: number,
+  energyEnv: Float32Array,
+  lowEnv?: Float32Array
+): Float32Array {
+  const n = energyEnv.length;
+  const raw = new Float32Array(n);
+  for (let f = 1; f < n; f++) {
+    const fullDiff = Math.max(0, energyEnv[f] - energyEnv[f - 1] * 0.88);
+    if (lowEnv && f < lowEnv.length) {
+      const lowDiff = Math.max(0, lowEnv[f] - lowEnv[f - 1] * 0.85);
+      raw[f] = lowDiff * 2.5 + fullDiff * 0.5;
+    } else {
+      raw[f] = fullDiff;
+    }
+  }
+  // Subtract local running baseline (+/- 150 ms) so punchy kick transients stand out
+  const halfWin = Math.max(2, Math.round(fps * 0.15));
+  const prefix = new Float64Array(n + 1);
+  for (let i = 0; i < n; i++) prefix[i + 1] = prefix[i] + raw[i];
+  const onset = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const lo = Math.max(0, i - halfWin);
+    const hi = Math.min(n, i + halfWin + 1);
+    const localMean = (prefix[hi] - prefix[lo]) / Math.max(1, hi - lo);
+    onset[i] = Math.max(0, raw[i] - localMean * 0.65);
+  }
+  return onset;
+}
+
+function scoreBpmPhase(
+  onset: Float32Array,
+  fps: number,
+  bpm: number,
+  phaseSec: number,
+  startSec: number,
+  endSec: number
+): number {
+  const spb = 60 / bpm;
+  const n = onset.length;
+  const kStart = Math.ceil((startSec - phaseSec) / spb);
+  let sum = 0;
+  let taps = 0;
+  for (let k = kStart; ; k++) {
+    const t = phaseSec + k * spb;
+    if (t >= endSec) break;
+    const idx = Math.round(t * fps);
+    if (idx < 0) continue;
+    if (idx >= n) break;
+    const prev = idx > 0 ? onset[idx - 1] * 0.45 : 0;
+    const next = idx + 1 < n ? onset[idx + 1] * 0.45 : 0;
+    sum += onset[idx] + prev + next;
+    taps++;
+  }
+  return taps >= 4 ? sum / taps : 0;
+}
+
+function circularMeanPhase(phases: number[], period: number): number {
+  if (!phases.length || period <= 0) return 0;
+  let sinSum = 0;
+  let cosSum = 0;
+  for (const p of phases) {
+    const rad = (((p % period) + period) % period) * ((2 * Math.PI) / period);
+    sinSum += Math.sin(rad);
+    cosSum += Math.cos(rad);
+  }
+  let ang = Math.atan2(sinSum, cosSum);
+  if (ang < 0) ang += 2 * Math.PI;
+  return (ang / (2 * Math.PI)) * period;
+}
+
+function detectFirstDownbeatSec(
+  fps: number,
+  energyEnv: Float32Array,
+  onset: Float32Array,
+  bpm: number,
+  beatPhaseSec: number,
+  lowEnv?: Float32Array
+): number {
+  const spb = 60 / bpm;
+  const n = energyEnv.length;
+  let peak = 0;
+  for (let i = 0; i < n; i++) {
+    if (energyEnv[i] > peak) peak = energyEnv[i];
+  }
+  if (peak <= 0) return beatPhaseSec;
+
+  // Locate start of audible percussion/music
+  const thresh = Math.max(1e-5, peak * 0.08);
+  let firstAudioFrame = 0;
+  for (let i = 0; i < n; i++) {
+    if (energyEnv[i] >= thresh) {
+      firstAudioFrame = i;
+      break;
+    }
+  }
+  const firstAudioSec = firstAudioFrame / fps;
+
+  // Find first beat at or immediately after first audio onset (tolerance 35ms)
+  const k0 = Math.max(0, Math.round((firstAudioSec - 0.025 - beatPhaseSec) / spb));
+  const candidates = [0, 1, 2, 3].map((r) => beatPhaseSec + (k0 + r) * spb);
+
+  // Choose which of the 4 beat positions lands best on Bar 1 Beat 1 (downbeat accent)
+  let bestOrigin = candidates[0];
+  let bestBarScore = -1;
+  for (let r = 0; r < 4; r++) {
+    const origin = candidates[r];
+    if (origin * fps >= n) continue;
+    let accent = 0;
+    let barsChecked = 0;
+    for (let bar = 0; bar < 24; bar++) {
+      const idx = Math.round((origin + bar * 4 * spb) * fps);
+      if (idx >= n) break;
+      const onVal =
+        onset[idx] +
+        (idx > 0 ? onset[idx - 1] * 0.45 : 0) +
+        (idx + 1 < n ? onset[idx + 1] * 0.45 : 0);
+      const lowBoost =
+        lowEnv && idx < lowEnv.length ? lowEnv[idx] * 0.35 : energyEnv[idx] * 0.15;
+      // Weight early downbeats slightly stronger while avoiding pre-drop silence bias
+      accent += (onVal + lowBoost) * (bar < 2 ? 1.15 : 1.0);
+      barsChecked++;
+    }
+    const score = barsChecked > 0 ? accent / barsChecked : 0;
+    if (score > bestBarScore) {
+      bestBarScore = score;
+      bestOrigin = origin;
+    }
+  }
+
+  return Math.max(0, bestOrigin);
+}
+
 /**
- * Tracks tempo drift / elastic BPM shifts across a 100 Hz RMS envelope and builds
- * piecewise Fluid Beatgrid markers compatible with Engine DJ multi-anchor beatData.
+ * Estimates BPM (72..172 BPM when hint omitted) and Beat-0 downbeat sample position from an AudioBuffer.
+ */
+export function estimateBpmAndDownbeatFromAudio(
+  audioBuffer: AudioBuffer,
+  nominalBpmHint?: number | null
+): { bpm: number; originSamples: number } {
+  const hopSec = 0.01;
+  const fps = 100;
+  const srcSr = audioBuffer.sampleRate || 44100;
+  const mono = audioBuffer.getChannelData(0);
+  const hopSamples = Math.max(1, Math.floor(srcSr * hopSec));
+  const frameCount = Math.floor(mono.length / hopSamples);
+  if (frameCount < fps * 6) {
+    return { bpm: nominalBpmHint && nominalBpmHint > 20 ? nominalBpmHint : 128, originSamples: 0 };
+  }
+  const energyEnv = new Float32Array(frameCount);
+  for (let f = 0; f < frameCount; f++) {
+    const start = f * hopSamples;
+    const end = Math.min(mono.length, start + hopSamples);
+    let sq = 0;
+    for (let i = start; i < end; i++) sq += mono[i] * mono[i];
+    energyEnv[f] = Math.sqrt(sq / Math.max(1, end - start));
+  }
+  const onset = buildOnsetCurve(fps, energyEnv);
+  const scanEnd = Math.min(audioBuffer.duration, 75);
+  const scanStart = Math.min(scanEnd * 0.1, 8);
+  const loBpm =
+    nominalBpmHint && nominalBpmHint > 30 ? Math.max(55, nominalBpmHint * 0.88) : 74;
+  const hiBpm =
+    nominalBpmHint && nominalBpmHint > 30 ? Math.min(200, nominalBpmHint * 1.12) : 168;
+
+  let bestBpm = nominalBpmHint && nominalBpmHint > 30 ? nominalBpmHint : 128;
+  let bestPhase = 0;
+  let bestScore = -1;
+
+  for (let bpm = loBpm; bpm <= hiBpm; bpm += 0.5) {
+    const spb = 60 / bpm;
+    const steps = Math.max(10, Math.round(spb * fps));
+    // Slight prior toward modern DJ tempo range (105..148) when no hint given
+    const octavePrior =
+      nominalBpmHint && nominalBpmHint > 30
+        ? 1
+        : bpm >= 102 && bpm <= 150
+        ? 1.06
+        : 1.0;
+    for (let p = 0; p < steps; p += 2) {
+      const phaseSec = (p / steps) * spb;
+      const sc = scoreBpmPhase(onset, fps, bpm, phaseSec, scanStart, scanEnd) * octavePrior;
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestBpm = bpm;
+        bestPhase = phaseSec;
+      }
+    }
+  }
+  // Fine 0.05 BPM + 1-frame phase refinement
+  const refineLo = Math.max(loBpm, bestBpm - 0.6);
+  const refineHi = Math.min(hiBpm, bestBpm + 0.6);
+  for (let bpm = refineLo; bpm <= refineHi; bpm += 0.05) {
+    const spb = 60 / bpm;
+    const steps = Math.max(16, Math.round(spb * fps));
+    for (let p = 0; p < steps; p++) {
+      const phaseSec = (p / steps) * spb;
+      const sc = scoreBpmPhase(onset, fps, bpm, phaseSec, scanStart, scanEnd);
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestBpm = Math.round(bpm * 100) / 100;
+        bestPhase = phaseSec;
+      }
+    }
+  }
+
+  const originSec = detectFirstDownbeatSec(fps, energyEnv, onset, bestBpm, bestPhase);
+  return {
+    bpm: bestBpm,
+    originSamples: Math.round(originSec * srcSr * 100) / 100,
+  };
+}
+
+/**
+ * Tracks tempo drift & absolute downbeat phase across a 100 Hz envelope and builds
+ * piecewise Fluid Beatgrid (or phase-locked steady Beatgrid) markers compatible with
+ * Engine DJ multi-anchor beatData.
  */
 export function analyzeFluidBeatgridFromEnvelope(
   fps: number,
   energyEnv: Float32Array,
   baseBeat: BeatData,
-  nominalBpm: number
+  nominalBpm: number,
+  lowEnv?: Float32Array
 ): {
   beatData: BeatData;
   info: FluidBeatgridInfo;
@@ -269,98 +484,76 @@ export function analyzeFluidBeatgridFromEnvelope(
   const targetSr = baseBeat.sample_rate || 44100;
   const totalSamples = baseBeat.length || Math.round((energyEnv.length / fps) * targetSr);
   const duration = totalSamples / targetSr;
-  const baseBpm = Math.max(55, Math.min(200, Number(nominalBpm) || 128));
+  const existingInfo = inspectBeatgrid(baseBeat);
+  const baseBpm = Math.max(
+    55,
+    Math.min(200, Number(nominalBpm) || existingInfo.avgBpm || 128)
+  );
   const frameCount = energyEnv.length;
   if (frameCount < fps * 4) {
     return {
       beatData: baseBeat,
-      info: inspectBeatgrid(baseBeat),
+      info: existingInfo,
       changed: false,
     };
   }
 
-  const onset = new Float32Array(frameCount);
-  for (let f = 1; f < frameCount; f++) {
-    onset[f] = Math.max(0, energyEnv[f] - energyEnv[f - 1] * 0.92);
-  }
+  const onset = buildOnsetCurve(fps, energyEnv, lowEnv);
 
-  // Sliding 16-second analysis chunks evaluating BPM around baseBpm (+/- 10%)
+  // Sliding 14-second windows every 8 seconds evaluating BPM around baseBpm (+/- 10%)
   const winSec = 14;
-  const stepSec = 10;
+  const stepSec = 8;
   const loBpm = Math.max(55, baseBpm * 0.9);
   const hiBpm = Math.min(200, baseBpm * 1.1);
 
   interface WindowEstimate {
     centerSec: number;
     bpm: number;
-    phaseOffsetSec: number;
+    phaseOffsetSec: number; // phase relative to t = 0 modulo (60/bpm)
     confidence: number;
   }
 
   const estimates: WindowEstimate[] = [];
   for (let startSec = 0; startSec + 6 < duration; startSec += stepSec) {
-    const f0 = Math.max(0, Math.floor(startSec * fps));
-    const f1 = Math.min(frameCount, Math.floor((startSec + winSec) * fps));
-    if (f1 - f0 < fps * 5) continue;
+    const endSec = Math.min(duration, startSec + winSec);
+    if (endSec - startSec < 5) continue;
 
     let bestBpm = baseBpm;
     let bestScore = -1;
     let bestPhaseSec = 0;
 
-    // Coarse-to-fine BPM search
+    // Coarse 0.5 BPM scan with absolute t = 0 phase indexing
     for (let testBpm = loBpm; testBpm <= hiBpm; testBpm += 0.5) {
       const spb = 60 / testBpm;
-      const periodFrames = spb * fps;
-      // Search phase within 1 beat
-      const phaseSteps = Math.max(8, Math.round(periodFrames));
+      const phaseSteps = Math.max(10, Math.round(spb * fps));
       for (let p = 0; p < phaseSteps; p += 2) {
-        let sum = 0;
-        let taps = 0;
-        const tOrigin = startSec + (p / phaseSteps) * spb;
-        for (let b = 0; b < 48; b++) {
-          const idx = Math.round((tOrigin + b * spb) * fps);
-          if (idx >= f1) break;
-          if (idx >= f0) {
-            sum += onset[idx] + (idx + 1 < f1 ? onset[idx + 1] * 0.5 : 0);
-            taps++;
-          }
-        }
-        const score = taps > 4 ? sum / taps : 0;
+        const phaseSec = (p / phaseSteps) * spb;
+        const score = scoreBpmPhase(onset, fps, testBpm, phaseSec, startSec, endSec);
         if (score > bestScore) {
           bestScore = score;
           bestBpm = testBpm;
-          bestPhaseSec = (p / phaseSteps) * spb;
+          bestPhaseSec = phaseSec;
         }
       }
     }
 
-    // Fine 0.1 BPM refinement
-    for (let testBpm = bestBpm - 0.6; testBpm <= bestBpm + 0.6; testBpm += 0.1) {
+    // Fine 0.05 BPM refinement
+    for (let testBpm = Math.max(loBpm, bestBpm - 0.55); testBpm <= Math.min(hiBpm, bestBpm + 0.55); testBpm += 0.05) {
       const spb = 60 / testBpm;
-      const phaseSteps = Math.max(8, Math.round(spb * fps));
+      const phaseSteps = Math.max(16, Math.round(spb * fps));
       for (let p = 0; p < phaseSteps; p++) {
-        const tOrigin = startSec + (p / phaseSteps) * spb;
-        let sum = 0;
-        let taps = 0;
-        for (let b = 0; b < 48; b++) {
-          const idx = Math.round((tOrigin + b * spb) * fps);
-          if (idx >= f1) break;
-          if (idx >= f0) {
-            sum += onset[idx] + (idx + 1 < f1 ? onset[idx + 1] * 0.5 : 0);
-            taps++;
-          }
-        }
-        const score = taps > 4 ? sum / taps : 0;
+        const phaseSec = (p / phaseSteps) * spb;
+        const score = scoreBpmPhase(onset, fps, testBpm, phaseSec, startSec, endSec);
         if (score > bestScore) {
           bestScore = score;
-          bestBpm = Math.round(testBpm * 10) / 10;
-          bestPhaseSec = (p / phaseSteps) * spb;
+          bestBpm = Math.round(testBpm * 100) / 100;
+          bestPhaseSec = phaseSec;
         }
       }
     }
 
     estimates.push({
-      centerSec: Math.min(duration, startSec + (f1 - f0) / (2 * fps)),
+      centerSec: Math.min(duration, (startSec + endSec) * 0.5),
       bpm: bestBpm,
       phaseOffsetSec: bestPhaseSec,
       confidence: bestScore,
@@ -368,37 +561,136 @@ export function analyzeFluidBeatgridFromEnvelope(
   }
 
   if (!estimates.length) {
-    return { beatData: baseBeat, info: inspectBeatgrid(baseBeat), changed: false };
+    return { beatData: baseBeat, info: existingInfo, changed: false };
   }
 
-  // Smooth local BPM and merge nearby equal-BPM regions into piecewise Fluid Beatgrid markers
+  // Weight & smooth local BPM while suppressing quiet breakdown noise windows
+  const maxConf = Math.max(1e-6, ...estimates.map((e) => e.confidence));
+  const confident = estimates.map((e) => e.confidence >= maxConf * 0.22);
   const smoothed = estimates.map((e, i) => {
-    const prev = estimates[Math.max(0, i - 1)].bpm;
-    const next = estimates[Math.min(estimates.length - 1, i + 1)].bpm;
+    const vals: number[] = [];
+    const weights: number[] = [];
+    for (let k = Math.max(0, i - 1); k <= Math.min(estimates.length - 1, i + 1); k++) {
+      if (!confident[k] && k !== i) continue;
+      const w = k === i ? 2 : 1;
+      vals.push(estimates[k].bpm * w);
+      weights.push(w);
+    }
+    const wSum = weights.reduce((a, b) => a + b, 0) || 1;
     return {
       ...e,
-      bpm: Math.round(((prev + e.bpm * 2 + next) / 4) * 10) / 10,
+      bpm: Math.round((vals.reduce((a, b) => a + b, 0) / wSum) * 100) / 100,
     };
   });
 
+  // Check if BPM stays steady across confident windows
+  const activeConfBpms = smoothed.filter((_, i) => confident[i]).map((e) => e.bpm);
+  const spreadBpm =
+    activeConfBpms.length > 1
+      ? Math.max(...activeConfBpms) - Math.min(...activeConfBpms)
+      : 0;
+
+  const firstBpm = activeConfBpms.length ? smoothed[0].bpm : baseBpm;
+  const firstSpbSec = 60 / firstBpm;
+  const firstPeriodSamples = firstSpbSec * targetSr;
+
+  // Compute circular consensus beat phase over confident windows sharing firstBpm
+  const earlyPhases = smoothed
+    .filter((e, i) => confident[i] && Math.abs(e.bpm - firstBpm) < 0.75)
+    .slice(0, 5)
+    .map((e) => e.phaseOffsetSec);
+  const beatPhaseSec = earlyPhases.length
+    ? circularMeanPhase(earlyPhases, firstSpbSec)
+    : smoothed[0].phaseOffsetSec;
+
+  // Determine Bar 1 Beat 1 downbeat origin from actual audio transients (or preserve close existing grid origin)
+  let detectedOriginSec = detectFirstDownbeatSec(
+    fps,
+    energyEnv,
+    onset,
+    firstBpm,
+    beatPhaseSec,
+    lowEnv
+  );
+  if (baseBeat.grid && baseBeat.grid.length >= 2) {
+    const baseBeat0Sec = fluidBeatToSample(baseBeat, 0) / targetSr;
+    if (Number.isFinite(baseBeat0Sec) && baseBeat0Sec >= 0) {
+      const kNearest = Math.round((baseBeat0Sec - beatPhaseSec) / firstSpbSec);
+      const snappedToExisting = beatPhaseSec + kNearest * firstSpbSec;
+      const phaseDiffSec = Math.abs(snappedToExisting - baseBeat0Sec);
+      // Only preserve base downbeat beat index when an existing grid beat sits within +/- 30ms of audio kick
+      if (phaseDiffSec <= 0.03 && snappedToExisting >= 0) {
+        detectedOriginSec = snappedToExisting;
+      }
+    }
+  }
+  const originPos = Math.round(detectedOriginSec * targetSr * 100) / 100;
+
+  // Steady-tempo track: avoid false-positive Fluid splits, emit clean phase-locked grid if off by >18ms or >0.25 BPM
+  if (spreadBpm < 0.7) {
+    const sortedConf = [...activeConfBpms].sort((a, b) => a - b);
+    const steadyBpm = sortedConf.length
+      ? Math.round(sortedConf[Math.floor(sortedConf.length / 2)] * 100) / 100
+      : Math.round(firstBpm * 100) / 100;
+    const steadySpb = (targetSr * 60) / steadyBpm;
+    const steadyBeats = Math.max(4, Math.ceil((totalSamples - originPos) / steadySpb));
+    const steadyGrid: BeatData = {
+      sample_rate: targetSr,
+      length: totalSamples,
+      defaultGrid: baseBeat.defaultGrid,
+      grid: [
+        { pos: Math.round((originPos - 4 * steadySpb) * 100) / 100, beat: -4 },
+        { pos: Math.round((originPos + steadyBeats * steadySpb) * 100) / 100, beat: steadyBeats },
+      ],
+    };
+    const origOriginPos =
+      baseBeat.grid && baseBeat.grid.length >= 2 ? fluidBeatToSample(baseBeat, 0) : 0;
+    const originDeltaSec = Math.abs(originPos - origOriginPos) / targetSr;
+    const bpmDelta = Math.abs(steadyBpm - (existingInfo.avgBpm || baseBpm));
+    const changed = !existingInfo.avgBpm || originDeltaSec >= 0.018 || bpmDelta >= 0.25;
+    return {
+      beatData: changed ? steadyGrid : baseBeat,
+      info: inspectBeatgrid(changed ? steadyGrid : baseBeat),
+      changed,
+    };
+  }
+
+  // Elastic multi-anchor Fluid Beatgrid with bar-locked, phase-snapped segment transitions
   const markers: BeatMarker[] = [];
-  const firstSpb = (targetSr * 60) / smoothed[0].bpm;
-  markers.push({ pos: -4 * firstSpb, beat: -4 });
+  markers.push({
+    pos: Math.round((originPos - 4 * firstPeriodSamples) * 100) / 100,
+    beat: -4,
+  });
 
   let curBeat = 0;
-  let curPos = 0;
+  let curPos = originPos;
   let activeBpm = smoothed[0].bpm;
   markers.push({ pos: curPos, beat: curBeat });
 
   for (let i = 1; i < smoothed.length; i++) {
+    if (!confident[i]) continue;
     const est = smoothed[i];
-    if (Math.abs(est.bpm - activeBpm) >= 0.45) {
+    if (Math.abs(est.bpm - activeBpm) >= 0.65) {
       const segTargetSec = Math.max(curPos / targetSr + 4, est.centerSec - stepSec * 0.5);
-      const spb = (targetSr * 60) / activeBpm;
-      const beatsDelta = Math.max(4, Math.round((segTargetSec * targetSr - curPos) / spb));
-      curPos = curPos + beatsDelta * spb;
+      const spbSamples = (targetSr * 60) / activeBpm;
+      const rawBeats = (segTargetSec * targetSr - curPos) / spbSamples;
+      const beatsDelta = Math.max(4, Math.round(rawBeats / 4) * 4);
+      const nominalPos = curPos + beatsDelta * spbSamples;
+
+      // Re-anchor transition boundary onto nearest detected beat peak in est window
+      const newSpbSec = 60 / est.bpm;
+      const nomSec = nominalPos / targetSr;
+      const kTrans = Math.round((nomSec - est.phaseOffsetSec) / newSpbSec);
+      const phaseMatchedPos = (est.phaseOffsetSec + kTrans * newSpbSec) * targetSr;
+      const maxPull = spbSamples * 0.35;
+      const nextPos =
+        Math.abs(phaseMatchedPos - nominalPos) <= maxPull && phaseMatchedPos > curPos + spbSamples
+          ? phaseMatchedPos
+          : nominalPos;
+
+      curPos = Math.round(nextPos * 100) / 100;
       curBeat = curBeat + beatsDelta;
-      markers.push({ pos: Math.round(curPos * 100) / 100, beat: curBeat });
+      markers.push({ pos: curPos, beat: curBeat });
       activeBpm = est.bpm;
     }
   }
@@ -413,6 +705,7 @@ export function analyzeFluidBeatgridFromEnvelope(
   const fluidBeat: BeatData = {
     sample_rate: targetSr,
     length: totalSamples,
+    defaultGrid: baseBeat.defaultGrid,
     grid: markers,
   };
   const info = inspectBeatgrid(fluidBeat);
@@ -420,7 +713,7 @@ export function analyzeFluidBeatgridFromEnvelope(
 
   return {
     beatData: changed ? fluidBeat : baseBeat,
-    info: changed ? info : inspectBeatgrid(baseBeat),
+    info: changed ? info : existingInfo,
     changed,
   };
 }
@@ -531,7 +824,11 @@ export function detectSongStructureSpans(
   };
 
   if (bands && bands.full.length > 8) {
-    const s = analyseStructure(bands, sr, origin, barSamples, nBars);
+    const barBoundariesSec: number[] = [];
+    for (let b = 0; b <= nBars; b++) {
+      barBoundariesSec.push(barToSec(b));
+    }
+    const s = analyseStructure(bands, sr, origin, barSamples, nBars, barBoundariesSec);
     const points: { bar: number; label: string; kind: SongSectionKind }[] = [];
     const pushPoint = (bar: number | null, label: string, kind: SongSectionKind) => {
       if (bar === null || bar === undefined || bar < 0 || bar >= nBars - 2) return;

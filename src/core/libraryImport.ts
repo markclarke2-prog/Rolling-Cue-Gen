@@ -11,6 +11,7 @@ import {
   emptyCues,
   encodeQuickCues,
 } from './engineLib';
+import { estimateBpmAndDownbeatFromAudio } from './djayPro';
 import { decodeAudioBlob } from './energy';
 
 export const SUPPORTED_EXTS = [
@@ -28,6 +29,7 @@ export interface ProbedAudio {
   sample_rate: number;
   length: number;
   bpm: number | null;
+  originSamples?: number;
   title: string | null;
   artist: string | null;
   album: string | null;
@@ -161,6 +163,11 @@ export async function probeAudioFile(file: File): Promise<ProbedAudio> {
     info.channels = audioBuf.numberOfChannels || 2;
     if (info.length > 0) {
       info.bitrate = Math.round((file.size * 8) / info.length / 1000);
+      const gridEst = estimateBpmAndDownbeatFromAudio(audioBuf, info.bpm);
+      if (!info.bpm && gridEst.bpm > 0) {
+        info.bpm = gridEst.bpm;
+      }
+      info.originSamples = gridEst.originSamples;
     }
   } catch {
     // Fallback if browser cannot decode format
@@ -302,7 +309,7 @@ export async function addFilesToLibrary(
           trackId: tid,
           trackData: buildTrackData(sampleRate, lengthSamples),
           overviewWaveFormData: null,
-          beatData: buildBeatData(sampleRate, lengthSamples, bpm),
+          beatData: buildBeatData(sampleRate, lengthSamples, bpm, info.originSamples || 0),
           quickCues: encodeQuickCues(emptyCues(), -1.0, 0),
           loops: new Uint8Array(0),
           thirdPartySourceId: null,

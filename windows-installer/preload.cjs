@@ -43,4 +43,22 @@ contextBridge.exposeInMainWorld('electronAPI', {
       folderPath,
       expectedSha256,
     }),
+  isFullScreen: () => ipcRenderer.invoke('window:isFullScreen'),
+  setFullScreen: (flag) => ipcRenderer.invoke('window:setFullScreen', Boolean(flag)),
+  toggleFullScreen: () => ipcRenderer.invoke('window:toggleFullScreen'),
+  onFullScreenChange: (callback) => {
+    const handler = (_event, state) => callback(Boolean(state));
+    ipcRenderer.on('window:fullscreenChanged', handler);
+    return () => ipcRenderer.removeListener('window:fullscreenChanged', handler);
+  },
+  readBandsCache: (key) => ipcRenderer.invoke('cache:readBands', key),
+  writeBandsCache: (key, data) => ipcRenderer.invoke('cache:writeBands', { key, data }),
+  startWatchFolder: (folderPath) => ipcRenderer.invoke('library:startWatch', folderPath),
+  stopWatchFolder: () => ipcRenderer.invoke('library:stopWatch'),
+  readWatchedFiles: (paths) => ipcRenderer.invoke('library:readWatchedFiles', paths),
+  onWatchFilesDetected: (callback) => {
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('library:newFilesDetected', handler);
+    return () => ipcRenderer.removeListener('library:newFilesDetected', handler);
+  },
 });

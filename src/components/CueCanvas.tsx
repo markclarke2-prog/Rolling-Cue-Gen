@@ -1,13 +1,23 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
+import { Lock, ZoomIn, ZoomOut } from 'lucide-react';
 import { argbHex } from '../core/autocue';
 import type { BandCurves } from '../core/energy';
-import type {
+import {
+  fluidBeatTimes,
   FluidBeatgridInfo,
   PhraseSyncMatch,
   SongSectionSpan,
   TrackSenseProfile,
 } from '../core/djayPro';
-import { CuePreviewTuple, fmtTime } from '../core/planRunner';
+import type { BeatData } from '../core/engineLib';
+import { CuePreviewTuple, fmtTime, LoopPreviewItem } from '../core/planRunner';
+import type { WaveformTheme } from '../core/settingsStore';
+
+export type BeatgridAdjustAction =
+  | { type: 'shift'; deltaMs: number }
+  | { type: 'set_downbeat' }
+  | { type: 'double_bpm' }
+  | { type: 'halve_bpm' };
 
 interface CueCanvasProps {
   cues: CuePreviewTuple[];
@@ -17,15 +27,25 @@ interface CueCanvasProps {
   fontSize?: number;
   playheadSec?: number | null;
   bars?: (number | null)[];
+  beat?: BeatData | null;
   bands?: BandCurves | null;
   energyRating?: number | null;
   sections?: SongSectionSpan[];
   fluidInfo?: FluidBeatgridInfo | null;
   trackSense?: TrackSenseProfile | null;
   phraseSyncMatch?: PhraseSyncMatch | null;
+  activeCueIdx?: number | null;
+  waveformTheme?: WaveformTheme;
+  showCueBars?: boolean;
+  loops?: LoopPreviewItem[];
+  gridLocked?: boolean;
   onCueClick?: (seconds: number, index: number) => void;
   onSeek?: (seconds: number) => void;
+  onMoveCue?: (index: number, newSeconds: number) => void;
+  onAdjustBeatgrid?: (action: BeatgridAdjustAction) => void;
 }
+
+const ZOOM_STEPS = [1, 2, 4, 8, 16] as const;
 
 function padTextInk(hex: string): string {
   const h = hex.replace('#', '');
@@ -37,78 +57,280 @@ function padTextInk(hex: string): string {
   return lum > 152 ? '#10141c' : '#ffffff';
 }
 
+function colorForWaveColumn(
+  rl: number,
+  rm: number,
+  rh: number,
+  amp: number,
+  theme: WaveformTheme
+): string {
+  if (theme === 'rekordbox_blue') {
+    const bassGlow = Math.round(rl * 35);
+    const bright = 0.45 + 0.55 * amp;
+    const r = Math.min(180, Math.round((14 + rh * 120 + bassGlow) * bright));
+    const g = Math.min(235, Math.round((115 + rm * 70 + rh * 45) * bright));
+    const b = Math.min(255, Math.round((215 + rh * 40) * Math.max(0.65, bright)));
+    return `rgb(${r}, ${g}, ${b})`;
+  }
+  if (theme === 'serato_rgb') {
+    const r = Math.min(248, Math.max(20, Math.round(rl * 248 + rm * 40 + rh * 18)));
+    const g = Math.min(220, Math.max(30, Math.round(rl * 42 + rm * 210 + rh * 165)));
+    const b = Math.min(252, Math.max(36, Math.round(rl * 38 + rm * 70 + rh * 248)));
+    return `rgb(${r}, ${g}, ${b})`;
+  }
+  if (theme === 'monochrome') {
+    const shade = Math.round(58 + amp * 135);
+    return `rgb(${shade}, ${shade + 8}, ${Math.min(225, shade + 18)})`;
+  }
+  // Default club_rgb: Warm Red/Amber (Bass), Emerald/Teal (Mid), Royal Blue (High)
+  const r = Math.min(232, Math.max(24, Math.round(rl * 245 + rm * 35 + rh * 25)));
+  const g = Math.min(185, Math.max(40, Math.round(rl * 68 + rm * 172 + rh * 110)));
+  const b = Math.min(238, Math.max(45, Math.round(rl * 48 + rm * 138 + rh * 242)));
+  return `rgb(${r}, ${g}, ${b})`;
+}
+
 export const CueCanvas: React.FC<CueCanvasProps> = ({
   cues,
   total,
   message = 'Select a track to see its cue points',
-  bgClass = 'bg-[#ffffff]',
+  bgClass = 'bg-[#ffffff] dark:bg-[#111827]',
   fontSize = 0,
   playheadSec = null,
   bars,
+  beat = null,
   bands = null,
   energyRating = null,
   sections = [],
   fluidInfo = null,
   trackSense = null,
   phraseSyncMatch = null,
+  activeCueIdx = null,
+  waveformTheme = 'club_rgb',
+  showCueBars = true,
+  loops = [],
+  gridLocked = false,
   onCueClick,
   onSeek,
+  onMoveCue,
+  onAdjustBeatgrid,
 }) => {
   const ts = Math.max(10, fontSize || 11);
   const shown = cues.slice(0, 8);
   const leftCol = shown.slice(0, 4);
   const rightCol = shown.slice(4, 8);
 
-  // Downsample 3-band energy into high-contrast tri-band waveform columns for Light UI
+  const [zoomLevel, setZoomLevel] = useState<number>(1);
+  const [viewStartRatio, setViewStartRatio] = useState<number>(0);
+  const [hoverCueIdx, setHoverCueIdx] = useState<number | null>(null);
+  const [draggingCue, setDraggingCue] = useState<{ idx: number; sec: number } | null>(null);
+
+  const timelineRef = useRef<HTMLDivElement | null>(null);
+  const suppressClickRef = useRef(false);
+
+  const windowSpanRatio = 1 / Math.max(1, zoomLevel);
+  const maxStartRatio = Math.max(0, 1 - windowSpanRatio);
+  const clampedStartRatio = zoomLevel <= 1 ? 0 : Math.min(maxStartRatio, Math.max(0, viewStartRatio));
+  const viewStartSec = total > 0 ? clampedStartRatio * total : 0;
+  const viewDurSec = total > 0 ? windowSpanRatio * total : 0;
+  const viewEndSec = viewStartSec + viewDurSec;
+
+  const toViewPct = (sec: number): number => {
+    if (viewDurSec <= 0) return 0;
+    return ((sec - viewStartSec) / viewDurSec) * 100;
+  };
+
+  const applyZoom = (nextZoom: number, anchorSec?: number) => {
+    const z = Math.min(16, Math.max(1, nextZoom));
+    if (z <= 1 || total <= 0) {
+      setZoomLevel(1);
+      setViewStartRatio(0);
+      return;
+    }
+    const curRatio =
+      anchorSec !== undefined && total > 0
+        ? (anchorSec - viewStartSec) / Math.max(0.01, viewDurSec)
+        : 0.5;
+    const focusSec = anchorSec !== undefined ? anchorSec : viewStartSec + viewDurSec * 0.5;
+    const nextSpanRatio = 1 / z;
+    const nextStartSec = focusSec - curRatio * nextSpanRatio * total;
+    const nextStartRatio = Math.min(1 - nextSpanRatio, Math.max(0, nextStartSec / total));
+    setZoomLevel(z);
+    setViewStartRatio(nextStartRatio);
+  };
+
+  // Sample-time-exact tri-band symmetric RGB waveform columns over [viewStartSec, viewEndSec]
   const waveBars = useMemo(() => {
     if (!bands || !bands.full.length) return [];
-    const cols = 128;
-    const n = bands.full.length;
-    const maxFull = Math.max(1e-6, ...bands.full);
-    const maxLow = Math.max(1e-6, ...bands.low);
-    const maxHigh = Math.max(1e-6, ...bands.high);
+    const hasHiRes = Boolean(
+      bands.wavePeak &&
+        bands.wavePeak.length > 0 &&
+        bands.waveFps &&
+        bands.waveFps > 0
+    );
+    const peakArr = hasHiRes ? bands.wavePeak! : bands.full;
+    const lowArr = hasHiRes && bands.waveLow ? bands.waveLow : bands.low;
+    const midArr = hasHiRes && bands.waveMid ? bands.waveMid : bands.mid;
+    const highArr = hasHiRes && bands.waveHigh ? bands.waveHigh : bands.high;
+    const fps = hasHiRes ? bands.waveFps! : 1 / Math.max(1e-4, bands.hop);
+    const n = peakArr.length;
+    if (!n) return [];
+
+    let maxPeak = 1e-6;
+    for (let j = 0; j < n; j++) {
+      if (peakArr[j] > maxPeak) maxPeak = peakArr[j];
+    }
+
+    const timelineDur = total > 0 ? total : bands.durationSec || n / Math.max(1e-4, fps);
+    if (timelineDur <= 0) return [];
+
+    const wStart = zoomLevel > 1 ? clampedStartRatio * timelineDur : 0;
+    const wDur = zoomLevel > 1 ? timelineDur / zoomLevel : timelineDur;
+
+    const cols = zoomLevel >= 8 ? 320 : 220;
     const out: { x: number; h: number; color: string }[] = [];
     for (let i = 0; i < cols; i++) {
-      const i0 = Math.floor((i / cols) * n);
-      const i1 = Math.max(i0 + 1, Math.floor(((i + 1) / cols) * n));
-      let f = 0;
-      let l = 0;
-      let hi = 0;
-      for (let j = i0; j < i1 && j < n; j++) {
-        if (bands.full[j] > f) f = bands.full[j];
-        if ((bands.low[j] ?? 0) > l) l = bands.low[j];
-        if ((bands.high[j] ?? 0) > hi) hi = bands.high[j];
+      const t0 = wStart + (i / cols) * wDur;
+      const t1 = wStart + ((i + 1) / cols) * wDur;
+      const i0 = Math.floor(t0 * fps);
+      const i1 = Math.max(i0 + 1, Math.ceil(t1 * fps));
+      if (i0 >= n) {
+        out.push({ x: i, h: 0.04, color: 'rgb(148, 163, 184)' });
+        continue;
       }
-      const nf = Math.min(1, f / maxFull);
-      const nl = Math.min(1, l / maxLow);
-      const nh = Math.min(1, hi / maxHigh);
-      // Rich saturated pigments readable on light waveform well
-      const r = Math.min(230, Math.round(25 + nl * 200));
-      const g = Math.min(185, Math.round(45 + nf * 130 + nh * 15));
-      const b = Math.min(235, Math.round(55 + nh * 175 + (1 - nl) * 35));
+
+      let p = 0;
+      let l = 0;
+      let m = 0;
+      let hi = 0;
+      for (let j = Math.max(0, i0); j < i1 && j < n; j++) {
+        if (peakArr[j] > p) p = peakArr[j];
+        if ((lowArr[j] ?? 0) > l) l = lowArr[j] ?? 0;
+        const mj = midArr ? midArr[j] ?? 0 : Math.max(0, (peakArr[j] ?? 0) * 0.65 - (lowArr[j] ?? 0) * 0.35);
+        if (mj > m) m = mj;
+        if ((highArr[j] ?? 0) > hi) hi = highArr[j] ?? 0;
+      }
+
+      const amp = Math.min(1, p / maxPeak);
+      const wl = l * 1.45;
+      const wm = m * 1.05;
+      const wh = hi * 1.35;
+      const specSum = wl + wm + wh + 1e-6;
+      const rl = wl / specSum;
+      const rm = wm / specSum;
+      const rh = wh / specSum;
+
       out.push({
         x: i,
-        h: Math.max(0.14, nf),
-        color: `rgb(${r}, ${g}, ${b})`,
+        h: amp > 0.01 ? Math.max(0.06, amp) : 0.04,
+        color: colorForWaveColumn(rl, rm, rh, amp, waveformTheme),
       });
     }
     return out;
-  }, [bands]);
+  }, [bands, total, zoomLevel, clampedStartRatio, waveformTheme]);
+
+  // Exact beatgrid bar & 4-bar phrase marker lines mapped into visible zoomed range
+  const beatBarLines = useMemo(() => {
+    if (!beat || !beat.grid || beat.grid.length < 2 || viewDurSec <= 0) return [];
+    const sr = beat.sample_rate > 0 ? beat.sample_rate : 44100;
+    const bt = fluidBeatTimes(beat);
+    if (bt.length < 4) return [];
+    const totalBars = Math.floor(bt.length / 4);
+    const visibleBarsApprox = (totalBars * viewDurSec) / Math.max(1, total);
+    const barStep = visibleBarsApprox > 160 ? 2 : 1;
+    const lines: { pct: number; isPhrase: boolean; bar: number }[] = [];
+    for (let barIdx = 0; barIdx < totalBars; barIdx += barStep) {
+      const beatIdx = barIdx * 4;
+      if (beatIdx >= bt.length) break;
+      const sec = bt[beatIdx][0] / sr;
+      if (sec < viewStartSec || sec > viewEndSec) continue;
+      lines.push({
+        pct: ((sec - viewStartSec) / viewDurSec) * 100,
+        isPhrase: barIdx % 4 === 0,
+        bar: barIdx + 1,
+      });
+    }
+    return lines;
+  }, [beat, total, viewStartSec, viewEndSec, viewDurSec]);
 
   const effectiveEnergy = energyRating ?? trackSense?.energyRating ?? null;
-  const hasTimelineData = total > 0 && (cues.length > 0 || sections.length > 0 || waveBars.length > 0);
+  const hasTimelineData =
+    total > 0 &&
+    (cues.length > 0 ||
+      sections.length > 0 ||
+      waveBars.length > 0 ||
+      beatBarLines.length > 0 ||
+      loops.length > 0);
+
+  // Hovered cue section highlight span ([cueSec, nextCueSec])
+  const hoverSpan = useMemo(() => {
+    if (hoverCueIdx === null || hoverCueIdx < 0 || hoverCueIdx >= shown.length || viewDurSec <= 0) {
+      return null;
+    }
+    const startSec = shown[hoverCueIdx][1];
+    const endSec = hoverCueIdx + 1 < shown.length ? shown[hoverCueIdx + 1][1] : total;
+    if (endSec <= startSec) return null;
+    const sPct = Math.max(0, Math.min(100, ((startSec - viewStartSec) / viewDurSec) * 100));
+    const ePct = Math.max(0, Math.min(100, ((endSec - viewStartSec) / viewDurSec) * 100));
+    if (ePct <= sPct) return null;
+    return {
+      leftPct: sPct,
+      widthPct: ePct - sPct,
+      color: argbHex(shown[hoverCueIdx][2]),
+      label: shown[hoverCueIdx][0],
+    };
+  }, [hoverCueIdx, shown, total, viewStartSec, viewDurSec]);
+
+  const handleCuePointerDown = (e: React.PointerEvent<HTMLButtonElement>, idx: number, initialSec: number) => {
+    if (!onMoveCue || total <= 0 || e.button !== 0) return;
+    e.stopPropagation();
+    const container = timelineRef.current;
+    if (!container) return;
+    const startX = e.clientX;
+    let moved = false;
+
+    const clientXToSec = (clientX: number) => {
+      const rect = container.getBoundingClientRect();
+      const pct = Math.min(1, Math.max(0, (clientX - rect.left) / Math.max(1, rect.width)));
+      return Math.min(total, Math.max(0, viewStartSec + pct * viewDurSec));
+    };
+
+    const handleMove = (mv: PointerEvent) => {
+      if (!moved && Math.abs(mv.clientX - startX) < 4) return;
+      moved = true;
+      setDraggingCue({ idx, sec: clientXToSec(mv.clientX) });
+    };
+
+    const handleUp = (up: PointerEvent) => {
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', handleUp);
+      if (moved) {
+        suppressClickRef.current = true;
+        setTimeout(() => {
+          suppressClickRef.current = false;
+        }, 60);
+        const finalSec = clientXToSec(up.clientX);
+        setDraggingCue(null);
+        onMoveCue(idx, finalSec);
+      } else {
+        setDraggingCue(null);
+      }
+    };
+
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', handleUp);
+  };
 
   return (
     <div
-      className={`${bgClass} border border-[#d6deea] rounded-md px-3.5 py-2.5 flex flex-col justify-between select-none shadow-xs`}
+      className={`${bgClass} border border-[#d6deea] dark:border-[#334155] rounded-md px-3.5 py-2.5 flex flex-col justify-between select-none shadow-xs transition-colors`}
       style={{ minHeight: 164 }}
     >
       {/* Top ruler header */}
-      <div className="flex items-center gap-3 min-w-0">
-        <span className="text-[11px] font-semibold tracking-wider text-[#0891b2] whitespace-nowrap shrink-0">
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0">
+        <span className="text-[11px] font-semibold tracking-wider text-[#0891b2] dark:text-[#22d3ee] whitespace-nowrap shrink-0">
           CUE POINTS & STRUCTURE
         </span>
-        <div className="flex-1 h-px bg-gradient-to-r from-[#cbd5e1] via-[#e2e8f0] to-transparent" />
+        <div className="flex-1 h-px bg-gradient-to-r from-[#cbd5e1] via-[#e2e8f0] dark:from-[#334155] dark:via-[#1e293b] to-transparent min-w-[20px]" />
         {fluidInfo && fluidInfo.avgBpm > 0 && (
           <span
             title={
@@ -116,10 +338,13 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
                 ? `Fluid Beatgrid active across ${fluidInfo.segments.length} tempo segments (${fluidInfo.minBpm.toFixed(1)}–${fluidInfo.maxBpm.toFixed(1)} BPM)`
                 : `Steady beatgrid (${fluidInfo.avgBpm.toFixed(1)} BPM)`
             }
-            className={`text-[11px] font-mono-num whitespace-nowrap shrink-0 ${
-              fluidInfo.isFluid ? 'text-[#7c3aed] font-semibold' : 'text-[#4b586e]'
+            className={`text-[11px] font-mono-num whitespace-nowrap shrink-0 inline-flex items-center gap-1 ${
+              fluidInfo.isFluid
+                ? 'text-[#7c3aed] dark:text-[#a78bfa] font-semibold'
+                : 'text-[#4b586e] dark:text-[#94a3b8]'
             }`}
           >
+            {gridLocked && <Lock className="w-3 h-3 text-[#b45309] dark:text-[#fbbf24]" />}
             {fluidInfo.isFluid
               ? `FLUID ${fluidInfo.minBpm.toFixed(1)}–${fluidInfo.maxBpm.toFixed(1)} BPM`
               : `${fluidInfo.avgBpm.toFixed(1)} BPM`}
@@ -128,96 +353,262 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
         {effectiveEnergy !== null && effectiveEnergy > 0 && (
           <span
             title="TrackSense energy level (1-10) calculated from bass, vocal/mid, and high frequency dynamics"
-            className="text-[11px] font-mono-num text-[#059669] font-semibold whitespace-nowrap shrink-0"
+            className="text-[11px] font-mono-num text-[#059669] dark:text-[#34d399] font-semibold whitespace-nowrap shrink-0"
           >
             E{effectiveEnergy}/10
           </span>
         )}
+        {hasTimelineData && (
+          <div className="flex items-center gap-1 shrink-0" title="Waveform zoom (Ctrl+Wheel or buttons)">
+            <button
+              type="button"
+              disabled={zoomLevel <= 1}
+              onClick={() => {
+                const idx = ZOOM_STEPS.indexOf(zoomLevel as (typeof ZOOM_STEPS)[number]);
+                const prev = idx > 0 ? ZOOM_STEPS[idx - 1] : 1;
+                applyZoom(prev, playheadSec ?? undefined);
+              }}
+              className="p-0.5 rounded border border-[#cbd5e1] dark:border-[#334155] bg-[#f8fafc] dark:bg-[#1e293b] text-[#4b586e] dark:text-[#cbd5e1] hover:bg-[#e2e8f0] dark:hover:bg-[#334155] disabled:opacity-40 cursor-pointer"
+              title="Zoom out"
+            >
+              <ZoomOut className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const idx = ZOOM_STEPS.indexOf(zoomLevel as (typeof ZOOM_STEPS)[number]);
+                const next = idx >= 0 && idx < ZOOM_STEPS.length - 1 ? ZOOM_STEPS[idx + 1] : 1;
+                applyZoom(next, playheadSec ?? undefined);
+              }}
+              className="px-1.5 py-0.5 rounded border border-[#cbd5e1] dark:border-[#334155] bg-[#f8fafc] dark:bg-[#1e293b] text-[10px] font-mono-num text-[#141b26] dark:text-[#f1f5f9] hover:bg-[#e2e8f0] dark:hover:bg-[#334155] cursor-pointer whitespace-nowrap"
+              title="Cycle zoom level (1x / 2x / 4x / 8x / 16x)"
+            >
+              {zoomLevel}x
+            </button>
+            <button
+              type="button"
+              disabled={zoomLevel >= 16}
+              onClick={() => {
+                const idx = ZOOM_STEPS.indexOf(zoomLevel as (typeof ZOOM_STEPS)[number]);
+                const next = idx >= 0 && idx < ZOOM_STEPS.length - 1 ? ZOOM_STEPS[idx + 1] : 16;
+                applyZoom(next, playheadSec ?? undefined);
+              }}
+              className="p-0.5 rounded border border-[#cbd5e1] dark:border-[#334155] bg-[#f8fafc] dark:bg-[#1e293b] text-[#4b586e] dark:text-[#cbd5e1] hover:bg-[#e2e8f0] dark:hover:bg-[#334155] disabled:opacity-40 cursor-pointer"
+              title="Zoom in"
+            >
+              <ZoomIn className="w-3 h-3" />
+            </button>
+          </div>
+        )}
+        {shown.length > 0 && (
+          <span
+            title="Keys 1-8 preview cues · [ / ] jump phrase · M audition mix transition"
+            className="text-[10.5px] font-mono-num text-[#64748b] dark:text-[#94a3b8] hidden md:inline whitespace-nowrap shrink-0"
+          >
+            Keys 1–8 · [/] Phrase · M Mix
+          </span>
+        )}
         {total > 0 && (
-          <span className="text-[11px] font-mono-num text-[#4b586e] whitespace-nowrap shrink-0">
+          <span className="text-[11px] font-mono-num text-[#4b586e] dark:text-[#94a3b8] whitespace-nowrap shrink-0">
             {fmtTime(total * 1000)}
           </span>
         )}
       </div>
 
+      {/* Inline Beatgrid Nudge & Loop indicator bar when handler is provided */}
+      {hasTimelineData && onAdjustBeatgrid && (
+        <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[10.5px]">
+          <div className="flex flex-wrap items-center gap-1">
+            <span className="text-[#64748b] dark:text-[#94a3b8] font-medium mr-0.5">Grid:</span>
+            {[
+              { label: '-10ms', action: { type: 'shift', deltaMs: -10 } as BeatgridAdjustAction },
+              { label: '+10ms', action: { type: 'shift', deltaMs: 10 } as BeatgridAdjustAction },
+              { label: 'Beat 1 Here', action: { type: 'set_downbeat' } as BeatgridAdjustAction },
+              { label: '÷2', action: { type: 'halve_bpm' } as BeatgridAdjustAction },
+              { label: '×2', action: { type: 'double_bpm' } as BeatgridAdjustAction },
+            ].map((btn) => (
+              <button
+                key={btn.label}
+                type="button"
+                disabled={gridLocked}
+                onClick={() => onAdjustBeatgrid(btn.action)}
+                title={
+                  gridLocked
+                    ? 'Unlock beatgrid in toolbar before adjusting grid'
+                    : `Adjust beatgrid (${btn.label})`
+                }
+                className="px-1.5 py-0.5 rounded border border-[#cbd5e1] dark:border-[#334155] bg-[#f8fafc] dark:bg-[#1e293b] text-[#334155] dark:text-[#e2e8f0] hover:bg-[#e0f2fe] dark:hover:bg-[#164e63] font-mono-num cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+              >
+                {btn.label}
+              </button>
+            ))}
+          </div>
+          {loops.length > 0 && (
+            <div className="flex items-center gap-1.5 text-[#0f766e] dark:text-[#5eead4] font-mono-num">
+              {loops.map((lp, li) => (
+                <button
+                  key={`${lp.label}-${li}`}
+                  type="button"
+                  onClick={() => onSeek && onSeek(lp.startSec)}
+                  className="px-1.5 py-0.5 rounded border border-[#99f6e4] dark:border-[#115e59] bg-[#f0fdfa] dark:bg-[#042f2e] hover:brightness-95 cursor-pointer whitespace-nowrap"
+                  title={`${lp.label}: ${fmtTime(lp.startSec * 1000)}–${fmtTime(lp.endSec * 1000)}${lp.active ? ' (Active on load)' : ''}`}
+                >
+                  {lp.active ? 'ACTIVE ' : 'LOOP '}
+                  {lp.label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Empty state or Song Structure + RGB waveform + cues */}
       {!hasTimelineData ? (
-        <div className="flex-1 flex items-center text-[13px] text-[#5c687d] py-3">
+        <div className="flex-1 flex items-center text-[13px] text-[#5c687d] dark:text-[#94a3b8] py-3">
           {message || 'No cue points'}
         </div>
       ) : (
         <>
-          {/* Song Structure Continuous Timeline Strip */}
-          {sections.length > 0 && total > 0 && (
+          {/* Exact Time-Locked Song Structure Strip */}
+          {sections.length > 0 && viewDurSec > 0 && (
             <div
-              className="mt-1.5 flex h-[17px] w-full rounded-t overflow-hidden border border-b-0 border-[#cbd5e1] bg-[#f8fafc]"
+              className="mt-1.5 relative h-[17px] w-full rounded-t overflow-hidden border border-b-0 border-[#cbd5e1] dark:border-[#334155] bg-[#f8fafc] dark:bg-[#0f172a]"
               title="Song Structure timeline — click any section to audition"
             >
               {sections.map((sec, i) => {
-                const widthPct = Math.max(2, ((sec.endSec - sec.startSec) / total) * 100);
+                if (sec.endSec <= viewStartSec || sec.startSec >= viewEndSec) return null;
+                const visStart = Math.max(viewStartSec, sec.startSec);
+                const visEnd = Math.min(viewEndSec, sec.endSec);
+                const startPct = toViewPct(visStart);
+                const endPct = toViewPct(visEnd);
+                const widthPct = Math.max(0.5, endPct - startPct);
                 return (
                   <button
                     key={`${sec.label}-${i}`}
                     type="button"
                     onClick={() => onSeek && onSeek(sec.startSec)}
                     title={`${sec.label} · Bars ${sec.startBar}–${sec.endBar} (${fmtTime(sec.startSec * 1000)}–${fmtTime(sec.endSec * 1000)})`}
-                    className="h-full px-1 text-[10px] font-semibold text-white truncate flex items-center justify-center border-r last:border-r-0 border-white/40 hover:brightness-110 transition-[filter] cursor-pointer"
+                    className="absolute top-0 bottom-0 px-1 text-[10px] font-semibold text-white truncate flex items-center justify-center border-r last:border-r-0 border-white/40 hover:brightness-110 transition-[filter] cursor-pointer"
                     style={{
+                      left: `${startPct}%`,
                       width: `${widthPct}%`,
                       backgroundColor: sec.color,
                     }}
                   >
-                    {widthPct >= 7 ? sec.label : ''}
+                    {widthPct >= 6.5 ? sec.label : ''}
                   </button>
                 );
               })}
             </div>
           )}
 
-          {/* Waveform + Fluid Anchor Ticks + Cue Flags */}
+          {/* Symmetric Tri-Band Waveform + Saved Loops + Beatgrid Bar Ticks + Draggable Cue Pins */}
           <div
-            onClick={(e) => {
-              if (!onSeek || total <= 0) return;
-              const rect = e.currentTarget.getBoundingClientRect();
-              const pct = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-              onSeek(pct * total);
+            ref={timelineRef}
+            onWheel={(e) => {
+              if (!total || (!e.ctrlKey && !e.altKey && Math.abs(e.deltaY) < 4)) return;
+              if (e.ctrlKey || zoomLevel > 1) {
+                e.preventDefault();
+                const rect = e.currentTarget.getBoundingClientRect();
+                const pct = Math.min(1, Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                const anchor = viewStartSec + pct * viewDurSec;
+                const curIdx = ZOOM_STEPS.indexOf(zoomLevel as (typeof ZOOM_STEPS)[number]);
+                if (e.deltaY < 0 && curIdx < ZOOM_STEPS.length - 1) {
+                  applyZoom(ZOOM_STEPS[curIdx + 1], anchor);
+                } else if (e.deltaY > 0 && curIdx > 0) {
+                  applyZoom(ZOOM_STEPS[curIdx - 1], anchor);
+                }
+              }
             }}
-            title={onSeek ? 'Click waveform to audition from any position, or click pads 1-8' : undefined}
-            className={`relative h-10 ${sections.length ? 'mt-0' : 'mt-1.5'} mb-1.5 flex items-center ${onSeek ? 'cursor-pointer' : ''}`}
+            onClick={(e) => {
+              if (suppressClickRef.current) return;
+              if (!onSeek || viewDurSec <= 0) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              const pct = Math.min(1, Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width)));
+              onSeek(Math.min(total, Math.max(0, viewStartSec + pct * viewDurSec)));
+            }}
+            title={
+              onMoveCue
+                ? 'Click waveform to seek, drag numbered pins to reposition cues, or Ctrl+Wheel to zoom'
+                : onSeek
+                ? 'Click waveform to audition from any position, or click pads 1-8'
+                : undefined
+            }
+            className={`relative h-12 ${sections.length ? 'mt-0' : 'mt-1.5'} mb-1.5 flex items-center ${onSeek ? 'cursor-pointer' : ''}`}
           >
-            {/* Background RGB tri-band waveform */}
+            {/* Background RGB tri-band symmetric waveform */}
             <div
-              className={`absolute inset-x-0 top-0 bottom-0 bg-[#eef2f7] border border-[#cbd5e1] ${
+              className={`absolute inset-x-0 top-0 bottom-0 bg-[#eef2f7] dark:bg-[#0f172a] border border-[#cbd5e1] dark:border-[#334155] ${
                 sections.length ? 'rounded-b' : 'rounded'
               } overflow-hidden flex items-center`}
             >
+              {/* Hover Cue Section Highlight */}
+              {hoverSpan && (
+                <div
+                  className="absolute top-0 bottom-0 pointer-events-none transition-opacity"
+                  style={{
+                    left: `${hoverSpan.leftPct}%`,
+                    width: `${hoverSpan.widthPct}%`,
+                    backgroundColor: hoverSpan.color,
+                    opacity: 0.16,
+                  }}
+                />
+              )}
+
+              {/* Saved / Active Phrase Loops Overlay */}
+              {loops.map((lp, li) => {
+                if (viewDurSec <= 0 || lp.endSec <= viewStartSec || lp.startSec >= viewEndSec) {
+                  return null;
+                }
+                const sPct = Math.max(0, Math.min(100, toViewPct(lp.startSec)));
+                const ePct = Math.max(sPct, Math.min(100, toViewPct(lp.endSec)));
+                const wPct = Math.max(0.6, ePct - sPct);
+                return (
+                  <div
+                    key={`loop-${li}`}
+                    className="absolute top-0 bottom-0 border-t-2 border-x pointer-events-none"
+                    style={{
+                      left: `${sPct}%`,
+                      width: `${wPct}%`,
+                      backgroundColor: `${lp.colorHex}22`,
+                      borderColor: lp.active ? '#0891b2' : lp.colorHex,
+                    }}
+                  />
+                );
+              })}
+
+              {/* Zero-crossing axis */}
+              <div className="absolute inset-x-0 top-1/2 h-px bg-[#cbd5e1]/65 dark:bg-[#334155]/75 pointer-events-none" />
+
               {waveBars.length > 0 ? (
                 <svg
-                  viewBox="0 0 128 32"
+                  viewBox={`0 0 ${waveBars.length * 2} 40`}
                   preserveAspectRatio="none"
-                  className="w-full h-full opacity-95 pointer-events-none"
+                  className="w-full h-full opacity-95 pointer-events-none relative z-[1]"
                 >
                   {waveBars.map((wb) => {
-                    const barH = Math.max(2, wb.h * 28);
-                    const y = (32 - barH) / 2;
+                    const barH = Math.max(1.5, wb.h * 36);
+                    const y = (40 - barH) / 2;
                     return (
                       <rect
                         key={wb.x}
-                        x={wb.x + 0.15}
+                        x={wb.x * 2 + 0.3}
                         y={y}
-                        width={0.7}
+                        width={1.4}
                         height={barH}
                         fill={wb.color}
-                        rx={0.2}
+                        rx={0.25}
                       />
                     );
                   })}
                 </svg>
               ) : (
                 shown.map(([, seconds, rgba], idx) => {
-                  const startPct = Math.min(100, Math.max(0, (seconds / total) * 100));
+                  if (seconds > viewEndSec) return null;
                   const nextSec = idx + 1 < shown.length ? shown[idx + 1][1] : total;
-                  const endPct = Math.min(100, Math.max(startPct, (nextSec / total) * 100));
+                  if (nextSec < viewStartSec) return null;
+                  const startPct = Math.max(0, toViewPct(seconds));
+                  const endPct = Math.min(100, Math.max(startPct, toViewPct(nextSec)));
                   const widthPct = Math.max(0.8, endPct - startPct);
                   return (
                     <div
@@ -233,65 +624,136 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
                 })
               )}
 
-              {/* Fluid Beatgrid Tempo Anchor Markers */}
+              {/* Engine DJ Beatgrid Downbeat / Phrase Ticks */}
+              {beatBarLines.map((bl) => (
+                <div
+                  key={`b-${bl.bar}`}
+                  className={`absolute top-0 bottom-0 w-px pointer-events-none ${
+                    bl.isPhrase
+                      ? 'bg-[#334155]/30 dark:bg-[#94a3b8]/35'
+                      : 'bg-[#64748b]/14 dark:bg-[#64748b]/20'
+                  }`}
+                  style={{ left: `${bl.pct}%` }}
+                />
+              ))}
+
+              {/* Fluid Beatgrid Tempo Shift Markers */}
               {fluidInfo?.isFluid &&
                 fluidInfo.segments.slice(1).map((seg, i) => {
-                  const leftPct = Math.min(99, Math.max(1, (seg.startSec / total) * 100));
+                  if (seg.startSec < viewStartSec || seg.startSec > viewEndSec) return null;
+                  const leftPct = Math.min(99, Math.max(1, toViewPct(seg.startSec)));
                   return (
                     <div
                       key={`fluid-${i}`}
                       title={`Fluid tempo shift -> ${seg.bpm.toFixed(1)} BPM at ${fmtTime(seg.startSec * 1000)}`}
-                      className="absolute top-0 bottom-0 w-px bg-[#7c3aed]/75 pointer-events-none"
+                      className="absolute top-0 bottom-0 w-[1.5px] bg-[#7c3aed]/80 pointer-events-none"
                       style={{ left: `${leftPct}%` }}
                     />
                   );
                 })}
             </div>
 
-            {playheadSec !== null && playheadSec >= 0 && total > 0 && (
-              <div
-                className="absolute top-0 bottom-0 w-0.5 bg-[#0f172a] shadow-[0_0_4px_rgba(8,145,178,0.6)] z-20 pointer-events-none"
-                style={{
-                  left: `${Math.min(100, Math.max(0, (playheadSec / total) * 100))}%`,
-                }}
-              >
-                <div className="w-2 h-2 -ml-[3px] -mt-0.5 rotate-45 bg-[#0891b2] border border-white" />
-              </div>
-            )}
+            {playheadSec !== null &&
+              playheadSec >= viewStartSec &&
+              playheadSec <= viewEndSec &&
+              viewDurSec > 0 && (
+                <div
+                  className="absolute top-0 bottom-0 w-0.5 bg-[#0f172a] dark:bg-white shadow-[0_0_4px_rgba(8,145,178,0.6)] z-20 pointer-events-none"
+                  style={{
+                    left: `${Math.min(100, Math.max(0, toViewPct(playheadSec)))}%`,
+                  }}
+                >
+                  <div className="w-2 h-2 -ml-[3px] -mt-0.5 rotate-45 bg-[#0891b2] dark:bg-[#22d3ee] border border-white dark:border-[#0b111b]" />
+                </div>
+              )}
 
-            {shown.map(([label, seconds, rgba], idx) => {
-              const pct = Math.min(97.5, Math.max(0, (seconds / total) * 100));
+            {/* Cue Markers: Hairline stem pinned to EXACT timestamp pct + draggable pad badge */}
+            {shown.map(([label, rawSeconds, rgba], idx) => {
+              const seconds =
+                draggingCue && draggingCue.idx === idx ? draggingCue.sec : rawSeconds;
+              if (seconds < viewStartSec || seconds > viewEndSec) return null;
+              const exactPct = Math.min(100, Math.max(0, toViewPct(seconds)));
+              const badgePct = Math.min(98.4, Math.max(1.6, exactPct));
               const colour = argbHex(rgba);
               const ink = padTextInk(colour);
               const barNum = bars && idx < bars.length ? bars[idx] : null;
+              const isActiveCue = activeCueIdx === idx || hoverCueIdx === idx;
               return (
-                <button
-                  key={`${idx}-${label}`}
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onCueClick && onCueClick(seconds, idx);
-                  }}
-                  title={`${idx + 1}: ${label} (${fmtTime(seconds * 1000)}${barNum ? ` · Bar ${barNum}` : ''})`}
-                  className="absolute top-1/2 -translate-y-1/2 w-[21px] h-[21px] flex items-center justify-center text-[11px] font-bold border border-[#0f172a]/35 rounded-[4px] shadow-sm hover:scale-115 transition-transform z-10 cursor-pointer"
-                  style={{
-                    left: `${pct}%`,
-                    backgroundColor: colour,
-                    color: ink,
-                  }}
-                >
-                  {idx + 1}
-                </button>
+                <React.Fragment key={`${idx}-${label}`}>
+                  <div
+                    className="absolute top-0 bottom-0 w-[1.5px] -translate-x-1/2 z-[9] pointer-events-none shadow-[0_0_1px_rgba(15,23,42,0.45)]"
+                    style={{ left: `${exactPct}%`, backgroundColor: colour }}
+                  />
+                  <button
+                    type="button"
+                    onPointerDown={(e) => handleCuePointerDown(e, idx, seconds)}
+                    onMouseEnter={() => setHoverCueIdx(idx)}
+                    onMouseLeave={() => setHoverCueIdx((cur) => (cur === idx ? null : cur))}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (suppressClickRef.current) return;
+                      onCueClick && onCueClick(seconds, idx);
+                    }}
+                    title={`Key ${idx + 1}: ${label} (${fmtTime(seconds * 1000)}${barNum ? ` · Bar ${barNum}` : ''})${onMoveCue ? ' · Drag to nudge' : ''}`}
+                    className={`absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-[20px] h-[20px] flex items-center justify-center text-[11px] font-bold border border-[#0f172a]/35 rounded-[4px] shadow-sm hover:scale-115 transition-transform z-10 ${
+                      onMoveCue ? 'cursor-ew-resize' : 'cursor-pointer'
+                    } ${isActiveCue ? 'ring-2 ring-[#0891b2] dark:ring-[#22d3ee] scale-120 z-20' : ''}`}
+                    style={{
+                      left: `${badgePct}%`,
+                      backgroundColor: colour,
+                      color: ink,
+                    }}
+                  >
+                    {idx + 1}
+                  </button>
+                  {showCueBars && barNum !== null && barNum > 0 && zoomLevel >= 2 && (
+                    <span
+                      className="absolute -bottom-3 -translate-x-1/2 px-1 rounded bg-[#0f172a]/80 text-[9px] font-mono-num text-white pointer-events-none z-10"
+                      style={{ left: `${badgePct}%` }}
+                    >
+                      B{barNum}
+                    </span>
+                  )}
+                </React.Fragment>
               );
             })}
+
+            {draggingCue && (
+              <div className="absolute -top-5 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded bg-[#0f172a] text-white text-[10px] font-mono-num shadow z-30 pointer-events-none">
+                Pad {draggingCue.idx + 1} → {fmtTime(draggingCue.sec * 1000)}
+              </div>
+            )}
           </div>
+
+          {/* Zoom Pan Slider when zoomed > 1x */}
+          {zoomLevel > 1 && total > 0 && (
+            <div className="mb-1.5 flex items-center gap-2 text-[10px] font-mono-num text-[#4b586e] dark:text-[#94a3b8]">
+              <span>Pan {fmtTime(viewStartSec * 1000)}–{fmtTime(viewEndSec * 1000)}</span>
+              <input
+                type="range"
+                min={0}
+                max={Math.max(0.001, maxStartRatio)}
+                step={0.002}
+                value={clampedStartRatio}
+                onChange={(e) => setViewStartRatio(parseFloat(e.target.value))}
+                className="rcg-slider flex-1"
+              />
+              <button
+                type="button"
+                onClick={() => applyZoom(1)}
+                className="px-1.5 py-0.5 rounded border border-[#cbd5e1] dark:border-[#334155] hover:bg-[#eef2f7] dark:hover:bg-[#1e293b] cursor-pointer"
+              >
+                Reset
+              </button>
+            </div>
+          )}
 
           {/* TrackSense & Phrase Sync telemetry strip */}
           {(trackSense || phraseSyncMatch) && (
-            <div className="mb-1.5 px-2 py-1 rounded bg-[#f8fafc] border border-[#e2e8f0] flex flex-wrap items-center justify-between gap-x-4 gap-y-0.5 text-[11px] text-[#4b586e]">
+            <div className="mb-1.5 px-2 py-1 rounded bg-[#f8fafc] dark:bg-[#0f172a] border border-[#e2e8f0] dark:border-[#334155] flex flex-wrap items-center justify-between gap-x-4 gap-y-0.5 text-[11px] text-[#4b586e] dark:text-[#94a3b8]">
               {trackSense && (
                 <div className="flex flex-wrap items-center gap-x-3 min-w-0">
-                  <span className="font-semibold text-[#0c4a6e]">
+                  <span className="font-semibold text-[#0c4a6e] dark:text-[#38bdf8]">
                     TrackSense: {trackSense.grooveStyle}
                   </span>
                   <span className="font-mono-num">
@@ -300,13 +762,13 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
                   <span className="font-mono-num">
                     Bass {trackSense.bassWeight}% · Vocal {trackSense.vocalPresence}%
                   </span>
-                  <span className="truncate text-[#64748b] hidden lg:inline">
+                  <span className="truncate text-[#64748b] dark:text-[#94a3b8] hidden lg:inline">
                     {trackSense.mixTip}
                   </span>
                 </div>
               )}
               {phraseSyncMatch && (
-                <div className="font-mono-num text-[#0891b2] font-medium truncate">
+                <div className="font-mono-num text-[#0891b2] dark:text-[#22d3ee] font-medium truncate">
                   PHRASE SYNC: {phraseSyncMatch.alignmentSummary}
                 </div>
               )}
@@ -323,12 +785,22 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
                     const colour = argbHex(rgba);
                     const ink = padTextInk(colour);
                     const barNum = bars && padNum < bars.length ? bars[padNum] : null;
+                    const isActiveCue = activeCueIdx === padNum || hoverCueIdx === padNum;
                     return (
                       <button
                         key={padNum}
                         type="button"
+                        onMouseEnter={() => setHoverCueIdx(padNum)}
+                        onMouseLeave={() =>
+                          setHoverCueIdx((cur) => (cur === padNum ? null : cur))
+                        }
                         onClick={() => onCueClick && onCueClick(seconds, padNum)}
-                        className="flex items-center gap-2 text-left hover:bg-[#eef2f7] rounded px-1.5 py-0.5 transition-colors cursor-pointer min-w-0"
+                        title={`Press ${padNum + 1} or click to preview ${label}`}
+                        className={`flex items-center gap-2 text-left rounded px-1.5 py-0.5 transition-colors cursor-pointer min-w-0 ${
+                          isActiveCue
+                            ? 'bg-[#e0f2fe] dark:bg-[#164e63] ring-1 ring-[#0891b2] dark:ring-[#22d3ee]'
+                            : 'hover:bg-[#eef2f7] dark:hover:bg-[#1e293b]'
+                        }`}
                       >
                         <span
                           className="w-[15px] h-[15px] flex items-center justify-center text-[9px] font-bold border border-[#0f172a]/30 shrink-0 rounded-[3px] shadow-2xs"
@@ -337,18 +809,18 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
                           {padNum + 1}
                         </span>
                         <span
-                          className="font-semibold text-[#141b26] truncate flex-1"
+                          className="font-semibold text-[#141b26] dark:text-[#f1f5f9] truncate flex-1"
                           style={{ fontSize: `${ts}px` }}
                         >
                           {label}
                         </span>
-                        {barNum !== null && barNum > 0 && (
-                          <span className="font-mono-num text-[10px] text-[#64748b] shrink-0">
+                        {showCueBars && barNum !== null && barNum > 0 && (
+                          <span className="font-mono-num text-[10px] text-[#64748b] dark:text-[#94a3b8] shrink-0">
                             B{barNum}
                           </span>
                         )}
                         <span
-                          className="font-mono-num text-[#4b586e] shrink-0"
+                          className="font-mono-num text-[#4b586e] dark:text-[#cbd5e1] shrink-0"
                           style={{ fontSize: `${Math.max(10, ts - 1)}px` }}
                         >
                           {fmtTime(seconds * 1000)}
@@ -360,7 +832,7 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
               ))}
             </div>
           ) : (
-            <div className="text-[12px] text-[#5c687d] py-1">
+            <div className="text-[12px] text-[#5c687d] dark:text-[#94a3b8] py-1">
               {message || 'No hot cues written yet — press Generate cues'}
             </div>
           )}

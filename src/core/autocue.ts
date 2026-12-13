@@ -4,7 +4,13 @@
  * DJ software presets, and Mixed In Key 11 style presets.
  */
 
-import { DEFAULT_COLOURS, type BeatData, type QuickCueSlot } from './engineLib';
+import {
+  DEFAULT_COLOURS,
+  emptyLoops,
+  type BeatData,
+  type LoopSlot,
+  type QuickCueSlot,
+} from './engineLib';
 import type { BandCurves } from './energy';
 import { analyseStructure } from './structure';
 import type { MikOptions, TemplateItem } from './settingsStore';
@@ -401,7 +407,7 @@ export function snapPos(
   origin = 0.0,
   beat?: BeatData | null
 ): number {
-  if (beat && beat.grid && beat.grid.length > 2) {
+  if (beat && beat.grid && beat.grid.length >= 2) {
     return snapPosFluid(beat, pos, unit);
   }
   if (step <= 0) return pos;
@@ -535,18 +541,21 @@ export function findAnchors(
   if (!beats.length) return {};
   const step = beats.length > 1 ? beats[1][0] - beats[0][0] : 0.0;
   if (step <= 0) return {};
-  const bar = step * BEATS_PER_BAR;
-  const total = beat.length || beats[beats.length - 1][0];
-  const out: Record<string, number> = { start: 0.0 };
+  const barPos = (barIdx: number): number => {
+    const bi = Math.round(barIdx * BEATS_PER_BAR);
+    if (bi >= 0 && bi < beats.length) return beats[bi][0];
+    return fluidBeatToSample(beat, bi);
+  };
+  const out: Record<string, number> = { start: beats[0][0] };
   if (!samples || !samples.length) return out;
 
-  const nBars = Math.floor(total / bar);
+  const nBars = Math.floor(beats.length / BEATS_PER_BAR);
   if (nBars < 8) return out;
 
   const levels: number[] = [];
   for (let b = 0; b < nBars; b++) {
-    const lo = b * bar;
-    const hi = (b + 1) * bar;
+    const lo = barPos(b);
+    const hi = barPos(b + 1);
     const vals = samples.filter(([pos]) => pos >= lo && pos < hi).map(([, l]) => l);
     levels.push(vals.length ? vals.reduce((a, x) => a + x, 0) / vals.length : 0.0);
   }
@@ -571,8 +580,8 @@ export function findAnchors(
     }
   }
   if (drops.length) {
-    out.drop = drops[0] * bar;
-    if (drops.length > 1) out.drop2 = drops[1] * bar;
+    out.drop = barPos(drops[0]);
+    if (drops.length > 1) out.drop2 = barPos(drops[1]);
   }
 
   const minBars = Math.max(4, Math.trunc(breakdownMinBars));
@@ -592,7 +601,7 @@ export function findAnchors(
   if (quietFrom !== null && nBars - quietFrom >= minBars) {
     if (!best || nBars - quietFrom > best[1] - best[0]) best = [quietFrom, nBars];
   }
-  if (best) out.breakdown = best[0] * bar;
+  if (best) out.breakdown = barPos(best[0]);
 
   const tailSlice = levels.slice(-Math.max(2, Math.floor(nBars / 20)));
   const floor = tailSlice.length ? Math.min(...tailSlice) : 0.0;
@@ -603,7 +612,7 @@ export function findAnchors(
       break;
     }
   }
-  if (fade !== null) out.fade = fade * bar;
+  if (fade !== null) out.fade = barPos(fade);
   return out;
 }
 
@@ -617,13 +626,13 @@ function levelsPerBar(
   if (beats.length < 2 || !samples || !samples.length) return [[], 0.0];
   const step = beats[1][0] - beats[0][0];
   const bar = step * BEATS_PER_BAR;
-  const total = beat.length || beats[beats.length - 1][0];
-  const nBars = Math.floor(total / bar);
-  const origin = beats[0][0];
+  const nBars = Math.floor(beats.length / BEATS_PER_BAR);
   const levels: number[] = [];
   for (let b = 0; b < nBars; b++) {
-    const lo = origin + b * bar;
-    const hi = origin + (b + 1) * bar;
+    const b0 = b * BEATS_PER_BAR;
+    const b1 = (b + 1) * BEATS_PER_BAR;
+    const lo = b0 < beats.length ? beats[b0][0] : fluidBeatToSample(beat, b0);
+    const hi = b1 < beats.length ? beats[b1][0] : fluidBeatToSample(beat, b1);
     const vals = samples.filter(([pos]) => pos >= lo && pos < hi).map(([, l]) => l);
     levels.push(vals.length ? vals.reduce((a, x) => a + x, 0) / vals.length : 0.0);
   }
@@ -647,10 +656,7 @@ export interface DetectedSection {
 function fallbackSections(beat: BeatData): DetectedSection[] {
   const beats = beatTimes(beat);
   if (beats.length < 2) return [];
-  const step = beats[1][0] - beats[0][0];
-  const bar = step * BEATS_PER_BAR;
-  const total = beat.length || beats[beats.length - 1][0];
-  const nBars = Math.floor(total / bar);
+  const nBars = Math.floor(beats.length / BEATS_PER_BAR);
   if (nBars < 16) return [];
   const phrase = 8;
   const plan: [string, number][] = [
@@ -665,7 +671,11 @@ function fallbackSections(beat: BeatData): DetectedSection[] {
   for (const [label, rawBar] of plan) {
     const b = Math.floor(rawBar / phrase) * phrase;
     if (b >= nBars || (out.length && b <= out[out.length - 1].bar)) continue;
-    out.push({ label, bar: b, pos: b * bar, bars: 0 });
+    const pos =
+      b * BEATS_PER_BAR < beats.length
+        ? beats[b * BEATS_PER_BAR][0]
+        : fluidBeatToSample(beat, b * BEATS_PER_BAR);
+    out.push({ label, bar: b, pos, bars: 0 });
   }
   for (let k = 0; k < out.length; k++) {
     const end = k + 1 < out.length ? out[k + 1].bar : nBars;
@@ -818,7 +828,12 @@ export function detectSections(
   const out: DetectedSection[] = [];
   for (const [barI, label] of merged) {
     if (out.length && out[out.length - 1].label === label) continue;
-    out.push({ label, bar: barI, pos: barI * bar, bars: 0 });
+    out.push({
+      label,
+      bar: barI,
+      pos: fluidBeatToSample(beat, barI * BEATS_PER_BAR),
+      bars: 0,
+    });
   }
   for (let k = 0; k < out.length; k++) {
     const end = k + 1 < out.length ? out[k + 1].bar : n;
@@ -930,8 +945,7 @@ export function arrangementPoints(
   if (!beats.length) return [];
   const step = beats[1][0] - beats[0][0];
   const bar = step * BEATS_PER_BAR;
-  const total = beat.length || beats[beats.length - 1][0];
-  const nBars = Math.max(1, Math.floor(total / bar));
+  const nBars = Math.max(1, Math.floor(beats.length / BEATS_PER_BAR));
   if (nBars < 32) return [];
 
   const [levels] = levelsPerBar(beat, samples);
@@ -1021,7 +1035,13 @@ export function arrangementPoints(
   let phase = 0;
   if (bands && bands.low && bands.low.length) {
     const sr = beat.sample_rate || 44100.0;
-    const heard = analyseStructure(bands, sr, beats[0][0], bar, nBars);
+    const barBoundariesSec: number[] = [];
+    for (let b = 0; b <= nBars; b++) {
+      const bi = b * BEATS_PER_BAR;
+      const posS = bi < beats.length ? beats[bi][0] : fluidBeatToSample(beat, bi);
+      barBoundariesSec.push(Math.max(0, posS / sr));
+    }
+    const heard = analyseStructure(bands, sr, beats[0][0], bar, nBars, barBoundariesSec);
     phase = heard.phase || 0;
     for (const k of ['intro', 'build', 'drop', 'breakdown', 'rebuild', 'outro'] as const) {
       if (heard[k] !== null) found[k] = heard[k]!;
@@ -1201,7 +1221,8 @@ function templateCues(
   for (const item of (o.template || []) as TemplateItem[]) {
     const anchor = item.anchor || 'start';
     if (!(anchor in anchors)) continue;
-    let pos = anchors[anchor] + Number(item.beats || 0) * step;
+    const anchorBeat = fluidSampleToBeat(beat, anchors[anchor]);
+    let pos = fluidBeatToSample(beat, anchorBeat + Number(item.beats || 0));
     pos = Math.max(0.0, Math.min(pos, Math.max(0.0, length - step)));
     cues.push({ label: item.label || anchor, pos });
   }
@@ -1322,4 +1343,86 @@ export function generateCues(
       energy,
     };
   });
+}
+
+/**
+ * Generate DJ phrase-aligned Intro (8-bar) & Active Outro (8-bar) saved loops
+ * directly on the active BeatData grid.
+ */
+export function buildPhraseLoops(
+  cues: QuickCueSlot[],
+  beat: BeatData,
+  sr: number,
+  lengthSamples: number
+): LoopSlot[] {
+  const loops = emptyLoops();
+  const safeSr = sr > 0 ? sr : beat.sample_rate || 44100;
+  const totalLen = lengthSamples > 0 ? lengthSamples : beat.length || 0;
+  const bt = beatTimes(beat);
+  if (bt.length < 16 || totalLen <= 0) return loops;
+
+  const totalBars = Math.floor(bt.length / BEATS_PER_BAR);
+  const loopBars = totalBars >= 40 ? 8 : totalBars >= 16 ? 4 : 0;
+  if (loopBars <= 0) return loops;
+
+  const activeCues = cues
+    .filter((c) => c.pos !== undefined && c.pos >= 0 && !Number.isNaN(c.pos))
+    .slice()
+    .sort((a, b) => a.pos - b.pos);
+
+  // Slot 1 (index 0): 8-bar Intro Loop
+  const introStartAnchor = activeCues.length ? activeCues[0].pos : bt[0][0];
+  const introStartBar = Math.max(0, Math.round(fluidSampleToBeat(beat, introStartAnchor) / BEATS_PER_BAR));
+  const introEndBar = Math.min(totalBars - 1, introStartBar + loopBars);
+  if (introEndBar > introStartBar) {
+    const startPos = Math.max(0, snapPosFluid(beat, fluidBeatToSample(beat, introStartBar * BEATS_PER_BAR), 'bar'));
+    const endPos = Math.min(
+      totalLen - Math.round(safeSr * 0.05),
+      snapPosFluid(beat, fluidBeatToSample(beat, introEndBar * BEATS_PER_BAR), 'bar')
+    );
+    if (endPos > startPos + safeSr) {
+      loops[0] = {
+        label: `Intro Loop (${loopBars}b)`,
+        startPos: Math.round(startPos),
+        endPos: Math.round(endPos),
+        isStartSet: true,
+        isEndSet: true,
+        isActiveOnLoad: false,
+        colour: new Uint8Array([0xff, 0x20, 0xc6, 0x7c]),
+      };
+    }
+  }
+
+  // Slot 2 (index 1): 8-bar Outro Active Loop near MIX-OUT or final bars
+  const mixOutCue =
+    activeCues.find((c) => /mix[\s-]*out|outro/i.test(c.label || '')) ||
+    (activeCues.length >= 2 ? activeCues[activeCues.length - 1] : null);
+  let outroStartBar = Math.max(introEndBar + 4, totalBars - loopBars - 2);
+  if (mixOutCue) {
+    const candBar = Math.round(fluidSampleToBeat(beat, mixOutCue.pos) / BEATS_PER_BAR);
+    if (candBar >= introEndBar + 4 && candBar + loopBars <= totalBars) {
+      outroStartBar = candBar;
+    }
+  }
+  const outroEndBar = Math.min(totalBars, outroStartBar + loopBars);
+  if (outroEndBar - outroStartBar >= 4) {
+    const startPos = Math.max(0, snapPosFluid(beat, fluidBeatToSample(beat, outroStartBar * BEATS_PER_BAR), 'bar'));
+    const endPos = Math.min(
+      totalLen - Math.round(safeSr * 0.02),
+      snapPosFluid(beat, fluidBeatToSample(beat, outroEndBar * BEATS_PER_BAR), 'bar')
+    );
+    if (endPos > startPos + safeSr && startPos >= (loops[0].endPos > 0 ? loops[0].endPos : 0)) {
+      loops[1] = {
+        label: `Outro Active (${outroEndBar - outroStartBar}b)`,
+        startPos: Math.round(startPos),
+        endPos: Math.round(endPos),
+        isStartSet: true,
+        isEndSet: true,
+        isActiveOnLoad: true,
+        colour: new Uint8Array([0xff, 0x15, 0x8e, 0xe2]),
+      };
+    }
+  }
+
+  return loops;
 }

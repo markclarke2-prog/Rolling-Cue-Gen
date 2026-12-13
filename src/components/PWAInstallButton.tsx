@@ -114,7 +114,7 @@ export const PWAInstallButton: React.FC = () => {
         className={`flex items-center gap-1.5 rounded px-3 py-1 text-[12px] font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
           isInstallable
             ? 'bg-[#0891b2] hover:bg-[#0e7490] text-white'
-            : 'border border-[#cbd5e1] bg-[#ffffff] hover:bg-[#eef2f7] text-[#141b26]'
+            : 'border border-[#cbd5e1] dark:border-slate-600 bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 text-[#141b26] dark:text-slate-100'
         }`}
       >
         <Download size={13} />
@@ -123,21 +123,21 @@ export const PWAInstallButton: React.FC = () => {
 
       {open && (
         <div
-          className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-900/45 backdrop-blur-[1px] p-4"
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-900/55 backdrop-blur-[1px] p-4"
           onClick={() => setOpen(false)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-lg rounded-md bg-[#ffffff] border border-[#d6deea] shadow-xl overflow-hidden text-[13px]"
+            className="w-full max-w-lg rounded-md bg-[#ffffff] dark:bg-[#161f2e] border border-[#d6deea] dark:border-slate-700 shadow-xl overflow-hidden text-[13px]"
           >
-            <div className="px-5 py-3.5 border-b border-[#e2e8f0] flex items-center justify-between">
-              <div className="font-semibold text-[15px] text-[#141b26]">
+            <div className="px-5 py-3.5 border-b border-[#e2e8f0] dark:border-slate-700 flex items-center justify-between">
+              <div className="font-semibold text-[15px] text-[#141b26] dark:text-slate-100">
                 Install Rollin Cue Generator
               </div>
               <button
                 type="button"
                 onClick={() => setOpen(false)}
-                className="p-1 text-[#4b586e] hover:text-[#141b26] cursor-pointer"
+                className="p-1 text-[#4b586e] dark:text-slate-400 hover:text-[#141b26] dark:hover:text-slate-100 cursor-pointer"
               >
                 <X size={16} />
               </button>
@@ -145,26 +145,26 @@ export const PWAInstallButton: React.FC = () => {
 
             <div className="p-5 space-y-4">
               {/* Option 1: Web Install (Standalone PWA) */}
-              <div className="rounded border border-[#e2e8f0] bg-[#f8fafc] p-4 space-y-2.5">
+              <div className="rounded border border-[#e2e8f0] dark:border-slate-700 bg-[#f8fafc] dark:bg-[#0d1522] p-4 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 font-semibold text-[#141b26]">
-                    <MonitorDown size={15} className="text-[#0891b2]" />
+                  <div className="flex items-center gap-2 font-semibold text-[#141b26] dark:text-slate-100">
+                    <MonitorDown size={15} className="text-[#0891b2] dark:text-cyan-400" />
                     Web Install (Standalone App)
                   </div>
                   {isInstalled && (
-                    <span className="flex items-center gap-1 text-[11px] font-medium text-[#059669]">
+                    <span className="flex items-center gap-1 text-[11px] font-medium text-[#059669] dark:text-emerald-400">
                       <CheckCircle2 size={13} />
                       Installed
                     </span>
                   )}
                 </div>
-                <p className="text-[12px] text-[#4b586e] leading-relaxed">
+                <p className="text-[12px] text-[#4b586e] dark:text-slate-400 leading-relaxed">
                   Install directly in Chrome or Edge to launch Rollin Cue Generator in its own
                   standalone window with Start Menu and Desktop shortcuts, plus full offline support.
                 </p>
 
                 {isInstalled ? (
-                  <div className="text-[12px] text-[#059669]">
+                  <div className="text-[12px] text-[#059669] dark:text-emerald-400">
                     Currently running as an installed standalone app.
                   </div>
                 ) : isInstallable ? (
@@ -178,7 +178,7 @@ export const PWAInstallButton: React.FC = () => {
                   </button>
                 ) : inIframe ? (
                   <div className="space-y-2">
-                    <div className="text-[12px] text-[#b45309]">
+                    <div className="text-[12px] text-[#b45309] dark:text-amber-400">
                       Browsers block web-app installation inside an embedded preview frame. Open
                       in a standalone browser tab to install:
                     </div>
@@ -193,32 +193,32 @@ export const PWAInstallButton: React.FC = () => {
                     </a>
                   </div>
                 ) : isIOS ? (
-                  <div className="text-[12px] text-[#141b26]">
+                  <div className="text-[12px] text-[#141b26] dark:text-slate-200">
                     In Safari, tap <strong>Share</strong> and choose{' '}
                     <strong>Add to Home Screen</strong>.
                   </div>
                 ) : (
-                  <div className="text-[12px] text-[#4b586e]">
-                    Click the <strong className="text-[#141b26]">Install</strong> icon in the
+                  <div className="text-[12px] text-[#4b586e] dark:text-slate-400">
+                    Click the <strong className="text-[#141b26] dark:text-slate-100">Install</strong> icon in the
                     right side of your Chrome/Edge address bar (or open browser menu{' '}
-                    <strong className="text-[#141b26]">Apps → Install this site as an app</strong>).
+                    <strong className="text-[#141b26] dark:text-slate-100">Apps → Install this site as an app</strong>).
                   </div>
                 )}
               </div>
 
               {/* Option 2: Place Windows .exe Installer Folder on Desktop */}
-              <div className="rounded border border-[#e2e8f0] bg-[#f8fafc] p-4 space-y-2.5">
-                <div className="flex items-center gap-2 font-semibold text-[#141b26]">
-                  <FolderOutput size={15} className="text-[#0891b2]" />
+              <div className="rounded border border-[#e2e8f0] dark:border-slate-700 bg-[#f8fafc] dark:bg-[#0d1522] p-4 space-y-2.5">
+                <div className="flex items-center gap-2 font-semibold text-[#141b26] dark:text-slate-100">
+                  <FolderOutput size={15} className="text-[#0891b2] dark:text-cyan-400" />
                   Place Windows .exe Installer Folder on Desktop
                 </div>
-                <p className="text-[12px] text-[#4b586e] leading-relaxed">
+                <p className="text-[12px] text-[#4b586e] dark:text-slate-400 leading-relaxed">
                   Saves the complete self-contained{' '}
-                  <strong className="text-[#141b26]">Rollin Cue Generator Installer</strong>{' '}
+                  <strong className="text-[#141b26] dark:text-slate-100">Rollin Cue Generator Installer</strong>{' '}
                   folder (with Electron + NSIS setup builder and pre-built app) straight onto your
                   Windows Desktop. Open it and double-click{' '}
-                  <strong className="text-[#141b26]">build-installer.bat</strong> to create{' '}
-                  <span className="font-mono-num text-[#141b26]">
+                  <strong className="text-[#141b26] dark:text-slate-100">build-installer.bat</strong> to create{' '}
+                  <span className="font-mono-num text-[#141b26] dark:text-slate-100">
                     Rollin Cue Generator Setup {APP_VERSION}.exe
                   </span>
                   .
@@ -230,7 +230,7 @@ export const PWAInstallButton: React.FC = () => {
                       type="button"
                       disabled={Boolean(busyMsg)}
                       onClick={handlePlaceOnDesktop}
-                      className="inline-flex items-center gap-1.5 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:bg-[#cbd5e1] disabled:text-[#64748b] px-3.5 py-1.5 text-[12px] font-semibold text-white cursor-pointer"
+                      className="inline-flex items-center gap-1.5 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:bg-[#cbd5e1] dark:disabled:bg-slate-700 disabled:text-[#64748b] dark:disabled:text-slate-400 px-3.5 py-1.5 text-[12px] font-semibold text-white cursor-pointer"
                     >
                       <FolderOutput size={13} />
                       Place Folder on Desktop...
@@ -242,7 +242,7 @@ export const PWAInstallButton: React.FC = () => {
                     onClick={handleDownloadZip}
                     className={`inline-flex items-center gap-1.5 rounded px-3.5 py-1.5 text-[12px] font-semibold cursor-pointer ${
                       supportsDirPicker
-                        ? 'bg-[#ffffff] hover:bg-[#eef2f7] text-[#141b26] border border-[#cbd5e1]'
+                        ? 'bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 text-[#141b26] dark:text-slate-100 border border-[#cbd5e1] dark:border-slate-600'
                         : 'bg-[#0891b2] hover:bg-[#0e7490] text-white'
                     }`}
                   >
@@ -252,15 +252,15 @@ export const PWAInstallButton: React.FC = () => {
                 </div>
 
                 {busyMsg && (
-                  <div className="text-[12px] text-[#0891b2] font-mono-num">{busyMsg}</div>
+                  <div className="text-[12px] text-[#0891b2] dark:text-cyan-400 font-mono-num">{busyMsg}</div>
                 )}
                 {doneMsg && (
-                  <div className="rounded bg-[#ecfdf5] border border-[#a7f3d0] px-3 py-2 text-[12px] text-[#065f46]">
+                  <div className="rounded bg-[#ecfdf5] dark:bg-emerald-950/60 border border-[#a7f3d0] dark:border-emerald-800 px-3 py-2 text-[12px] text-[#065f46] dark:text-emerald-300">
                     {doneMsg}
                   </div>
                 )}
                 {errMsg && (
-                  <div className="rounded bg-[#fffbeb] border border-[#fde68a] px-3 py-2 text-[12px] text-[#92400e]">
+                  <div className="rounded bg-[#fffbeb] dark:bg-amber-950/60 border border-[#fde68a] dark:border-amber-800 px-3 py-2 text-[12px] text-[#92400e] dark:text-amber-300">
                     {errMsg}
                   </div>
                 )}
@@ -279,7 +279,7 @@ export const OfflineIndicator: React.FC = () => {
   if (isOnline) return null;
 
   return (
-    <div className="fixed bottom-3 right-4 z-50 flex items-center gap-2 rounded bg-[#fffbeb] border border-[#f59e0b]/60 px-3 py-1.5 text-[12px] font-medium text-[#92400e] shadow-md">
+    <div className="fixed bottom-3 right-4 z-50 flex items-center gap-2 rounded bg-[#fffbeb] dark:bg-amber-950/90 border border-[#f59e0b]/60 dark:border-amber-700 px-3 py-1.5 text-[12px] font-medium text-[#92400e] dark:text-amber-200 shadow-md">
       <WifiOff size={13} />
       Offline Mode — Running from cached local assets
     </div>

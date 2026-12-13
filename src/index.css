@@ -16,6 +16,21 @@
     --rcg-border: #d6deea;
   }
 
+  .dark {
+    --rcg-bg: #0b111b;
+    --rcg-panel: #111827;
+    --rcg-field: #1e293b;
+    --rcg-text: #f1f5f9;
+    --rcg-muted: #94a3b8;
+    --rcg-accent: #22d3ee;
+    --rcg-accent-dark: #06b6d4;
+    --rcg-accent-text: #0b111b;
+    --rcg-select: #164e63;
+    --rcg-stripe: #0f172a;
+    --rcg-border: #334155;
+    color-scheme: dark;
+  }
+
   html,
   body,
   #root {
@@ -24,6 +39,7 @@
     background-color: var(--rcg-bg);
     color: var(--rcg-text);
     font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    transition: background-color 150ms ease, color 150ms ease;
   }
 }
 
@@ -32,7 +48,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Custom light scrollbars matching the Rollin Cue Generator light studio theme */
+/* Custom scrollbars matching the Rollin Cue Generator light & booth dark themes */
 ::-webkit-scrollbar {
   width: 9px;
   height: 9px;
@@ -42,14 +58,27 @@
   background: #edf1f7;
 }
 
+.dark ::-webkit-scrollbar-track {
+  background: #0f172a;
+}
+
 ::-webkit-scrollbar-thumb {
   background: #cbd5e1;
   border-radius: 4px;
   border: 2px solid #edf1f7;
 }
 
+.dark ::-webkit-scrollbar-thumb {
+  background: #334155;
+  border-color: #0f172a;
+}
+
 ::-webkit-scrollbar-thumb:hover {
   background: #0891b2;
+}
+
+.dark ::-webkit-scrollbar-thumb:hover {
+  background: #22d3ee;
 }
 
 /* Range slider */
@@ -61,6 +90,10 @@ input[type="range"].rcg-slider {
   border-radius: 3px;
   outline: none;
   cursor: pointer;
+}
+
+.dark input[type="range"].rcg-slider {
+  background: linear-gradient(90deg, #1e293b 0%, #334155 100%);
 }
 
 input[type="range"].rcg-slider::-webkit-slider-thumb {
@@ -76,9 +109,18 @@ input[type="range"].rcg-slider::-webkit-slider-thumb {
   transition: transform 0.15s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
+.dark input[type="range"].rcg-slider::-webkit-slider-thumb {
+  background: #22d3ee;
+  border-color: #0b111b;
+}
+
 input[type="range"].rcg-slider::-webkit-slider-thumb:hover {
   transform: scale(1.18);
   background: #0e7490;
+}
+
+.dark input[type="range"].rcg-slider::-webkit-slider-thumb:hover {
+  background: #67e8f9;
 }
 
 input[type="range"].rcg-slider::-moz-range-thumb {
@@ -103,6 +145,11 @@ input[type="range"].rcg-crossfader {
   cursor: ew-resize;
 }
 
+.dark input[type="range"].rcg-crossfader {
+  background: linear-gradient(90deg, #164e63 0%, #1e293b 50%, #064e3b 100%);
+  border-color: #334155;
+}
+
 input[type="range"].rcg-crossfader::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
@@ -113,6 +160,11 @@ input[type="range"].rcg-crossfader::-webkit-slider-thumb {
   border: 2px solid #ffffff;
   box-shadow: 0 1px 4px rgba(15, 23, 42, 0.35);
   cursor: ew-resize;
+}
+
+.dark input[type="range"].rcg-crossfader::-webkit-slider-thumb {
+  background: #f1f5f9;
+  border-color: #0b111b;
 }
 
 input[type="range"].rcg-crossfader::-moz-range-thumb {
@@ -132,5 +184,12 @@ input:focus-visible,
 textarea:focus-visible {
   outline: 2px solid #0891b2;
   outline-offset: 1px;
+}
+
+.dark button:focus-visible,
+.dark select:focus-visible,
+.dark input:focus-visible,
+.dark textarea:focus-visible {
+  outline-color: #22d3ee;
 }
 

@@ -28,14 +28,21 @@ export function perBar(
   sr: number,
   origin: number,
   bar: number,
-  nBars: number
+  nBars: number,
+  barBoundariesSec?: number[]
 ): number[] {
   const out: number[] = [];
   if (!curve.length) return out;
   const perS = 1.0 / hop;
   for (let b = 0; b < nBars; b++) {
-    const lo = (origin + b * bar) / sr;
-    const hi = (origin + (b + 1) * bar) / sr;
+    const lo =
+      barBoundariesSec && b < barBoundariesSec.length
+        ? barBoundariesSec[b]
+        : (origin + b * bar) / sr;
+    const hi =
+      barBoundariesSec && b + 1 < barBoundariesSec.length
+        ? barBoundariesSec[b + 1]
+        : (origin + (b + 1) * bar) / sr;
     const i0 = Math.max(0, Math.floor(lo * perS));
     const i1 = Math.min(curve.length, Math.max(i0 + 1, Math.floor(hi * perS)));
     out.push(mean(curve.slice(i0, i1)));
@@ -168,12 +175,13 @@ export function analyseStructure(
   sr: number,
   origin: number,
   bar: number,
-  nBars: number
+  nBars: number,
+  barBoundariesSec?: number[]
 ): StructureAnalysis {
   const hop = bands.hop;
-  const full = normVec(perBar(bands.full, hop, sr, origin, bar, nBars));
-  let low = normVec(perBar(bands.low || [], hop, sr, origin, bar, nBars));
-  let high = normVec(perBar(bands.high || [], hop, sr, origin, bar, nBars));
+  const full = normVec(perBar(bands.full, hop, sr, origin, bar, nBars, barBoundariesSec));
+  let low = normVec(perBar(bands.low || [], hop, sr, origin, bar, nBars, barBoundariesSec));
+  let high = normVec(perBar(bands.high || [], hop, sr, origin, bar, nBars, barBoundariesSec));
   const haveBands = low.length > 0 && high.length > 0;
   if (!haveBands) {
     low = full;

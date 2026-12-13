@@ -175,7 +175,7 @@ export default defineConfig(() => {
             // Only update update.json to point at the .zip if a Windows .exe installer isn't already present here
             const hasExe = fs.existsSync(path.join(targetDir, exeName));
             const manifestPath = path.join(targetDir, 'update.json');
-            let existingNotes = `Rollin Cue Generator v${appVersion} — Added Rekordbox-style Collection Radar & Related Tracks transition matching, Dual Deck A/B audition player with equal-power crossfader, Serato-style pinned Favorite & color-coded playlists with Show in Playlists navigation, Traktor/VirtualDJ Dynamic Smartlists & natural-language library search, batch multi-playlist cueing, and UI/accessibility polish.`;
+            let existingNotes = `Rollin Cue Generator v2.0 (v${appVersion}) — Accurate Engine DJ beatgrid & overview waveform auditing (no Windows 48kHz audio-mixer false positives and true DB Before/After comparisons), persisted Auto-Loops writing, Beatgrid Lock protection across Playlist Creator, Fluid Beatgrid cue/mix-point snapping, keyboard 1–8 hot cue previewing, and full dark theme parity.`;
             let existingReleasePage =
               'https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases';
             if (fs.existsSync(manifestPath)) {

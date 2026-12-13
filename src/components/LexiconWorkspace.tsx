@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   ArrowDown,
   ArrowUp,
@@ -32,6 +33,14 @@ import {
   Wand2,
   Zap,
 } from 'lucide-react';
+import {
+  endRcgDrag,
+  hasExternalFiles,
+  moveIdsInOrder,
+  peekRcgDrag,
+  readRcgDrop,
+  startRcgDrag,
+} from '../core/dragDrop';
 import {
   EngineLibrary,
   PlaylistRow,
@@ -128,6 +137,8 @@ interface DexiconWorkspaceProps {
   onOpenFindLibrary: () => void;
   onBrowseDb: () => void;
   onImportAudioFiles: () => void;
+  onImportDroppedFiles?: (files: FileList) => void;
+  onSelectedIdsChange?: (ids: Set<number>) => void;
 }
 
 const ALL_EDITABLE_FIELDS: { key: EditableTagField; label: string }[] = [
@@ -173,6 +184,8 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
   onOpenFindLibrary,
   onBrowseDb,
   onImportAudioFiles,
+  onImportDroppedFiles,
+  onSelectedIdsChange,
 }) => {
   const [auditBucket, setAuditBucket] = useState<AuditBucket>(
     currentList !== null ? 'playlist' : 'all'
@@ -186,7 +199,16 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
   const [sortCol, setSortCol] = useState<SortColumn>('order');
   const [sortAsc, setSortAsc] = useState(true);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
+
+  useEffect(() => {
+    onSelectedIdsChange?.(selectedIds);
+  }, [selectedIds, onSelectedIdsChange]);
   const lastClickedRef = useRef<number | null>(null);
+  const tableScrollRef = useRef<HTMLDivElement | null>(null);
+  const [dndOver, setDndOver] = useState<{
+    kind: 'pl-into' | 'pl-before' | 'pl-root' | 'pl-fav' | 'track' | 'track-box';
+    id?: number;
+  } | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('tags');
 
   // Playlist creation / rename modal inline prompt state
@@ -442,6 +464,13 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
     playlistOrderMap,
     lib,
   ]);
+
+  const trackVirtualizer = useVirtualizer({
+    count: displayedTracks.length,
+    getScrollElement: () => tableScrollRef.current,
+    estimateSize: () => 34,
+    overscan: 15,
+  });
 
   const selectedTrackList = useMemo(
     () => rows.filter((t) => selectedIds.has(t.id)),
@@ -881,6 +910,70 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
     [playlists, favSet]
   );
 
+  const handleDropOnPlaylist = async (
+    e: React.DragEvent,
+    targetListId: number | null,
+    mode: 'into' | 'before' | 'root' | 'fav'
+  ) => {
+    setDndOver(null);
+    if (!lib) return;
+    const payload = readRcgDrop(e);
+    if (!payload) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (payload.kind === 'tracks') {
+      if (targetListId === null) return;
+      const { added, skipped, backup } = lib.addTracksToPlaylist(
+        targetListId,
+        payload.trackIds,
+        true
+      );
+      const targetName = playlists.find((p) => p.id === targetListId)?.title || 'playlist';
+      onRefreshLibrary(currentList);
+      await onSaveToDisk(backup, { quiet: true });
+      onStatus(
+        `Added ${added} track(s) to "${targetName}"${skipped ? ` (${skipped} already present)` : ''} and saved to m.db.`
+      );
+      return;
+    }
+
+    if (payload.kind === 'playlist') {
+      if (mode === 'fav') {
+        if (!favSet.has(payload.playlistId)) {
+          onToggleFavoritePlaylist(payload.playlistId);
+        }
+        return;
+      }
+      if (mode === 'root') {
+        const res = lib.movePlaylist(payload.playlistId, null, null);
+        if (res.moved) {
+          onRefreshLibrary(currentList);
+          await onSaveToDisk(res.backup, { quiet: true });
+          onStatus('Moved playlist to Top Level and saved to m.db.');
+        }
+        return;
+      }
+      if (targetListId === null || targetListId === payload.playlistId) return;
+      const targetPl = playlists.find((p) => p.id === targetListId);
+      const newParent = mode === 'before' ? (targetPl?.parent ?? null) : targetListId;
+      const insertBefore = mode === 'before' ? targetListId : null;
+      const res = lib.movePlaylist(payload.playlistId, newParent, insertBefore);
+      if (res.moved) {
+        if (mode === 'into') {
+          setExpandedPl((prev) => new Set(prev).add(targetListId));
+        }
+        onRefreshLibrary(currentList);
+        await onSaveToDisk(res.backup, { quiet: true });
+        onStatus(
+          mode === 'before'
+            ? `Reordered playlist before "${targetPl?.title || 'target'}" and saved to m.db.`
+            : `Moved playlist inside "${targetPl?.title || 'folder'}" and saved to m.db.`
+        );
+      }
+    }
+  };
+
   const renderPlTree = (parentId: number | null, depth = 0): React.ReactNode => {
     const kids = playlistsByParent.get(parentId) || [];
     return kids.map((p) => {
@@ -891,10 +984,45 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
       const isTicked = plTicks.has(p.id);
       const isFav = favSet.has(p.id);
       const colorHex = playlistColors[String(p.id)] || '';
+      const isDropInto = dndOver?.kind === 'pl-into' && dndOver.id === p.id;
+      const isDropBefore = dndOver?.kind === 'pl-before' && dndOver.id === p.id;
 
       return (
         <React.Fragment key={p.id}>
           <div
+            draggable
+            onDragStart={(e) =>
+              startRcgDrag(e, { kind: 'playlist', playlistId: p.id, source: 'dexicon' }, p.title)
+            }
+            onDragEnd={() => {
+              endRcgDrag();
+              setDndOver(null);
+            }}
+            onDragOver={(e) => {
+              const peek = peekRcgDrag(e);
+              if (!peek) return;
+              if (peek.kind === 'playlist' && peek.playlistId === p.id) return;
+              e.preventDefault();
+              e.dataTransfer.dropEffect = peek.kind === 'tracks' ? 'copy' : 'move';
+              if (peek.kind === 'playlist') {
+                const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                const nearTop = e.clientY - rect.top < 6 || e.shiftKey;
+                const nextKind = nearTop ? 'pl-before' : 'pl-into';
+                if (dndOver?.kind !== nextKind || dndOver.id !== p.id) {
+                  setDndOver({ kind: nextKind, id: p.id });
+                }
+              } else if (dndOver?.kind !== 'pl-into' || dndOver.id !== p.id) {
+                setDndOver({ kind: 'pl-into', id: p.id });
+              }
+            }}
+            onDragLeave={() => {
+              if (dndOver?.id === p.id) setDndOver(null);
+            }}
+            onDrop={(e) => {
+              const mode =
+                dndOver?.kind === 'pl-before' && dndOver.id === p.id ? 'before' : 'into';
+              void handleDropOnPlaylist(e, p.id, mode);
+            }}
             onClick={(e) => {
               if (e.ctrlKey || e.metaKey) {
                 onTogglePlTick(p.id);
@@ -905,9 +1033,13 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               }
             }}
             className={`group flex items-center justify-between pr-2 py-1 text-[12.5px] cursor-pointer transition-colors ${
-              isActive
-                ? 'bg-[#e0f2fe] text-[#0c2432] font-semibold'
-                : 'hover:bg-[#f1f5f9] text-[#141b26]'
+              isDropBefore ? 'border-t-2 border-[#0891b2]' : ''
+            } ${
+              isDropInto
+                ? 'bg-[#bae6fd] dark:bg-cyan-900/60 ring-1 ring-inset ring-[#0891b2] text-[#0c2432] dark:text-cyan-100 font-semibold'
+                : isActive
+                ? 'bg-[#e0f2fe] dark:bg-cyan-950/60 text-[#0c2432] dark:text-cyan-100 font-semibold'
+                : 'hover:bg-[#f1f5f9] dark:hover:bg-slate-800/70 text-[#141b26] dark:text-slate-200'
             }`}
             style={{ paddingLeft: `${8 + depth * 14}px` }}
           >
@@ -924,7 +1056,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                       return next;
                     });
                   }}
-                  className="p-0.5 text-[#4b586e] hover:text-[#0891b2] cursor-pointer shrink-0"
+                  className="p-0.5 text-[#4b586e] dark:text-slate-400 hover:text-[#0891b2] dark:hover:text-cyan-400 cursor-pointer shrink-0"
                 >
                   {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                 </button>
@@ -933,20 +1065,20 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               )}
               {colorHex && (
                 <span
-                  className="w-2 h-2 rounded-full shrink-0 border border-black/10"
+                  className="w-2 h-2 rounded-full shrink-0 border border-black/10 dark:border-white/20"
                   style={{ backgroundColor: colorHex }}
                 />
               )}
               {hasKids ? (
                 isExpanded ? (
-                  <FolderOpen size={13} className="text-[#0891b2] shrink-0" />
+                  <FolderOpen size={13} className="text-[#0891b2] dark:text-cyan-400 shrink-0" />
                 ) : (
-                  <Folder size={13} className="text-[#d97706] shrink-0" />
+                  <Folder size={13} className="text-[#d97706] dark:text-amber-400 shrink-0" />
                 )
               ) : (
                 <ListMusic
                   size={13}
-                  className={isActive ? 'text-[#0891b2] shrink-0' : 'text-[#64748b] shrink-0'}
+                  className={isActive ? 'text-[#0891b2] dark:text-cyan-400 shrink-0' : 'text-[#64748b] dark:text-slate-400 shrink-0'}
                 />
               )}
               <span className="truncate">{p.title}</span>
@@ -962,12 +1094,12 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 className={`p-0.5 cursor-pointer transition-opacity ${
                   isFav
                     ? 'text-[#f59e0b] opacity-100'
-                    : 'text-[#cbd5e1] opacity-0 group-hover:opacity-100 hover:text-[#f59e0b]'
+                    : 'text-[#cbd5e1] dark:text-slate-600 opacity-0 group-hover:opacity-100 hover:text-[#f59e0b]'
                 }`}
               >
                 <Pin size={11} />
               </button>
-              <span className="font-mono-num text-[11px] text-[#4b586e]">
+              <span className="font-mono-num text-[11px] text-[#4b586e] dark:text-slate-400">
                 {p.count}
               </span>
               <button
@@ -979,8 +1111,8 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 title="Tick playlist for batch hot-cue generation"
                 className={`w-6 text-center font-mono-num text-[11px] cursor-pointer ${
                   isTicked
-                    ? 'text-[#0891b2] font-bold'
-                    : 'text-[#64748b]/60 hover:text-[#141b26]'
+                    ? 'text-[#0891b2] dark:text-cyan-400 font-bold'
+                    : 'text-[#64748b]/60 dark:text-slate-500 hover:text-[#141b26] dark:hover:text-slate-200'
                 }`}
               >
                 {isTicked ? '[x]' : '[ ]'}
@@ -996,15 +1128,15 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
   if (!lib) {
     return (
       <div className="flex-1 min-h-0 px-4 py-4 flex items-center justify-center">
-        <div className="max-w-lg w-full bg-[#ffffff] border border-[#d6deea] rounded-md p-6 text-center space-y-4 shadow-2xs">
-          <div className="w-10 h-10 mx-auto rounded-md bg-[#e0f2fe] border border-[#7dd3fc] flex items-center justify-center text-[#0891b2]">
+        <div className="max-w-lg w-full bg-[#ffffff] dark:bg-[#111927] border border-[#d6deea] dark:border-slate-700 rounded-md p-6 text-center space-y-4 shadow-2xs">
+          <div className="w-10 h-10 mx-auto rounded-md bg-[#e0f2fe] dark:bg-cyan-950 border border-[#7dd3fc] dark:border-cyan-800 flex items-center justify-center text-[#0891b2] dark:text-cyan-400">
             <ListMusic size={20} />
           </div>
           <div>
-            <h2 className="text-[16px] font-bold text-[#141b26]">
+            <h2 className="text-[16px] font-bold text-[#141b26] dark:text-slate-100">
               Dexicon Engine DJ Library Manager
             </h2>
-            <p className="text-[13px] text-[#4b586e] mt-1">
+            <p className="text-[13px] text-[#4b586e] dark:text-slate-400 mt-1">
               Connect your synced Engine DJ database (<span className="font-mono-num">m.db</span>) to edit track tags, star ratings, playlists, run batch Dexicon cleanup recipes, deduplicate tracks, and import/export Rekordbox XML.
             </p>
           </div>
@@ -1019,7 +1151,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
             <button
               type="button"
               onClick={onBrowseDb}
-              className="px-4 py-2 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] text-[13px] font-medium cursor-pointer whitespace-nowrap"
+              className="px-4 py-2 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 text-[13px] font-medium cursor-pointer whitespace-nowrap"
             >
               Browse m.db...
             </button>
@@ -1098,9 +1230,9 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
       {/* LEFT SIDEBAR: Engine DJ Playlists + Dexicon Smart Views */}
       <aside className="w-[245px] shrink-0 flex flex-col gap-2 h-full overflow-hidden">
         {/* Synced Playlists Box */}
-        <div className="flex-1 min-h-0 bg-[#ffffff] border border-[#d6deea] rounded-md flex flex-col overflow-hidden shadow-2xs">
-          <div className="px-2.5 py-2 bg-[#eef2f7] border-b border-[#d6deea] flex items-center justify-between gap-1 shrink-0">
-            <span className="text-[11px] font-semibold tracking-wider text-[#0891b2] uppercase whitespace-nowrap">
+        <div className="flex-1 min-h-0 bg-[#ffffff] dark:bg-[#111927] border border-[#d6deea] dark:border-slate-700 rounded-md flex flex-col overflow-hidden shadow-2xs">
+          <div className="px-2.5 py-2 bg-[#eef2f7] dark:bg-[#0d1522] border-b border-[#d6deea] dark:border-slate-700 flex items-center justify-between gap-1 shrink-0">
+            <span className="text-[11px] font-semibold tracking-wider text-[#0891b2] dark:text-cyan-400 uppercase whitespace-nowrap">
               Playlists ({playlists.length})
             </span>
             <div className="flex items-center gap-1">
@@ -1111,7 +1243,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                   setPlaylistInputVal('');
                   setPlaylistModal({ mode: 'create-pl', targetListId: null, initialValue: '' });
                 }}
-                className="p-1 rounded bg-[#ffffff] hover:bg-[#e0f2fe] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
+                className="p-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-200 cursor-pointer"
               >
                 <Plus size={12} />
               </button>
@@ -1126,7 +1258,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                     initialValue: '',
                   });
                 }}
-                className="p-1 rounded bg-[#ffffff] hover:bg-[#e0f2fe] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
+                className="p-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-200 cursor-pointer"
               >
                 <FolderPlus size={12} />
               </button>
@@ -1143,7 +1275,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                     initialValue: activePlaylist.title,
                   });
                 }}
-                className="p-1 rounded bg-[#ffffff] hover:bg-[#e0f2fe] border border-[#cbd5e1] text-[#141b26] disabled:opacity-40 cursor-pointer"
+                className="p-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-200 disabled:opacity-40 cursor-pointer"
               >
                 <Edit3 size={12} />
               </button>
@@ -1169,7 +1301,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                     trackCount,
                   });
                 }}
-                className="p-1 rounded bg-[#ffffff] hover:bg-[#fee2e2] border border-[#cbd5e1] text-[#b91c1c] disabled:opacity-40 cursor-pointer"
+                className="p-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#fee2e2] dark:hover:bg-red-950 border border-[#cbd5e1] dark:border-slate-600 text-[#b91c1c] dark:text-red-400 disabled:opacity-40 cursor-pointer"
               >
                 <Trash2 size={12} />
               </button>
@@ -1177,15 +1309,15 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 type="button"
                 title="Delete audio folder from PC and remove its tracks from Engine DJ (m.db)"
                 onClick={() => void onDeleteFolder()}
-                className="p-1 rounded bg-[#ffffff] hover:bg-[#fee2e2] border border-[#cbd5e1] text-[#b91c1c] cursor-pointer"
+                className="p-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#fee2e2] dark:hover:bg-red-950 border border-[#cbd5e1] dark:border-slate-600 text-[#b91c1c] dark:text-red-400 cursor-pointer"
               >
                 <FolderMinus size={12} />
               </button>
             </div>
           </div>
           {activePlaylist && (
-            <div className="px-2.5 py-1 bg-[#f8fafc] border-b border-[#e2e8f0] flex items-center justify-between gap-1 shrink-0 text-[11px]">
-              <span className="text-[#64748b] truncate">Color:</span>
+            <div className="px-2.5 py-1 bg-[#f8fafc] dark:bg-[#0d1522] border-b border-[#e2e8f0] dark:border-slate-700 flex items-center justify-between gap-1 shrink-0 text-[11px]">
+              <span className="text-[#64748b] dark:text-slate-400 truncate">Color:</span>
               <div className="flex items-center gap-1">
                 {PLAYLIST_COLOR_SWATCHES.map((sw) => {
                   const isCurrent = playlistColors[String(activePlaylist.id)] === sw.hex;
@@ -1198,7 +1330,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                         onSetPlaylistColor(activePlaylist.id, isCurrent ? null : sw.hex)
                       }
                       className={`w-3.5 h-3.5 rounded-full cursor-pointer border transition-transform hover:scale-110 ${
-                        isCurrent ? 'border-[#141b26] ring-1 ring-[#0891b2]' : 'border-black/15'
+                        isCurrent ? 'border-[#141b26] dark:border-white ring-1 ring-[#0891b2]' : 'border-black/15 dark:border-white/20'
                       }`}
                       style={{ backgroundColor: sw.hex }}
                     />
@@ -1208,7 +1340,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={() => onSetPlaylistColor(activePlaylist.id, null)}
-                    className="ml-0.5 text-[10px] text-[#64748b] hover:text-[#141b26] cursor-pointer"
+                    className="ml-0.5 text-[10px] text-[#64748b] dark:text-slate-400 hover:text-[#141b26] dark:hover:text-slate-200 cursor-pointer"
                     title="Clear playlist color"
                   >
                     Clear
@@ -1218,10 +1350,48 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
             </div>
           )}
 
-          <div className="flex-1 overflow-y-auto py-1">
+          <div
+            onDragOver={(e) => {
+              const peek = peekRcgDrag(e);
+              if (peek?.kind === 'playlist') {
+                e.preventDefault();
+                if (dndOver?.kind !== 'pl-root') setDndOver({ kind: 'pl-root' });
+              }
+            }}
+            onDragLeave={(e) => {
+              if (e.currentTarget === e.target && dndOver?.kind === 'pl-root') {
+                setDndOver(null);
+              }
+            }}
+            onDrop={(e) => {
+              const peek = peekRcgDrag(e);
+              if (peek?.kind === 'playlist') {
+                void handleDropOnPlaylist(e, null, 'root');
+              }
+            }}
+            className={`flex-1 overflow-y-auto py-1 transition-colors ${
+              dndOver?.kind === 'pl-root' ? 'ring-2 ring-inset ring-[#0891b2]/40 bg-[#f0f9ff]/40 dark:bg-cyan-950/30' : ''
+            }`}
+          >
             {favoritePlaylistRows.length > 0 && (
-              <div className="mb-1 border-b border-[#eef2f7] pb-1">
-                <div className="px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#b45309] flex items-center gap-1">
+              <div
+                onDragOver={(e) => {
+                  const peek = peekRcgDrag(e);
+                  if (peek?.kind === 'playlist') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (dndOver?.kind !== 'pl-fav') setDndOver({ kind: 'pl-fav' });
+                  }
+                }}
+                onDragLeave={() => {
+                  if (dndOver?.kind === 'pl-fav') setDndOver(null);
+                }}
+                onDrop={(e) => void handleDropOnPlaylist(e, null, 'fav')}
+                className={`mb-1 border-b border-[#eef2f7] dark:border-slate-800 pb-1 transition-colors ${
+                  dndOver?.kind === 'pl-fav' ? 'bg-[#fef3c7]/60 dark:bg-amber-950/40' : ''
+                }`}
+              >
+                <div className="px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#b45309] dark:text-amber-400 flex items-center gap-1">
                   <Pin size={10} />
                   Favorites
                 </div>
@@ -1232,6 +1402,26 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                   return (
                     <div
                       key={`fav-${fp.id}`}
+                      draggable
+                      onDragStart={(e) =>
+                        startRcgDrag(
+                          e,
+                          { kind: 'playlist', playlistId: fp.id, source: 'dexicon' },
+                          fp.title
+                        )
+                      }
+                      onDragEnd={() => {
+                        endRcgDrag();
+                        setDndOver(null);
+                      }}
+                      onDragOver={(e) => {
+                        const peek = peekRcgDrag(e);
+                        if (peek?.kind === 'tracks') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                        }
+                      }}
+                      onDrop={(e) => void handleDropOnPlaylist(e, fp.id, 'into')}
                       onClick={() => {
                         setActiveSmartlistId(null);
                         setAuditBucket('playlist');
@@ -1239,8 +1429,8 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                       }}
                       className={`flex items-center justify-between px-2.5 py-1 text-[12px] cursor-pointer transition-colors ${
                         isActive
-                          ? 'bg-[#e0f2fe] text-[#0c2432] font-semibold'
-                          : 'hover:bg-[#f1f5f9] text-[#141b26]'
+                          ? 'bg-[#e0f2fe] dark:bg-cyan-950/60 text-[#0c2432] dark:text-cyan-100 font-semibold'
+                          : 'hover:bg-[#f1f5f9] dark:hover:bg-slate-800/70 text-[#141b26] dark:text-slate-200'
                       }`}
                     >
                       <div className="flex items-center gap-1.5 min-w-0">
@@ -1252,7 +1442,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                         )}
                         <span className="truncate">{fp.title}</span>
                       </div>
-                      <span className="font-mono-num text-[11px] text-[#4b586e] shrink-0">
+                      <span className="font-mono-num text-[11px] text-[#4b586e] dark:text-slate-400 shrink-0">
                         {fp.count}
                       </span>
                     </div>
@@ -1262,7 +1452,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
             )}
 
             {playlists.length === 0 ? (
-              <div className="p-3 text-[12px] text-[#4b586e]">
+              <div className="p-3 text-[12px] text-[#4b586e] dark:text-slate-400">
                 No synced playlists yet. Click + above to create one.
               </div>
             ) : (
@@ -1270,19 +1460,19 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
             )}
           </div>
           {playlists.length > 0 && (
-            <div className="px-2 py-1.5 bg-[#f8fafc] border-t border-[#e2e8f0] flex items-center justify-between gap-1 shrink-0 text-[11.5px]">
+            <div className="px-2 py-1.5 bg-[#f8fafc] dark:bg-[#0d1522] border-t border-[#e2e8f0] dark:border-slate-700 flex items-center justify-between gap-1 shrink-0 text-[11.5px]">
               <div className="flex items-center gap-1">
                 <button
                   type="button"
                   onClick={() => onSetPlTicks(new Set())}
-                  className="px-1.5 py-0.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
+                  className="px-1.5 py-0.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-200 cursor-pointer"
                 >
                   None
                 </button>
                 <button
                   type="button"
                   onClick={() => onSetPlTicks(new Set(playlists.map((p) => p.id)))}
-                  className="px-1.5 py-0.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
+                  className="px-1.5 py-0.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-200 cursor-pointer"
                 >
                   All
                 </button>
@@ -1295,7 +1485,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 className={`px-2 py-0.5 rounded border font-medium flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50 whitespace-nowrap ${
                   plTicks.size > 0
                     ? 'bg-[#0891b2] hover:bg-[#0e7490] border-[#0891b2] text-white'
-                    : 'bg-[#ffffff] hover:bg-[#e0f2fe] border-[#cbd5e1] text-[#141b26]'
+                    : 'bg-[#ffffff] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-slate-700 border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-200'
                 }`}
               >
                 <Sparkles size={11} />
@@ -1306,14 +1496,14 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
         </div>
 
         {/* Traktor-Style Dynamic Smartlists */}
-        <div className="bg-[#ffffff] border border-[#d6deea] rounded-md overflow-hidden shrink-0 shadow-2xs">
-          <div className="px-2.5 py-1.5 bg-[#eef2f7] border-b border-[#d6deea] flex items-center justify-between">
-            <span className="text-[11px] font-semibold tracking-wider text-[#0891b2] uppercase flex items-center gap-1">
+        <div className="bg-[#ffffff] dark:bg-[#111927] border border-[#d6deea] dark:border-slate-700 rounded-md overflow-hidden shrink-0 shadow-2xs">
+          <div className="px-2.5 py-1.5 bg-[#eef2f7] dark:bg-[#0d1522] border-b border-[#d6deea] dark:border-slate-700 flex items-center justify-between">
+            <span className="text-[11px] font-semibold tracking-wider text-[#0891b2] dark:text-cyan-400 uppercase flex items-center gap-1">
               <Zap size={11} />
               Smartlists ({smartlists.length})
             </span>
           </div>
-          <div className="max-h-[118px] overflow-y-auto divide-y divide-[#eef2f7] text-[12px]">
+          <div className="max-h-[118px] overflow-y-auto divide-y divide-[#eef2f7] dark:divide-slate-800 text-[12px]">
             {smartlists.map((sl) => {
               const active = activeSmartlistId === sl.id;
               const cnt = smartlistCounts.get(sl.id) ?? 0;
@@ -1327,8 +1517,8 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                   title={`Rule: ${sl.query}`}
                   className={`group px-2.5 py-1 flex items-center justify-between cursor-pointer transition-colors ${
                     active
-                      ? 'bg-[#e0f2fe] text-[#0c2432] font-semibold'
-                      : 'hover:bg-[#f1f5f9] text-[#141b26]'
+                      ? 'bg-[#e0f2fe] dark:bg-cyan-950/60 text-[#0c2432] dark:text-cyan-100 font-semibold'
+                      : 'hover:bg-[#f1f5f9] dark:hover:bg-slate-800/70 text-[#141b26] dark:text-slate-200'
                   }`}
                 >
                   <span className="truncate">{sl.name}</span>
@@ -1342,12 +1532,12 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                           onDeleteSmartlist(sl.id);
                         }}
                         title="Delete custom Smartlist"
-                        className="opacity-0 group-hover:opacity-100 text-[#64748b] hover:text-[#dc2626] cursor-pointer"
+                        className="opacity-0 group-hover:opacity-100 text-[#64748b] dark:text-slate-400 hover:text-[#dc2626] dark:hover:text-red-400 cursor-pointer"
                       >
                         ✕
                       </button>
                     )}
-                    <span className="font-mono-num text-[11px] text-[#4b586e]">{cnt}</span>
+                    <span className="font-mono-num text-[11px] text-[#4b586e] dark:text-slate-400">{cnt}</span>
                   </div>
                 </div>
               );
@@ -1356,11 +1546,11 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
         </div>
 
         {/* Dexicon Audit & Collection Views */}
-        <div className="bg-[#ffffff] border border-[#d6deea] rounded-md overflow-hidden shrink-0 shadow-2xs">
-          <div className="px-2.5 py-1.5 bg-[#eef2f7] border-b border-[#d6deea] text-[11px] font-semibold tracking-wider text-[#4b586e] uppercase">
+        <div className="bg-[#ffffff] dark:bg-[#111927] border border-[#d6deea] dark:border-slate-700 rounded-md overflow-hidden shrink-0 shadow-2xs">
+          <div className="px-2.5 py-1.5 bg-[#eef2f7] dark:bg-[#0d1522] border-b border-[#d6deea] dark:border-slate-700 text-[11px] font-semibold tracking-wider text-[#4b586e] dark:text-slate-400 uppercase">
             Library Views & Audit
           </div>
-          <div className="divide-y divide-[#eef2f7] text-[12.5px]">
+          <div className="divide-y divide-[#eef2f7] dark:divide-slate-800 text-[12.5px]">
             {(
               [
                 ['all', `All Engine DJ Tracks`, rows.length],
@@ -1404,12 +1594,12 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                   }}
                   className={`w-full px-2.5 py-1 flex items-center justify-between text-left cursor-pointer transition-colors ${
                     active
-                      ? 'bg-[#e0f2fe] text-[#0c2432] font-semibold'
-                      : 'hover:bg-[#f1f5f9] text-[#141b26]'
+                      ? 'bg-[#e0f2fe] dark:bg-cyan-950/60 text-[#0c2432] dark:text-cyan-100 font-semibold'
+                      : 'hover:bg-[#f1f5f9] dark:hover:bg-slate-800/70 text-[#141b26] dark:text-slate-200'
                   }`}
                 >
                   <span className="truncate">{label}</span>
-                  <span className="font-mono-num text-[11px] text-[#4b586e] ml-2 shrink-0">
+                  <span className="font-mono-num text-[11px] text-[#4b586e] dark:text-slate-400 ml-2 shrink-0">
                     {count}
                   </span>
                 </button>
@@ -1422,30 +1612,30 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
       {/* CENTER: Track Management Grid + Dexicon Action Bar */}
       <section className="flex-1 min-w-0 flex flex-col gap-2 h-full overflow-hidden">
         {/* Search + Natural Language Query + Filter + Commit Bar */}
-        <div className="bg-[#ffffff] border border-[#d6deea] rounded-md px-3 py-2 flex flex-wrap items-center justify-between gap-2 shrink-0 shadow-2xs">
+        <div className="bg-[#ffffff] dark:bg-[#111927] border border-[#d6deea] dark:border-slate-700 rounded-md px-3 py-2 flex flex-wrap items-center justify-between gap-2 shrink-0 shadow-2xs">
           <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
             <div className="relative flex-1 min-w-[230px] max-w-[400px]">
               <Search
                 size={13}
-                className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[#64748b]"
+                className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[#64748b] dark:text-slate-400"
               />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder='Search or filter: "house 122-128 8A 4+ stars no cues"'
-                className="w-full pl-8 pr-2.5 py-1 rounded bg-[#f8fafc] border border-[#cbd5e1] text-[12.5px] text-[#141b26] focus:outline-none focus:border-[#0891b2]"
+                className="w-full pl-8 pr-2.5 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-600 text-[12.5px] text-[#141b26] dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-[#0891b2]"
               />
             </div>
 
-            <div className="flex items-center gap-1 text-[12px] text-[#4b586e] shrink-0">
+            <div className="flex items-center gap-1 text-[12px] text-[#4b586e] dark:text-slate-400 shrink-0">
               <span>BPM:</span>
               <input
                 type="number"
                 value={minBpmFilter}
                 onChange={(e) => setMinBpmFilter(e.target.value)}
                 placeholder="Min"
-                className="w-14 px-1.5 py-1 rounded bg-[#f8fafc] border border-[#cbd5e1] text-[12px] font-mono-num text-[#141b26]"
+                className="w-14 px-1.5 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-600 text-[12px] font-mono-num text-[#141b26] dark:text-slate-100"
               />
               <span>–</span>
               <input
@@ -1453,7 +1643,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 value={maxBpmFilter}
                 onChange={(e) => setMaxBpmFilter(e.target.value)}
                 placeholder="Max"
-                className="w-14 px-1.5 py-1 rounded bg-[#f8fafc] border border-[#cbd5e1] text-[12px] font-mono-num text-[#141b26]"
+                className="w-14 px-1.5 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-600 text-[12px] font-mono-num text-[#141b26] dark:text-slate-100"
               />
             </div>
 
@@ -1469,21 +1659,21 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                   setSmartlistModalName(parts.join(' ').slice(0, 28) || 'Custom Smartlist');
                 }}
                 title="Save current natural-language & BPM filter as a dynamic Smartlist"
-                className="px-2 py-1 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] border border-[#7dd3fc] text-[#0c4a6e] text-[11.5px] font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                className="px-2 py-1 rounded bg-[#e0f2fe] dark:bg-cyan-950 hover:bg-[#bae6fd] dark:hover:bg-cyan-900 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-200 text-[11.5px] font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
               >
                 <Zap size={11} />
                 Save Smartlist
               </button>
             )}
 
-            <span className="text-[12px] text-[#4b586e] font-mono-num whitespace-nowrap">
+            <span className="text-[12px] text-[#4b586e] dark:text-slate-400 font-mono-num whitespace-nowrap">
               {activeSmartlist ? `${activeSmartlist.name}: ` : ''}
               {displayedTracks.length} track(s)
               {selectedIds.size > 0 ? ` · ${selectedIds.size} selected` : ''}
             </span>
 
             {parsedQuery.tokensSummary.length > 0 && (
-              <span className="text-[11px] font-mono-num text-[#0891b2] truncate max-w-[260px]">
+              <span className="text-[11px] font-mono-num text-[#0891b2] dark:text-cyan-400 truncate max-w-[260px]">
                 [{parsedQuery.tokensSummary.join(' · ')}]
               </span>
             )}
@@ -1493,9 +1683,9 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
             <button
               type="button"
               onClick={onImportAudioFiles}
-              className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] text-[12px] font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+              className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 text-[12px] font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
             >
-              <Plus size={13} className="text-[#0891b2]" />
+              <Plus size={13} className="text-[#0891b2] dark:text-cyan-400" />
               Add tracks...
             </button>
             {lib.backups.length > 0 && (
@@ -1503,7 +1693,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 type="button"
                 onClick={handleRestoreLatestBackup}
                 title={`Undo back to ${lib.backups[0].filename}`}
-                className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] text-[12px] flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 text-[12px] flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
               >
                 <RotateCcw size={12} />
                 Undo
@@ -1525,159 +1715,270 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
         </div>
 
         {/* High-Density Dexicon Data Grid */}
-        <div className="flex-1 min-h-0 bg-[#ffffff] border border-[#d6deea] rounded-md flex flex-col overflow-hidden shadow-2xs">
+        <div className="flex-1 min-h-0 bg-[#ffffff] dark:bg-[#111927] border border-[#d6deea] dark:border-slate-700 rounded-md flex flex-col overflow-hidden shadow-2xs">
           <div className="overflow-x-auto flex-1 flex flex-col min-h-0">
             <div className="min-w-[980px] flex-1 flex flex-col min-h-0">
               {/* Header */}
-              <div className="grid grid-cols-[44px_34px_1.5fr_1.15fr_1fr_92px_62px_50px_92px_54px_46px_52px_95px] bg-[#eef2f7] text-[#4b586e] text-[11.5px] font-semibold border-b border-[#d6deea] px-2 py-1.5 shrink-0 select-none">
-                <button type="button" onClick={() => handleSort('id')} className="text-left cursor-pointer hover:text-[#141b26]">
+              <div className="grid grid-cols-[44px_34px_1.5fr_1.15fr_1fr_92px_62px_50px_92px_54px_46px_52px_95px] bg-[#eef2f7] dark:bg-[#0d1522] text-[#4b586e] dark:text-slate-400 text-[11.5px] font-semibold border-b border-[#d6deea] dark:border-slate-700 px-2 py-1.5 shrink-0 select-none">
+                <button type="button" onClick={() => handleSort('id')} className="text-left cursor-pointer hover:text-[#141b26] dark:hover:text-slate-100">
                   ID{sortIndicator('id')}
                 </button>
                 <div className="text-center">Play</div>
-                <button type="button" onClick={() => handleSort('title')} className="text-left cursor-pointer hover:text-[#141b26]">
+                <button type="button" onClick={() => handleSort('title')} className="text-left cursor-pointer hover:text-[#141b26] dark:hover:text-slate-100">
                   Title{sortIndicator('title')}
                 </button>
-                <button type="button" onClick={() => handleSort('artist')} className="text-left cursor-pointer hover:text-[#141b26]">
+                <button type="button" onClick={() => handleSort('artist')} className="text-left cursor-pointer hover:text-[#141b26] dark:hover:text-slate-100">
                   Artist{sortIndicator('artist')}
                 </button>
-                <button type="button" onClick={() => handleSort('album')} className="text-left cursor-pointer hover:text-[#141b26]">
+                <button type="button" onClick={() => handleSort('album')} className="text-left cursor-pointer hover:text-[#141b26] dark:hover:text-slate-100">
                   Album{sortIndicator('album')}
                 </button>
-                <button type="button" onClick={() => handleSort('genre')} className="text-left cursor-pointer hover:text-[#141b26]">
+                <button type="button" onClick={() => handleSort('genre')} className="text-left cursor-pointer hover:text-[#141b26] dark:hover:text-slate-100">
                   Genre{sortIndicator('genre')}
                 </button>
-                <button type="button" onClick={() => handleSort('bpm')} className="text-right pr-2 cursor-pointer hover:text-[#141b26]">
+                <button type="button" onClick={() => handleSort('bpm')} className="text-right pr-2 cursor-pointer hover:text-[#141b26] dark:hover:text-slate-100">
                   BPM{sortIndicator('bpm')}
                 </button>
-                <button type="button" onClick={() => handleSort('key')} className="text-center cursor-pointer hover:text-[#141b26]">
+                <button type="button" onClick={() => handleSort('key')} className="text-center cursor-pointer hover:text-[#141b26] dark:hover:text-slate-100">
                   Key{sortIndicator('key')}
                 </button>
-                <button type="button" onClick={() => handleSort('rating')} className="text-center cursor-pointer hover:text-[#141b26]">
+                <button type="button" onClick={() => handleSort('rating')} className="text-center cursor-pointer hover:text-[#141b26] dark:hover:text-slate-100">
                   Rating{sortIndicator('rating')}
                 </button>
-                <button type="button" onClick={() => handleSort('length')} className="text-right pr-2 cursor-pointer hover:text-[#141b26]">
+                <button type="button" onClick={() => handleSort('length')} className="text-right pr-2 cursor-pointer hover:text-[#141b26] dark:hover:text-slate-100">
                   Time{sortIndicator('length')}
                 </button>
-                <button type="button" onClick={() => handleSort('cues')} className="text-center cursor-pointer hover:text-[#141b26]">
+                <button type="button" onClick={() => handleSort('cues')} className="text-center cursor-pointer hover:text-[#141b26] dark:hover:text-slate-100">
                   Cues{sortIndicator('cues')}
                 </button>
-                <button type="button" onClick={() => handleSort('year')} className="text-center cursor-pointer hover:text-[#141b26]">
+                <button type="button" onClick={() => handleSort('year')} className="text-center cursor-pointer hover:text-[#141b26] dark:hover:text-slate-100">
                   Year{sortIndicator('year')}
                 </button>
-                <button type="button" onClick={() => handleSort('label')} className="text-left pl-1 cursor-pointer hover:text-[#141b26]">
+                <button type="button" onClick={() => handleSort('label')} className="text-left pl-1 cursor-pointer hover:text-[#141b26] dark:hover:text-slate-100">
                   Label{sortIndicator('label')}
                 </button>
               </div>
 
               {/* Rows */}
-              <div className="flex-1 overflow-y-auto divide-y divide-[#e2e8f0]">
+              <div
+                ref={tableScrollRef}
+                onDragOver={(e) => {
+                  if (hasExternalFiles(e) && onImportDroppedFiles) {
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'copy';
+                    if (dndOver?.kind !== 'track-box') setDndOver({ kind: 'track-box' });
+                  }
+                }}
+                onDragLeave={(e) => {
+                  if (e.currentTarget === e.target && dndOver?.kind === 'track-box') {
+                    setDndOver(null);
+                  }
+                }}
+                onDrop={(e) => {
+                  setDndOver(null);
+                  if (hasExternalFiles(e) && onImportDroppedFiles) {
+                    e.preventDefault();
+                    onImportDroppedFiles(e.dataTransfer.files);
+                  }
+                }}
+                className={`flex-1 overflow-y-auto transition-colors ${
+                  dndOver?.kind === 'track-box' ? 'bg-[#e0f2fe]/40 dark:bg-cyan-950/35 ring-2 ring-inset ring-[#0891b2]' : ''
+                }`}
+              >
                 {displayedTracks.length === 0 ? (
-                  <div className="p-6 text-[13px] text-[#4b586e]">
+                  <div className="p-6 text-[13px] text-[#4b586e] dark:text-slate-400">
                     {auditBucket === 'duplicates'
                       ? 'No duplicate tracks detected in this library.'
-                      : 'No tracks match the current playlist / audit filter.'}
+                      : 'No tracks match the current playlist / audit filter (drop audio files here to import).'}
                   </div>
                 ) : (
-                  displayedTracks.map((t, idx) => {
-                    const isSel = selectedIds.has(t.id);
-                    const cueCnt = existingCueCount(lib.performanceData(t.id));
-                    const bpmTxt = t.bpmAnalyzed
-                      ? (Math.round(t.bpmAnalyzed * 10) / 10).toFixed(1)
-                      : '';
-                    const isPlaying = playingTrackId === t.id;
+                  <div
+                    style={{
+                      height: `${trackVirtualizer.getTotalSize()}px`,
+                      width: '100%',
+                      position: 'relative',
+                    }}
+                  >
+                    {trackVirtualizer.getVirtualItems().map((vRow) => {
+                      const idx = vRow.index;
+                      const t = displayedTracks[idx];
+                      const isSel = selectedIds.has(t.id);
+                      const cueCnt = existingCueCount(lib.performanceData(t.id));
+                      const bpmTxt = t.bpmAnalyzed
+                        ? (Math.round(t.bpmAnalyzed * 10) / 10).toFixed(1)
+                        : '';
+                      const isPlaying = playingTrackId === t.id;
+                      const canReorderHere =
+                        !activeSmartlist &&
+                        auditBucket === 'playlist' &&
+                        currentList !== null &&
+                        sortCol === 'order';
+                      const isTrackDrop =
+                        dndOver?.kind === 'track' && dndOver.id === t.id;
 
-                    return (
-                      <div
-                        key={t.id}
-                        onClick={(e) => handleRowSelect(t.id, idx, e)}
-                        onDoubleClick={() => onPlayTrack(t)}
-                        className={`grid grid-cols-[44px_34px_1.5fr_1.15fr_1fr_92px_62px_50px_92px_54px_46px_52px_95px] items-center px-2 py-1 text-[12.5px] cursor-pointer transition-colors ${
-                          isSel
-                            ? 'bg-[#e0f2fe] text-[#0c2432] font-medium'
-                            : idx % 2 === 1
-                            ? 'bg-[#f8fafc] hover:bg-[#f1f5f9] text-[#141b26]'
-                            : 'hover:bg-[#f1f5f9] text-[#141b26]'
-                        }`}
-                      >
-                        <div className="font-mono-num text-[11px] text-[#64748b]">
-                          {t.id}
-                        </div>
-                        <div className="flex justify-center">
-                          <button
-                            type="button"
-                            onClick={(e) => {
+                      return (
+                        <div
+                          key={t.id}
+                          draggable
+                          onDragStart={(e) => {
+                            const dragIds =
+                              selectedIds.has(t.id) && selectedIds.size > 1
+                                ? Array.from(selectedIds)
+                                : [t.id];
+                            startRcgDrag(
+                              e,
+                              {
+                                kind: 'tracks',
+                                trackIds: dragIds,
+                                sourcePlaylistId: currentList,
+                                source: 'dexicon',
+                              },
+                              dragIds.length > 1
+                                ? `${dragIds.length} tracks`
+                                : t.title || t.filename
+                            );
+                          }}
+                          onDragEnd={() => {
+                            endRcgDrag();
+                            setDndOver(null);
+                          }}
+                          onDragOver={(e) => {
+                            const peek = peekRcgDrag(e);
+                            if (peek?.kind === 'tracks' && canReorderHere) {
+                              e.preventDefault();
+                              e.dataTransfer.dropEffect = 'move';
+                              if (dndOver?.kind !== 'track' || dndOver.id !== t.id) {
+                                setDndOver({ kind: 'track', id: t.id });
+                              }
+                            }
+                          }}
+                          onDragLeave={() => {
+                            if (dndOver?.kind === 'track' && dndOver.id === t.id) {
+                              setDndOver(null);
+                            }
+                          }}
+                          onDrop={async (e) => {
+                            setDndOver(null);
+                            if (hasExternalFiles(e) && onImportDroppedFiles) {
+                              e.preventDefault();
                               e.stopPropagation();
-                              onPlayTrack(t);
-                            }}
-                            title="Play preview"
-                            className={`p-1 rounded cursor-pointer ${
-                              isPlaying
-                                ? 'bg-[#059669] text-white'
-                                : 'text-[#64748b] hover:text-[#0891b2] hover:bg-[#e0f2fe]'
-                            }`}
-                          >
-                            <Play size={11} />
-                          </button>
-                        </div>
-                        <div className="truncate pr-2 font-medium">
-                          {t.title || t.filename || 'Untitled'}
-                        </div>
-                        <div className="truncate pr-2 text-[#4b586e]">{t.artist}</div>
-                        <div className="truncate pr-2 text-[#64748b] text-[12px]">
-                          {t.album}
-                        </div>
-                        <div className="truncate pr-2 text-[#4b586e] text-[12px]">
-                          {t.genre}
-                        </div>
-                        <div className="text-right pr-2 font-mono-num text-[12px]">
-                          {bpmTxt}
-                        </div>
-                        <div className="text-center font-mono-num text-[12px] text-[#0891b2] font-semibold">
-                          {keyName(t.key)}
-                        </div>
-                        <div
-                          className="flex items-center justify-center gap-0.5"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          {[1, 2, 3, 4, 5].map((star) => (
-                            <button
-                              key={star}
-                              type="button"
-                              onClick={() => handleQuickStarClick(t, star)}
-                              title={`Rate ${star} star(s)`}
-                              className="cursor-pointer p-0 text-[#f59e0b]"
-                            >
-                              <Star
-                                size={11}
-                                fill={(t.rating || 0) >= star ? '#f59e0b' : 'none'}
-                                className={
-                                  (t.rating || 0) >= star
-                                    ? 'text-[#f59e0b]'
-                                    : 'text-[#cbd5e1] hover:text-[#f59e0b]'
-                                }
-                              />
-                            </button>
-                          ))}
-                        </div>
-                        <div className="text-right pr-2 font-mono-num text-[11.5px] text-[#4b586e]">
-                          {fmtTime((t.length || 0) * 1000)}
-                        </div>
-                        <div
-                          className={`text-center font-mono-num text-[12px] ${
-                            cueCnt > 0 ? 'text-[#059669] font-semibold' : 'text-[#94a3b8]'
+                              onImportDroppedFiles(e.dataTransfer.files);
+                              return;
+                            }
+                            const payload = readRcgDrop(e);
+                            if (!payload || payload.kind !== 'tracks' || !canReorderHere || currentList === null) {
+                              return;
+                            }
+                            e.preventDefault();
+                            e.stopPropagation();
+                            const currentOrder = lib.playlistTracks(currentList);
+                            const nextOrder = moveIdsInOrder(currentOrder, payload.trackIds, t.id);
+                            if (!nextOrder) return;
+                            const { backup } = lib.reorderPlaylistTracks(currentList, nextOrder);
+                            onRefreshLibrary(currentList);
+                            await onSaveToDisk(backup, { quiet: true });
+                            onStatus('Reordered tracks in playlist and saved to m.db.');
+                          }}
+                          onClick={(e) => handleRowSelect(t.id, idx, e)}
+                          onDoubleClick={() => onPlayTrack(t)}
+                          style={{
+                            position: 'absolute',
+                            top: 0,
+                            left: 0,
+                            width: '100%',
+                            height: `${vRow.size}px`,
+                            transform: `translateY(${vRow.start}px)`,
+                          }}
+                          className={`grid grid-cols-[44px_34px_1.5fr_1.15fr_1fr_92px_62px_50px_92px_54px_46px_52px_95px] items-center px-2 border-b border-[#e2e8f0] dark:border-slate-800 text-[12.5px] cursor-pointer transition-colors ${
+                            isTrackDrop ? 'border-t-2 border-t-[#0891b2]' : ''
+                          } ${
+                            isSel
+                              ? 'bg-[#e0f2fe] dark:bg-cyan-950/60 text-[#0c2432] dark:text-cyan-100 font-medium'
+                              : idx % 2 === 1
+                              ? 'bg-[#f8fafc] dark:bg-slate-900/40 hover:bg-[#f1f5f9] dark:hover:bg-slate-800/70 text-[#141b26] dark:text-slate-200'
+                              : 'hover:bg-[#f1f5f9] dark:hover:bg-slate-800/70 text-[#141b26] dark:text-slate-200'
                           }`}
                         >
-                          {cueCnt || '—'}
+                          <div className="font-mono-num text-[11px] text-[#64748b] dark:text-slate-500">
+                            {t.id}
+                          </div>
+                          <div className="flex justify-center">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onPlayTrack(t);
+                              }}
+                              title="Play preview"
+                              className={`p-1 rounded cursor-pointer ${
+                                isPlaying
+                                  ? 'bg-[#059669] text-white'
+                                  : 'text-[#64748b] dark:text-slate-400 hover:text-[#0891b2] dark:hover:text-cyan-400 hover:bg-[#e0f2fe] dark:hover:bg-slate-700'
+                              }`}
+                            >
+                              <Play size={11} />
+                            </button>
+                          </div>
+                          <div className="truncate pr-2 font-medium">
+                            {t.title || t.filename || 'Untitled'}
+                          </div>
+                          <div className="truncate pr-2 text-[#4b586e] dark:text-slate-300">{t.artist}</div>
+                          <div className="truncate pr-2 text-[#64748b] dark:text-slate-400 text-[12px]">
+                            {t.album}
+                          </div>
+                          <div className="truncate pr-2 text-[#4b586e] dark:text-slate-300 text-[12px]">
+                            {t.genre}
+                          </div>
+                          <div className="text-right pr-2 font-mono-num text-[12px]">
+                            {bpmTxt}
+                          </div>
+                          <div className="text-center font-mono-num text-[12px] text-[#0891b2] dark:text-cyan-400 font-semibold">
+                            {keyName(t.key)}
+                          </div>
+                          <div
+                            className="flex items-center justify-center gap-0.5"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {[1, 2, 3, 4, 5].map((star) => (
+                              <button
+                                key={star}
+                                type="button"
+                                onClick={() => handleQuickStarClick(t, star)}
+                                title={`Rate ${star} star(s)`}
+                                className="cursor-pointer p-0 text-[#f59e0b]"
+                              >
+                                <Star
+                                  size={11}
+                                  fill={(t.rating || 0) >= star ? '#f59e0b' : 'none'}
+                                  className={
+                                    (t.rating || 0) >= star
+                                      ? 'text-[#f59e0b]'
+                                      : 'text-[#cbd5e1] dark:text-slate-600 hover:text-[#f59e0b]'
+                                  }
+                                />
+                              </button>
+                            ))}
+                          </div>
+                          <div className="text-right pr-2 font-mono-num text-[11.5px] text-[#4b586e] dark:text-slate-400">
+                            {fmtTime((t.length || 0) * 1000)}
+                          </div>
+                          <div
+                            className={`text-center font-mono-num text-[12px] ${
+                              cueCnt > 0 ? 'text-[#059669] dark:text-emerald-400 font-semibold' : 'text-[#94a3b8] dark:text-slate-600'
+                            }`}
+                          >
+                            {cueCnt || '—'}
+                          </div>
+                          <div className="text-center font-mono-num text-[11.5px] text-[#4b586e] dark:text-slate-400">
+                            {t.year || ''}
+                          </div>
+                          <div className="truncate pl-1 text-[11.5px] text-[#64748b] dark:text-slate-400">
+                            {t.label}
+                          </div>
                         </div>
-                        <div className="text-center font-mono-num text-[11.5px] text-[#4b586e]">
-                          {t.year || ''}
-                        </div>
-                        <div className="truncate pl-1 text-[11.5px] text-[#64748b]">
-                          {t.label}
-                        </div>
-                      </div>
-                    );
-                  })
+                      );
+                    })}
+                  </div>
                 )}
               </div>
             </div>
@@ -1685,19 +1986,19 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
         </div>
 
         {/* Bottom Track Action Strip */}
-        <div className="bg-[#ffffff] border border-[#d6deea] rounded-md px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 shrink-0 text-[12px] shadow-2xs">
+        <div className="bg-[#ffffff] dark:bg-[#111927] border border-[#d6deea] dark:border-slate-700 rounded-md px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 shrink-0 text-[12px] shadow-2xs">
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               onClick={() => setSelectedIds(new Set(displayedTracks.map((t) => t.id)))}
-              className="px-2 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer whitespace-nowrap"
+              className="px-2 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-200 cursor-pointer whitespace-nowrap"
             >
               Select all
             </button>
             <button
               type="button"
               onClick={() => setSelectedIds(new Set())}
-              className="px-2 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer whitespace-nowrap"
+              className="px-2 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-200 cursor-pointer whitespace-nowrap"
             >
               Clear
             </button>
@@ -1709,7 +2010,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                   disabled={selectedIds.size !== 1}
                   onClick={() => handleMovePlaylistTrack(-1)}
                   title="Move selected track up in this playlist"
-                  className="px-2 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] disabled:opacity-40 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                  className="px-2 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-200 disabled:opacity-40 flex items-center gap-1 cursor-pointer whitespace-nowrap"
                 >
                   <ArrowUp size={12} />
                   Up
@@ -1719,7 +2020,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                   disabled={selectedIds.size !== 1}
                   onClick={() => handleMovePlaylistTrack(1)}
                   title="Move selected track down in this playlist"
-                  className="px-2 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] disabled:opacity-40 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                  className="px-2 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-200 disabled:opacity-40 flex items-center gap-1 cursor-pointer whitespace-nowrap"
                 >
                   <ArrowDown size={12} />
                   Down
@@ -1728,7 +2029,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                   type="button"
                   disabled={selectedIds.size === 0}
                   onClick={handleRemoveFromCurrentPlaylist}
-                  className="px-2 py-1 rounded bg-[#ffffff] hover:bg-[#fee2e2] border border-[#cbd5e1] text-[#b91c1c] disabled:opacity-40 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                  className="px-2 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#fee2e2] dark:hover:bg-red-950 border border-[#cbd5e1] dark:border-slate-600 text-[#b91c1c] dark:text-red-400 disabled:opacity-40 flex items-center gap-1 cursor-pointer whitespace-nowrap"
                 >
                   <ListMinus size={12} />
                   Remove from playlist
@@ -1743,7 +2044,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 <select
                   value={copyTargetListId}
                   onChange={(e) => setCopyTargetListId(e.target.value)}
-                  className="bg-[#f8fafc] border border-[#cbd5e1] rounded px-2 py-1 text-[12px] text-[#141b26] max-w-[160px]"
+                  className="bg-[#f8fafc] dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-600 rounded px-2 py-1 text-[12px] text-[#141b26] dark:text-slate-100 max-w-[160px]"
                 >
                   {playlists.map((p) => (
                     <option key={p.id} value={p.id}>
@@ -1755,7 +2056,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                   type="button"
                   disabled={selectedIds.size === 0 || !copyTargetListId}
                   onClick={handleAddSelectedToPlaylist}
-                  className="px-2.5 py-1 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] border border-[#7dd3fc] text-[#0c4a6e] font-medium disabled:opacity-40 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                  className="px-2.5 py-1 rounded bg-[#e0f2fe] dark:bg-cyan-950 hover:bg-[#bae6fd] dark:hover:bg-cyan-900 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-200 font-medium disabled:opacity-40 flex items-center gap-1 cursor-pointer whitespace-nowrap"
                 >
                   <CopyPlus size={12} />
                   Add to playlist
@@ -1770,7 +2071,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 void onDeleteTracks(Array.from(selectedIds), { deleteDiskFiles: false })
               }
               title="Remove selected track(s) from Engine DJ m.db (keeps audio files on disk)"
-              className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#fee2e2] border border-[#fca5a5] text-[#b91c1c] disabled:opacity-40 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#fee2e2] dark:hover:bg-red-950 border border-[#fca5a5] dark:border-red-800 text-[#b91c1c] dark:text-red-400 disabled:opacity-40 flex items-center gap-1 cursor-pointer whitespace-nowrap"
             >
               <Trash2 size={12} />
               Remove from m.db
@@ -1782,7 +2083,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 void onDeleteTracks(Array.from(selectedIds), { deleteDiskFiles: true })
               }
               title="Move selected audio files to Recycle Bin / delete from folder AND remove from Engine DJ m.db"
-              className="px-2.5 py-1 rounded bg-[#fee2e2] hover:bg-[#fecaca] border border-[#fca5a5] text-[#b91c1c] font-medium disabled:opacity-40 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              className="px-2.5 py-1 rounded bg-[#fee2e2] dark:bg-red-950/60 hover:bg-[#fecaca] dark:hover:bg-red-900/70 border border-[#fca5a5] dark:border-red-700 text-[#b91c1c] dark:text-red-300 font-medium disabled:opacity-40 flex items-center gap-1 cursor-pointer whitespace-nowrap"
             >
               <Trash2 size={12} />
               Delete Files + m.db
@@ -1792,8 +2093,8 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
       </section>
 
       {/* RIGHT INSPECTOR: Tag Editor | Dexicon Cleanup | Collection Radar | Interop & Sync */}
-      <aside className="w-[338px] shrink-0 bg-[#ffffff] border border-[#d6deea] rounded-md flex flex-col h-full overflow-hidden shadow-2xs">
-        <div className="grid grid-cols-4 bg-[#eef2f7] border-b border-[#d6deea] text-[11.5px] font-semibold shrink-0">
+      <aside className="w-[338px] shrink-0 bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 rounded-md flex flex-col h-full overflow-hidden shadow-2xs">
+        <div className="grid grid-cols-4 bg-[#eef2f7] dark:bg-slate-950 border-b border-[#d6deea] dark:border-slate-800 text-[11.5px] font-semibold shrink-0">
           {(
             [
               ['tags', 'Tags'],
@@ -1808,8 +2109,8 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               onClick={() => setInspectorTab(key)}
               className={`py-2 px-1 text-center border-b-2 cursor-pointer transition-colors whitespace-nowrap ${
                 inspectorTab === key
-                  ? 'bg-[#ffffff] border-[#0891b2] text-[#0c4a6e]'
-                  : 'border-transparent text-[#4b586e] hover:text-[#141b26]'
+                  ? 'bg-[#ffffff] dark:bg-slate-900 border-[#0891b2] dark:border-cyan-400 text-[#0c4a6e] dark:text-cyan-300'
+                  : 'border-transparent text-[#4b586e] dark:text-slate-400 hover:text-[#141b26] dark:hover:text-slate-100'
               }`}
             >
               {label}
@@ -1821,13 +2122,13 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
           {inspectorTab === 'tags' && (
             <>
               {selectedTrackList.length === 0 ? (
-                <div className="py-8 text-center text-[#4b586e] text-[12.5px]">
+                <div className="py-8 text-center text-[#4b586e] dark:text-slate-400 text-[12.5px]">
                   Select one or more tracks to view and edit Engine DJ metadata directly.
                 </div>
               ) : (
                 <>
-                  <div className="flex items-center justify-between border-b border-[#eef2f7] pb-2">
-                    <span className="font-semibold text-[#141b26]">
+                  <div className="flex items-center justify-between border-b border-[#eef2f7] dark:border-slate-800 pb-2">
+                    <span className="font-semibold text-[#141b26] dark:text-slate-100">
                       {selectedTrackList.length === 1
                         ? `Editing Track #${selectedTrackList[0].id}`
                         : `Batch Edit (${selectedTrackList.length} tracks)`}
@@ -1842,8 +2143,8 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                       }
                       className={`px-2 py-0.5 rounded text-[11px] border flex items-center gap-1 cursor-pointer ${
                         tagDraft.beatGridLocked
-                          ? 'bg-[#e0f2fe] border-[#7dd3fc] text-[#0c4a6e]'
-                          : 'bg-[#f8fafc] border-[#cbd5e1] text-[#4b586e]'
+                          ? 'bg-[#e0f2fe] dark:bg-cyan-950/60 border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-300'
+                          : 'bg-[#f8fafc] dark:bg-slate-800 border-[#cbd5e1] dark:border-slate-700 text-[#4b586e] dark:text-slate-400'
                       }`}
                     >
                       {tagDraft.beatGridLocked ? <Lock size={11} /> : <Unlock size={11} />}
@@ -1853,7 +2154,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
 
                   {/* Rating row */}
                   <div className="flex items-center justify-between">
-                    <span className="text-[#4b586e]">Rating:</span>
+                    <span className="text-[#4b586e] dark:text-slate-400">Rating:</span>
                     <div className="flex items-center gap-1">
                       {[1, 2, 3, 4, 5].map((star) => (
                         <button
@@ -1873,7 +2174,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                             className={
                               (tagDraft.rating || 0) >= star
                                 ? 'text-[#f59e0b]'
-                                : 'text-[#cbd5e1] hover:text-[#f59e0b]'
+                                : 'text-[#cbd5e1] dark:text-slate-600 hover:text-[#f59e0b]'
                             }
                           />
                         </button>
@@ -1895,7 +2196,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                       ] as const
                     ).map(([field, label]) => (
                       <div key={field} className="space-y-0.5">
-                        <label className="text-[11px] font-medium text-[#4b586e]">
+                        <label className="text-[11px] font-medium text-[#4b586e] dark:text-slate-400">
                           {label}
                         </label>
                         <input
@@ -1909,25 +2210,25 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                           onChange={(e) =>
                             setTagDraft((d) => ({ ...d, [field]: e.target.value }))
                           }
-                          className="w-full px-2 py-1 rounded bg-[#f8fafc] border border-[#cbd5e1] text-[12.5px] text-[#141b26] focus:outline-none focus:border-[#0891b2]"
+                          className="w-full px-2 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 text-[12.5px] text-[#141b26] dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#0891b2] dark:focus:border-cyan-400"
                         />
                       </div>
                     ))}
 
                     <div className="grid grid-cols-3 gap-2">
                       <div className="space-y-0.5">
-                        <label className="text-[11px] font-medium text-[#4b586e]">BPM</label>
+                        <label className="text-[11px] font-medium text-[#4b586e] dark:text-slate-400">BPM</label>
                         <input
                           type="text"
                           value={tagDraft.bpm}
                           onChange={(e) =>
                             setTagDraft((d) => ({ ...d, bpm: e.target.value }))
                           }
-                          className="w-full px-2 py-1 rounded bg-[#f8fafc] border border-[#cbd5e1] font-mono-num text-[12.5px] text-[#141b26]"
+                          className="w-full px-2 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 font-mono-num text-[12.5px] text-[#141b26] dark:text-slate-100"
                         />
                       </div>
                       <div className="space-y-0.5">
-                        <label className="text-[11px] font-medium text-[#4b586e]">
+                        <label className="text-[11px] font-medium text-[#4b586e] dark:text-slate-400">
                           Key (1A–12B)
                         </label>
                         <input
@@ -1938,7 +2239,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                             setTagDraft((d) => ({ ...d, keyStr: e.target.value }))
                           }
                           placeholder="e.g. 8A / Am"
-                          className="w-full px-2 py-1 rounded bg-[#f8fafc] border border-[#cbd5e1] font-mono-num text-[12.5px] text-[#141b26]"
+                          className="w-full px-2 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 font-mono-num text-[12.5px] text-[#141b26] dark:text-slate-100"
                         />
                         <datalist id="camelot-key-options">
                           {KEY_NAMES.map((k) => (
@@ -1947,21 +2248,21 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                         </datalist>
                       </div>
                       <div className="space-y-0.5">
-                        <label className="text-[11px] font-medium text-[#4b586e]">Year</label>
+                        <label className="text-[11px] font-medium text-[#4b586e] dark:text-slate-400">Year</label>
                         <input
                           type="text"
                           value={tagDraft.year}
                           onChange={(e) =>
                             setTagDraft((d) => ({ ...d, year: e.target.value }))
                           }
-                          className="w-full px-2 py-1 rounded bg-[#f8fafc] border border-[#cbd5e1] font-mono-num text-[12.5px] text-[#141b26]"
+                          className="w-full px-2 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 font-mono-num text-[12.5px] text-[#141b26] dark:text-slate-100"
                         />
                       </div>
                     </div>
 
                     {selectedTrackList.length === 1 && (
                       <div className="space-y-0.5 pt-1">
-                        <label className="text-[11px] font-medium text-[#4b586e]">
+                        <label className="text-[11px] font-medium text-[#4b586e] dark:text-slate-400">
                           Audio File Path in m.db (Relink)
                         </label>
                         <input
@@ -1970,7 +2271,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                           onChange={(e) =>
                             setTagDraft((d) => ({ ...d, path: e.target.value }))
                           }
-                          className="w-full px-2 py-1 rounded bg-[#f8fafc] border border-[#cbd5e1] font-mono-num text-[11px] text-[#4b586e]"
+                          className="w-full px-2 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 font-mono-num text-[11px] text-[#4b586e] dark:text-slate-300"
                         />
                       </div>
                     )}
@@ -1978,9 +2279,9 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
 
                   {singleSelected && (
                     <>
-                      <div className="p-2 rounded bg-[#f8fafc] border border-[#e2e8f0] space-y-1">
-                        <div className="flex items-center justify-between text-[11px] text-[#4b586e]">
-                          <span className="font-semibold text-[#141b26]">
+                      <div className="p-2 rounded bg-[#f8fafc] dark:bg-slate-800/70 border border-[#e2e8f0] dark:border-slate-700 space-y-1">
+                        <div className="flex items-center justify-between text-[11px] text-[#4b586e] dark:text-slate-400">
+                          <span className="font-semibold text-[#141b26] dark:text-slate-100">
                             Hot Cues ({singleCueCount})
                           </span>
                           <span className="font-mono-num">
@@ -1988,13 +2289,13 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                           </span>
                         </div>
                         {singleCues.length === 0 ? (
-                          <div className="text-[11px] text-[#64748b]">No hot cues saved.</div>
+                          <div className="text-[11px] text-[#64748b] dark:text-slate-500">No hot cues saved.</div>
                         ) : (
                           <div className="grid grid-cols-2 gap-1">
                             {singleCues.slice(0, 8).map((c, idx) => (
                               <span
                                 key={`${c.label}_${idx}`}
-                                className="px-1.5 py-0.5 rounded bg-[#ffffff] border border-[#cbd5e1] text-[10.5px] font-mono-num text-[#141b26] truncate"
+                                className="px-1.5 py-0.5 rounded bg-[#ffffff] dark:bg-slate-900 border border-[#cbd5e1] dark:border-slate-700 text-[10.5px] font-mono-num text-[#141b26] dark:text-slate-200 truncate"
                               >
                                 {c.label || `Cue ${idx + 1}`}
                               </span>
@@ -2004,9 +2305,9 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                       </div>
 
                       {/* Serato DJ Pro 4-style: Show in Playlists */}
-                      <div className="p-2 rounded bg-[#f8fafc] border border-[#e2e8f0] space-y-1">
+                      <div className="p-2 rounded bg-[#f8fafc] dark:bg-slate-800/70 border border-[#e2e8f0] dark:border-slate-700 space-y-1">
                         <div className="flex items-center justify-between text-[11px]">
-                          <span className="font-semibold text-[#141b26]">
+                          <span className="font-semibold text-[#141b26] dark:text-slate-100">
                             Show in Playlists ({(trackPlaylistsMap.get(singleSelected.id) || []).length})
                           </span>
                           {onStageDualDeck && (
@@ -2014,7 +2315,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                               <button
                                 type="button"
                                 onClick={() => onStageDualDeck('A', singleSelected)}
-                                className="px-1.5 py-0.5 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] text-[#0c4a6e] font-mono-num text-[10px] font-semibold cursor-pointer"
+                                className="px-1.5 py-0.5 rounded bg-[#e0f2fe] dark:bg-cyan-950/70 hover:bg-[#bae6fd] dark:hover:bg-cyan-900 text-[#0c4a6e] dark:text-cyan-300 font-mono-num text-[10px] font-semibold cursor-pointer"
                                 title="Load into Dual Deck A"
                               >
                                 Deck A
@@ -2022,7 +2323,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                               <button
                                 type="button"
                                 onClick={() => onStageDualDeck('B', singleSelected)}
-                                className="px-1.5 py-0.5 rounded bg-[#d1fae5] hover:bg-[#a7f3d0] text-[#065f46] font-mono-num text-[10px] font-semibold cursor-pointer"
+                                className="px-1.5 py-0.5 rounded bg-[#d1fae5] dark:bg-emerald-950/70 hover:bg-[#a7f3d0] dark:hover:bg-emerald-900 text-[#065f46] dark:text-emerald-300 font-mono-num text-[10px] font-semibold cursor-pointer"
                                 title="Load into Dual Deck B"
                               >
                                 Deck B
@@ -2031,7 +2332,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                           )}
                         </div>
                         {(trackPlaylistsMap.get(singleSelected.id) || []).length === 0 ? (
-                          <div className="text-[11px] text-[#64748b]">
+                          <div className="text-[11px] text-[#64748b] dark:text-slate-500">
                             Not in any Engine DJ playlist yet.
                           </div>
                         ) : (
@@ -2046,10 +2347,10 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                                   onSelectPlaylist(pl.id);
                                   setSelectedIds(new Set([singleSelected.id]));
                                 }}
-                                className="text-left px-2 py-0.5 rounded bg-[#ffffff] hover:bg-[#e0f2fe] border border-[#cbd5e1] text-[11.5px] text-[#141b26] flex items-center justify-between gap-2 cursor-pointer"
+                                className="text-left px-2 py-0.5 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 border border-[#cbd5e1] dark:border-slate-700 text-[11.5px] text-[#141b26] dark:text-slate-200 flex items-center justify-between gap-2 cursor-pointer"
                               >
                                 <span className="truncate">{pl.title}</span>
-                                <span className="font-mono-num text-[10.5px] text-[#64748b] shrink-0">
+                                <span className="font-mono-num text-[10.5px] text-[#64748b] dark:text-slate-400 shrink-0">
                                   Jump →
                                 </span>
                               </button>
@@ -2064,7 +2365,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                     <button
                       type="button"
                       onClick={() => void handleSaveTagInspector(false)}
-                      className="py-1.5 px-2.5 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] border border-[#7dd3fc] text-[#0c4a6e] font-semibold flex items-center justify-center gap-1 cursor-pointer"
+                      className="py-1.5 px-2.5 rounded bg-[#e0f2fe] dark:bg-cyan-950/70 hover:bg-[#bae6fd] dark:hover:bg-cyan-900 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-300 font-semibold flex items-center justify-center gap-1 cursor-pointer"
                     >
                       <Check size={13} />
                       Apply tags
@@ -2085,9 +2386,9 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
 
           {inspectorTab === 'cleanup' && (
             <>
-              <div className="text-[11.5px] text-[#4b586e] bg-[#f8fafc] border border-[#e2e8f0] rounded px-2.5 py-1.5">
+              <div className="text-[11.5px] text-[#4b586e] dark:text-slate-400 bg-[#f8fafc] dark:bg-slate-800/70 border border-[#e2e8f0] dark:border-slate-700 rounded px-2.5 py-1.5">
                 Scope:{' '}
-                <strong className="text-[#141b26]">
+                <strong className="text-[#141b26] dark:text-slate-100">
                   {selectedTrackList.length > 0
                     ? `${selectedTrackList.length} selected track(s)`
                     : `${displayedTracks.length} visible track(s)`}
@@ -2096,7 +2397,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
 
               {/* Dexicon Cleanup Recipes */}
               <div className="space-y-1.5">
-                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#0891b2]">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#0891b2] dark:text-cyan-400">
                   Dexicon Recipes
                 </div>
                 <div className="space-y-1">
@@ -2107,29 +2408,29 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                       onClick={() => handlePreviewRecipe(r.id)}
                       className={`w-full text-left px-2.5 py-1.5 rounded border text-[12px] cursor-pointer transition-colors ${
                         selectedRecipe === r.id
-                          ? 'bg-[#e0f2fe] border-[#7dd3fc] text-[#0c4a6e]'
-                          : 'bg-[#ffffff] hover:bg-[#f1f5f9] border-[#cbd5e1] text-[#141b26]'
+                          ? 'bg-[#e0f2fe] dark:bg-cyan-950/60 border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-200'
+                          : 'bg-[#ffffff] dark:bg-slate-800 hover:bg-[#f1f5f9] dark:hover:bg-slate-700 border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100'
                       }`}
                     >
                       <div className="font-medium flex items-center gap-1.5">
-                        <Wand2 size={12} className="text-[#0891b2] shrink-0" />
+                        <Wand2 size={12} className="text-[#0891b2] dark:text-cyan-400 shrink-0" />
                         <span>{r.label}</span>
                       </div>
-                      <div className="text-[11px] text-[#4b586e] mt-0.5">{r.description}</div>
+                      <div className="text-[11px] text-[#4b586e] dark:text-slate-400 mt-0.5">{r.description}</div>
                     </button>
                   ))}
                 </div>
               </div>
 
               {/* Find & Replace */}
-              <div className="border-t border-[#e2e8f0] pt-2.5 space-y-2">
-                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#0891b2]">
+              <div className="border-t border-[#e2e8f0] dark:border-slate-800 pt-2.5 space-y-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#0891b2] dark:text-cyan-400">
                   Find & Replace in Tags
                 </div>
                 <select
                   value={findField}
                   onChange={(e) => setFindField(e.target.value as 'all' | EditableTagField)}
-                  className="w-full px-2 py-1 rounded bg-[#f8fafc] border border-[#cbd5e1] text-[12px]"
+                  className="w-full px-2 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 text-[12px] text-[#141b26] dark:text-slate-100"
                 >
                   <option value="all">All Text Tag Fields</option>
                   {ALL_EDITABLE_FIELDS.map((f) => (
@@ -2144,17 +2445,17 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                     value={findText}
                     onChange={(e) => setFindText(e.target.value)}
                     placeholder="Find..."
-                    className="px-2 py-1 rounded bg-[#f8fafc] border border-[#cbd5e1] text-[12px]"
+                    className="px-2 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 text-[12px] text-[#141b26] dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500"
                   />
                   <input
                     type="text"
                     value={replaceText}
                     onChange={(e) => setReplaceText(e.target.value)}
                     placeholder="Replace with..."
-                    className="px-2 py-1 rounded bg-[#f8fafc] border border-[#cbd5e1] text-[12px]"
+                    className="px-2 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 text-[12px] text-[#141b26] dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500"
                   />
                 </div>
-                <div className="flex items-center justify-between text-[11.5px] text-[#4b586e]">
+                <div className="flex items-center justify-between text-[11.5px] text-[#4b586e] dark:text-slate-400">
                   <label className="flex items-center gap-1 cursor-pointer">
                     <input
                       type="checkbox"
@@ -2177,7 +2478,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                     type="button"
                     disabled={!findText}
                     onClick={handlePreviewFindReplace}
-                    className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#e0f2fe] border border-[#cbd5e1] text-[#0c4a6e] font-medium disabled:opacity-40 cursor-pointer"
+                    className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 border border-[#cbd5e1] dark:border-slate-700 text-[#0c4a6e] dark:text-cyan-300 font-medium disabled:opacity-40 cursor-pointer"
                   >
                     Preview
                   </button>
@@ -2185,8 +2486,8 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               </div>
 
               {/* Cue & Beatgrid Shift */}
-              <div className="border-t border-[#e2e8f0] pt-2.5 space-y-1.5">
-                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#0891b2]">
+              <div className="border-t border-[#e2e8f0] dark:border-slate-800 pt-2.5 space-y-1.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#0891b2] dark:text-cyan-400">
                   Shift Hot Cues & Beatgrid
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -2195,13 +2496,13 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                     step="10"
                     value={cueShiftMs}
                     onChange={(e) => setCueShiftMs(e.target.value)}
-                    className="w-24 px-2 py-1 rounded bg-[#f8fafc] border border-[#cbd5e1] font-mono-num text-[12px]"
+                    className="w-24 px-2 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 font-mono-num text-[12px] text-[#141b26] dark:text-slate-100"
                   />
-                  <span className="text-[11.5px] text-[#4b586e]">ms</span>
+                  <span className="text-[11.5px] text-[#4b586e] dark:text-slate-400">ms</span>
                   <button
                     type="button"
                     onClick={handleShiftCues}
-                    className="flex-1 py-1 px-2.5 rounded bg-[#ffffff] hover:bg-[#e0f2fe] border border-[#cbd5e1] text-[#141b26] font-medium cursor-pointer whitespace-nowrap"
+                    className="flex-1 py-1 px-2.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 font-medium cursor-pointer whitespace-nowrap"
                   >
                     Shift Cues
                   </button>
@@ -2210,41 +2511,41 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
 
               {/* Diff Preview Drawer */}
               {diffPreview && (
-                <div className="border border-[#0891b2]/50 bg-[#f8fafc] rounded p-2.5 space-y-2">
+                <div className="border border-[#0891b2]/50 dark:border-cyan-700 bg-[#f8fafc] dark:bg-slate-800/80 rounded p-2.5 space-y-2">
                   <div className="flex items-center justify-between text-[11.5px]">
-                    <span className="font-semibold text-[#0c4a6e] truncate">
+                    <span className="font-semibold text-[#0c4a6e] dark:text-cyan-300 truncate">
                       {diffPreview.sourceLabel}
                     </span>
                     <button
                       type="button"
                       onClick={() => setDiffPreview(null)}
-                      className="text-[#4b586e] hover:text-[#141b26] cursor-pointer"
+                      className="text-[#4b586e] dark:text-slate-400 hover:text-[#141b26] dark:hover:text-slate-100 cursor-pointer"
                     >
                       ✕
                     </button>
                   </div>
                   {diffPreview.items.length === 0 ? (
-                    <div className="text-[11.5px] text-[#4b586e]">
+                    <div className="text-[11.5px] text-[#4b586e] dark:text-slate-400">
                       No matching changes needed across scope tracks.
                     </div>
                   ) : (
                     <>
                       <div className="max-h-36 overflow-y-auto space-y-1 text-[11px]">
                         {diffPreview.items.slice(0, 25).map((it) => (
-                          <div key={it.trackId} className="bg-[#ffffff] border border-[#e2e8f0] rounded px-2 py-1">
+                          <div key={it.trackId} className="bg-[#ffffff] dark:bg-slate-900 border border-[#e2e8f0] dark:border-slate-700 rounded px-2 py-1">
                             {it.changes.map((c, idx) => (
                               <div key={idx} className="truncate">
-                                <span className="font-semibold uppercase text-[#4b586e] mr-1">
+                                <span className="font-semibold uppercase text-[#4b586e] dark:text-slate-400 mr-1">
                                   {c.field}:
                                 </span>
-                                <span className="line-through text-[#dc2626] mr-1">{c.before}</span>
-                                <span className="text-[#059669] font-medium">→ {c.after}</span>
+                                <span className="line-through text-[#dc2626] dark:text-red-400 mr-1">{c.before}</span>
+                                <span className="text-[#059669] dark:text-emerald-400 font-medium">→ {c.after}</span>
                               </div>
                             ))}
                           </div>
                         ))}
                         {diffPreview.items.length > 25 && (
-                          <div className="text-[#4b586e] text-center">
+                          <div className="text-[#4b586e] dark:text-slate-400 text-center">
                             ... and {diffPreview.items.length - 25} more track(s)
                           </div>
                         )}
@@ -2265,16 +2566,16 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
 
           {inspectorTab === 'radar' && (
             <div className="space-y-2.5">
-              <div className="flex items-center justify-between border-b border-[#eef2f7] pb-2">
-                <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[#0c4a6e]">
-                  <Compass size={14} className="text-[#0891b2]" />
+              <div className="flex items-center justify-between border-b border-[#eef2f7] dark:border-slate-800 pb-2">
+                <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[#0c4a6e] dark:text-cyan-300">
+                  <Compass size={14} className="text-[#0891b2] dark:text-cyan-400" />
                   Collection Radar (Related Tracks)
                 </div>
                 {singleSelected && onStageDualDeck && (
                   <button
                     type="button"
                     onClick={() => onStageDualDeck('A', singleSelected)}
-                    className="px-2 py-0.5 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] border border-[#7dd3fc] text-[#0c4a6e] text-[11px] font-semibold cursor-pointer"
+                    className="px-2 py-0.5 rounded bg-[#e0f2fe] dark:bg-cyan-950/70 hover:bg-[#bae6fd] dark:hover:bg-cyan-900 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-300 text-[11px] font-semibold cursor-pointer"
                   >
                     Lock Deck A
                   </button>
@@ -2282,16 +2583,16 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               </div>
 
               {!singleSelected ? (
-                <div className="py-8 text-center text-[#4b586e] text-[12.5px]">
+                <div className="py-8 text-center text-[#4b586e] dark:text-slate-400 text-[12.5px]">
                   Select a track in your library to scan compatible Camelot keys, tempo matches (±6.5% &amp; half/double-time), and shared genres.
                 </div>
               ) : (
                 <>
-                  <div className="p-2 rounded bg-[#f8fafc] border border-[#e2e8f0] text-[11.5px]">
-                    <div className="font-semibold text-[#141b26] truncate">
+                  <div className="p-2 rounded bg-[#f8fafc] dark:bg-slate-800/70 border border-[#e2e8f0] dark:border-slate-700 text-[11.5px]">
+                    <div className="font-semibold text-[#141b26] dark:text-slate-100 truncate">
                       Seed: {singleSelected.title || singleSelected.filename}
                     </div>
-                    <div className="font-mono-num text-[#4b586e] mt-0.5">
+                    <div className="font-mono-num text-[#4b586e] dark:text-slate-400 mt-0.5">
                       {singleSelected.bpmAnalyzed
                         ? `${singleSelected.bpmAnalyzed.toFixed(1)} BPM`
                         : 'No BPM'}
@@ -2301,7 +2602,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                   </div>
 
                   {relatedMatches.length === 0 ? (
-                    <div className="py-6 text-center text-[12px] text-[#64748b]">
+                    <div className="py-6 text-center text-[12px] text-[#64748b] dark:text-slate-500">
                       No close BPM/harmonic matches found within ±6.5% BPM. Analyze BPM &amp; Keys across more tracks first.
                     </div>
                   ) : (
@@ -2309,41 +2610,41 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                       {relatedMatches.map((m) => (
                         <div
                           key={m.track.id}
-                          className="p-2 rounded bg-[#ffffff] hover:bg-[#f8fafc] border border-[#d6deea] space-y-1 transition-colors"
+                          className="p-2 rounded bg-[#ffffff] dark:bg-slate-800/80 hover:bg-[#f8fafc] dark:hover:bg-slate-800 border border-[#d6deea] dark:border-slate-700 space-y-1 transition-colors"
                         >
                           <div className="flex items-start justify-between gap-2">
                             <div className="min-w-0">
-                              <div className="font-semibold text-[12px] text-[#141b26] truncate">
+                              <div className="font-semibold text-[12px] text-[#141b26] dark:text-slate-100 truncate">
                                 {m.track.title || m.track.filename}
                               </div>
-                              <div className="text-[11px] text-[#4b586e] truncate">
+                              <div className="text-[11px] text-[#4b586e] dark:text-slate-400 truncate">
                                 {m.track.artist || 'Unknown artist'}
                               </div>
                             </div>
                             <span
                               className={`font-mono-num text-[11px] font-bold shrink-0 ${
                                 m.score >= 80
-                                  ? 'text-[#059669]'
+                                  ? 'text-[#059669] dark:text-emerald-400'
                                   : m.score >= 60
-                                  ? 'text-[#0891b2]'
-                                  : 'text-[#4b586e]'
+                                  ? 'text-[#0891b2] dark:text-cyan-400'
+                                  : 'text-[#4b586e] dark:text-slate-400'
                               }`}
                             >
                               {m.score}%
                             </span>
                           </div>
 
-                          <div className="flex flex-wrap items-center gap-x-2 text-[10.5px] font-mono-num text-[#4b586e]">
+                          <div className="flex flex-wrap items-center gap-x-2 text-[10.5px] font-mono-num text-[#4b586e] dark:text-slate-400">
                             <span>
                               {m.track.bpmAnalyzed ? m.track.bpmAnalyzed.toFixed(1) : '—'} BPM
                             </span>
                             {keyName(m.track.key) && (
-                              <span className="text-[#0891b2] font-semibold">
+                              <span className="text-[#0891b2] dark:text-cyan-400 font-semibold">
                                 {keyName(m.track.key)}
                               </span>
                             )}
                             {m.keyMatchLabel && (
-                              <span className="text-[#059669]">{m.keyMatchLabel}</span>
+                              <span className="text-[#059669] dark:text-emerald-400">{m.keyMatchLabel}</span>
                             )}
                             {m.bpmDeltaPct !== null && (
                               <span>
@@ -2357,7 +2658,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                             <button
                               type="button"
                               onClick={() => onPlayTrack(m.track)}
-                              className="px-2 py-0.5 rounded bg-[#f8fafc] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[10.5px] text-[#141b26] flex items-center gap-1 cursor-pointer"
+                              className="px-2 py-0.5 rounded bg-[#f8fafc] dark:bg-slate-900 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[10.5px] text-[#141b26] dark:text-slate-200 flex items-center gap-1 cursor-pointer"
                             >
                               <Play size={10} />
                               Play
@@ -2366,7 +2667,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                               <button
                                 type="button"
                                 onClick={() => onStageDualDeck('B', m.track)}
-                                className="px-2 py-0.5 rounded bg-[#d1fae5] hover:bg-[#a7f3d0] border border-[#6ee7b7] text-[10.5px] font-semibold text-[#065f46] flex items-center gap-1 cursor-pointer"
+                                className="px-2 py-0.5 rounded bg-[#d1fae5] dark:bg-emerald-950/70 hover:bg-[#a7f3d0] dark:hover:bg-emerald-900 border border-[#6ee7b7] dark:border-emerald-700 text-[10.5px] font-semibold text-[#065f46] dark:text-emerald-300 flex items-center gap-1 cursor-pointer"
                                 title="Stage in Dual Deck B to audition transition"
                               >
                                 <Disc3 size={10} />
@@ -2389,7 +2690,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                                       : `"${m.track.title}" is already in this playlist.`
                                   );
                                 }}
-                                className="ml-auto px-2 py-0.5 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] border border-[#7dd3fc] text-[10.5px] font-medium text-[#0c4a6e] cursor-pointer"
+                                className="ml-auto px-2 py-0.5 rounded bg-[#e0f2fe] dark:bg-cyan-950/70 hover:bg-[#bae6fd] dark:hover:bg-cyan-900 border border-[#7dd3fc] dark:border-cyan-700 text-[10.5px] font-medium text-[#0c4a6e] dark:text-cyan-300 cursor-pointer"
                               >
                                 + Playlist
                               </button>
@@ -2407,11 +2708,11 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
           {inspectorTab === 'sync' && (
             <div className="space-y-3">
               {/* Direct Engine DJ Sync */}
-              <div className="p-2.5 rounded bg-[#f8fafc] border border-[#e2e8f0] space-y-2">
-                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#0891b2]">
+              <div className="p-2.5 rounded bg-[#f8fafc] dark:bg-slate-800/70 border border-[#e2e8f0] dark:border-slate-700 space-y-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#0891b2] dark:text-cyan-400">
                   Engine DJ Database Sync
                 </div>
-                <p className="text-[11.5px] text-[#4b586e]">
+                <p className="text-[11.5px] text-[#4b586e] dark:text-slate-400">
                   Commits all edited tags, ratings, playlists, track order, and cue shifts straight to <span className="font-mono-num">m.db</span> (auto-creates a <span className="font-mono-num">.bak</span> snapshot first).
                 </p>
                 <button
@@ -2425,15 +2726,15 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 <button
                   type="button"
                   onClick={handleDeduplicateLibrary}
-                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#eef2f7] dark:hover:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 font-medium flex items-center justify-center gap-1.5 cursor-pointer"
                 >
-                  <Sparkles size={13} className="text-[#0891b2]" />
+                  <Sparkles size={13} className="text-[#0891b2] dark:text-cyan-400" />
                   Find & Clean Library Duplicates ({duplicateGroups.length})
                 </button>
                 <button
                   type="button"
                   onClick={() => void onDeleteFolder()}
-                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] hover:bg-[#fee2e2] border border-[#fca5a5] text-[#b91c1c] font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#fee2e2] dark:hover:bg-red-950/60 border border-[#fca5a5] dark:border-red-800 text-[#b91c1c] dark:text-red-400 font-medium flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <FolderMinus size={13} />
                   Delete Folder from PC & m.db...
@@ -2441,8 +2742,8 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               </div>
 
               {/* Rekordbox XML Interop */}
-              <div className="p-2.5 rounded bg-[#f8fafc] border border-[#e2e8f0] space-y-2">
-                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#0891b2]">
+              <div className="p-2.5 rounded bg-[#f8fafc] dark:bg-slate-800/70 border border-[#e2e8f0] dark:border-slate-700 space-y-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#0891b2] dark:text-cyan-400">
                   Rekordbox / Dexicon XML
                 </div>
                 <button
@@ -2452,24 +2753,24 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                     triggerTextDownload('engine-dj-rekordbox.xml', xml, 'application/xml;charset=utf-8');
                     onStatus(`Exported Rekordbox XML (${rows.length} tracks, ${playlists.length} playlists).`);
                   }}
-                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] hover:bg-[#e0f2fe] border border-[#cbd5e1] text-[#141b26] font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 font-medium flex items-center justify-center gap-1.5 cursor-pointer"
                 >
-                  <Download size={13} className="text-[#0891b2]" />
+                  <Download size={13} className="text-[#0891b2] dark:text-cyan-400" />
                   Export Rekordbox XML...
                 </button>
                 <button
                   type="button"
                   onClick={() => xmlImportRef.current?.click()}
-                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] hover:bg-[#e0f2fe] border border-[#cbd5e1] text-[#141b26] font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 font-medium flex items-center justify-center gap-1.5 cursor-pointer"
                 >
-                  <Upload size={13} className="text-[#0891b2]" />
+                  <Upload size={13} className="text-[#0891b2] dark:text-cyan-400" />
                   Import Rekordbox XML...
                 </button>
               </div>
 
               {/* Dexicon JSON / M3U8 / CSV */}
-              <div className="p-2.5 rounded bg-[#f8fafc] border border-[#e2e8f0] space-y-1.5">
-                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#4b586e]">
+              <div className="p-2.5 rounded bg-[#f8fafc] dark:bg-slate-800/70 border border-[#e2e8f0] dark:border-slate-700 space-y-1.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#4b586e] dark:text-slate-400">
                   Dexicon Backup & Playlists
                 </div>
                 <button
@@ -2479,7 +2780,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                     triggerTextDownload('rollin-dexicon-backup.json', json, 'application/json');
                     onStatus('Exported Dexicon JSON library snapshot.');
                   }}
-                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#eef2f7] dark:hover:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <FileCode2 size={13} />
                   Export Dexicon JSON Backup...
@@ -2487,7 +2788,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 <button
                   type="button"
                   onClick={() => jsonImportRef.current?.click()}
-                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#eef2f7] dark:hover:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <Upload size={13} />
                   Import Dexicon JSON Backup...
@@ -2502,7 +2803,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                     triggerTextDownload(`${safeName}.m3u8`, m3u, 'audio/x-mpegurl');
                     onStatus(`Exported ${target.length} track(s) to ${safeName}.m3u8`);
                   }}
-                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#eef2f7] dark:hover:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <Download size={13} />
                   Export Current View (.m3u8)
@@ -2515,7 +2816,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                     triggerTextDownload('engine-dj-tracks.csv', csv, 'text/csv;charset=utf-8');
                     onStatus(`Exported ${target.length} track(s) to engine-dj-tracks.csv`);
                   }}
-                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#eef2f7] dark:hover:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <Download size={13} />
                   Export Track Table (.csv)
@@ -2528,9 +2829,9 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
 
       {/* Inline Playlist Name Modal */}
       {playlistModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 backdrop-blur-[1px] p-4">
-          <div className="w-full max-w-sm rounded-md bg-[#ffffff] border border-[#d6deea] shadow-xl overflow-hidden">
-            <div className="px-4 py-3 border-b border-[#e2e8f0] font-semibold text-[14px] text-[#141b26]">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 dark:bg-slate-950/75 backdrop-blur-[1px] p-4">
+          <div className="w-full max-w-sm rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 shadow-xl overflow-hidden">
+            <div className="px-4 py-3 border-b border-[#e2e8f0] dark:border-slate-800 font-semibold text-[14px] text-[#141b26] dark:text-slate-100">
               {playlistModal.mode === 'rename'
                 ? 'Rename Playlist'
                 : playlistModal.mode === 'create-folder'
@@ -2548,19 +2849,19 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                   if (e.key === 'Escape') setPlaylistModal(null);
                 }}
                 placeholder="Playlist name..."
-                className="w-full px-3 py-1.5 rounded bg-[#f8fafc] border border-[#cbd5e1] text-[13px] text-[#141b26] focus:outline-none focus:border-[#0891b2]"
+                className="w-full px-3 py-1.5 rounded bg-[#f8fafc] dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 text-[13px] text-[#141b26] dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#0891b2] dark:focus:border-cyan-400"
               />
               {playlistModal.mode !== 'rename' && selectedIds.size > 0 && (
-                <div className="text-[11.5px] text-[#4b586e]">
+                <div className="text-[11.5px] text-[#4b586e] dark:text-slate-400">
                   {selectedIds.size} selected track(s) will be added to this new playlist.
                 </div>
               )}
             </div>
-            <div className="px-4 py-2.5 bg-[#f4f6fa] border-t border-[#e2e8f0] flex justify-end gap-2">
+            <div className="px-4 py-2.5 bg-[#f4f6fa] dark:bg-slate-950 border-t border-[#e2e8f0] dark:border-slate-800 flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setPlaylistModal(null)}
-                className="px-3 py-1 rounded text-[12.5px] bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
+                className="px-3 py-1 rounded text-[12.5px] bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer"
               >
                 Cancel
               </button>
@@ -2578,23 +2879,23 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
 
       {/* Playlist / Folder Delete Choice Modal */}
       {deletePlaylistModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 backdrop-blur-[1px] p-4">
-          <div className="w-full max-w-md rounded-md bg-[#ffffff] border border-[#d6deea] shadow-xl overflow-hidden">
-            <div className="px-4 py-3 border-b border-[#e2e8f0] font-semibold text-[14px] text-[#141b26] flex items-center gap-2">
-              <Trash2 size={15} className="text-[#b91c1c]" />
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 dark:bg-slate-950/75 backdrop-blur-[1px] p-4">
+          <div className="w-full max-w-md rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 shadow-xl overflow-hidden">
+            <div className="px-4 py-3 border-b border-[#e2e8f0] dark:border-slate-800 font-semibold text-[14px] text-[#141b26] dark:text-slate-100 flex items-center gap-2">
+              <Trash2 size={15} className="text-[#b91c1c] dark:text-red-400" />
               Delete "{deletePlaylistModal.playlist.title}"?
             </div>
-            <div className="p-4 space-y-3 text-[13px] text-[#141b26]">
-              <p className="text-[#4b586e]">
+            <div className="p-4 space-y-3 text-[13px] text-[#141b26] dark:text-slate-200">
+              <p className="text-[#4b586e] dark:text-slate-400">
                 {deletePlaylistModal.subCount > 0
                   ? `This folder contains ${deletePlaylistModal.subCount} nested sub-playlist(s) and ${deletePlaylistModal.trackCount} track(s).`
                   : `This playlist contains ${deletePlaylistModal.trackCount} track(s).`}
               </p>
-              <p className="text-[12.5px] text-[#4b586e]">
+              <p className="text-[12.5px] text-[#4b586e] dark:text-slate-400">
                 Choose whether to remove only the playlist/folder structure, or also remove its tracks from your Engine DJ database (<span className="font-mono-num">m.db</span>).
               </p>
               {deletePlaylistModal.trackCount > 0 && (
-                <label className="flex items-start gap-2 p-2.5 rounded bg-[#fef2f2] border border-[#fecaca] text-[12.5px] text-[#7f1d1d] cursor-pointer">
+                <label className="flex items-start gap-2 p-2.5 rounded bg-[#fef2f2] dark:bg-red-950/50 border border-[#fecaca] dark:border-red-800 text-[12.5px] text-[#7f1d1d] dark:text-red-300 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={deletePlaylistDiskFiles}
@@ -2607,11 +2908,11 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 </label>
               )}
             </div>
-            <div className="px-4 py-2.5 bg-[#f4f6fa] border-t border-[#e2e8f0] flex flex-wrap justify-end gap-2">
+            <div className="px-4 py-2.5 bg-[#f4f6fa] dark:bg-slate-950 border-t border-[#e2e8f0] dark:border-slate-800 flex flex-wrap justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setDeletePlaylistModal(null)}
-                className="px-3 py-1.5 rounded text-[12.5px] bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
+                className="px-3 py-1.5 rounded text-[12.5px] bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer"
               >
                 Cancel
               </button>
@@ -2626,7 +2927,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                     skipConfirm: true,
                   });
                 }}
-                className="px-3 py-1.5 rounded text-[12.5px] font-medium bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
+                className="px-3 py-1.5 rounded text-[12.5px] font-medium bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer"
               >
                 Playlist Only
               </button>
@@ -2655,10 +2956,10 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
 
       {/* Save Dynamic Smartlist Modal */}
       {smartlistModalName !== null && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 backdrop-blur-[1px] p-4">
-          <div className="w-full max-w-sm rounded-md bg-[#ffffff] border border-[#d6deea] shadow-xl overflow-hidden">
-            <div className="px-4 py-3 border-b border-[#e2e8f0] font-semibold text-[14px] text-[#141b26] flex items-center gap-1.5">
-              <Zap size={14} className="text-[#0891b2]" />
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 dark:bg-slate-950/75 backdrop-blur-[1px] p-4">
+          <div className="w-full max-w-sm rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 shadow-xl overflow-hidden">
+            <div className="px-4 py-3 border-b border-[#e2e8f0] dark:border-slate-800 font-semibold text-[14px] text-[#141b26] dark:text-slate-100 flex items-center gap-1.5">
+              <Zap size={14} className="text-[#0891b2] dark:text-cyan-400" />
               Save Dynamic Smartlist
             </div>
             <div className="p-4 space-y-2.5 text-[12.5px]">
@@ -2671,9 +2972,9 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                   if (e.key === 'Escape') setSmartlistModalName(null);
                 }}
                 placeholder="Smartlist name..."
-                className="w-full px-3 py-1.5 rounded bg-[#f8fafc] border border-[#cbd5e1] text-[13px] text-[#141b26] focus:outline-none focus:border-[#0891b2]"
+                className="w-full px-3 py-1.5 rounded bg-[#f8fafc] dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 text-[13px] text-[#141b26] dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#0891b2] dark:focus:border-cyan-400"
               />
-              <div className="p-2 rounded bg-[#f8fafc] border border-[#e2e8f0] font-mono-num text-[11px] text-[#4b586e]">
+              <div className="p-2 rounded bg-[#f8fafc] dark:bg-slate-800/80 border border-[#e2e8f0] dark:border-slate-700 font-mono-num text-[11px] text-[#4b586e] dark:text-slate-400">
                 Rule:{' '}
                 {[
                   searchQuery.trim(),
@@ -2689,11 +2990,11 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                   .join(' ')}
               </div>
             </div>
-            <div className="px-4 py-2.5 bg-[#f4f6fa] border-t border-[#e2e8f0] flex justify-end gap-2">
+            <div className="px-4 py-2.5 bg-[#f4f6fa] dark:bg-slate-950 border-t border-[#e2e8f0] dark:border-slate-800 flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setSmartlistModalName(null)}
-                className="px-3 py-1 rounded text-[12.5px] bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
+                className="px-3 py-1 rounded text-[12.5px] bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer"
               >
                 Cancel
               </button>

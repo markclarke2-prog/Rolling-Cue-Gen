@@ -1,7 +1,7 @@
 {
-  "version": "1.8.7",
-  "url": "Rollin Cue Generator Setup 1.8.7.exe",
-  "sha256": "bd813ebe7a78b6ebb4b07e210ccec46f746ac3c6eb19845a2e6c4348defafd11",
-  "size": 624309,
-  "notes": "Rollin Cue Generator v1.8.4 — Integrated Algoriddim djay Pro 6 TrackSense profiling, multi-anchor Fluid Beatgrid tracking, Song Structure waveform timeline, and Phrase Sync deck alignment."
+  "version": "2.0.0",
+  "url": "Rollin-Cue-Generator-2.0.0.zip",
+  "sha256": "ad19a3d26f24e040c0f80ac06be2d17b18c185a174720e7eeeec0be446751b31",
+  "size": 722853,
+  "notes": "Rollin Cue Generator v2.0 (v2.0.0) — Accurate Engine DJ beatgrid & overview waveform auditing (no Windows 48kHz audio-mixer false positives and true DB Before/After comparisons), persisted Auto-Loops writing, Beatgrid Lock protection across Playlist Creator, Fluid Beatgrid cue/mix-point snapping, keyboard 1–8 hot cue previewing, and full dark theme parity."
 }

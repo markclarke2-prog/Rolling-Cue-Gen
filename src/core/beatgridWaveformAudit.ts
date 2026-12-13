@@ -1,0 +1,765 @@
+/**
+ * Playlist Beatgrid & Waveform Auditor:
+ * Scans every track in any Engine DJ playlist (non-destructively), checks DB beatData,
+ * trackData, overviewWaveFormData, Track metadata, and real decoded audio transients,
+ * reports exact discrepancies, and prepares previewable corrections for user authorization.
+ */
+
+import * as autocue from './autocue';
+import * as energy from './energy';
+import {
+  analyzeFluidBeatgridFromEnvelope,
+  estimateBpmAndDownbeatFromAudio,
+  FluidBeatgridInfo,
+  fluidBeatToSample,
+  fluidSampleToBeat,
+  inspectBeatgrid,
+} from './djayPro';
+import {
+  BeatData,
+  EngineLibrary,
+  TrackRow,
+  buildBeatData,
+  buildTrackData,
+  decodeBeatData,
+  decodeOverviewWaveformData,
+  decodeQuickCues,
+  decodeTrackData,
+  encodeBeatData,
+  encodeOverviewWaveformData,
+  encodeQuickCues,
+  qUncompress,
+} from './engineLib';
+import type { AudioSourceMap, CuePreviewTuple } from './planRunner';
+
+export type AuditIssueKind =
+  | 'missing_beatgrid'
+  | 'bpm_mismatch'
+  | 'phase_offset'
+  | 'fluid_tempo_drift'
+  | 'length_sr_mismatch'
+  | 'missing_overview_waveform'
+  | 'corrupt_overview_waveform'
+  | 'waveform_span_mismatch'
+  | 'locked_beatgrid';
+
+export interface AuditIssueItem {
+  kind: AuditIssueKind;
+  severity: 'error' | 'warn' | 'info';
+  label: string;
+  detail: string;
+  fixable: boolean;
+}
+
+export interface AuditTrackResult {
+  trackId: number;
+  playlistOrder: number;
+  title: string;
+  artist: string;
+  hasAudio: boolean;
+  checkedWithAudio: boolean;
+  isBeatGridLocked: boolean;
+  status: 'ok' | 'needs_fix' | 'missing_audio';
+  issues: AuditIssueItem[];
+  canApplyFix: boolean;
+
+  currentBpm: number;
+  proposedBpm: number;
+  currentOriginMs: number;
+  proposedOriginMs: number;
+  phaseDeltaMs: number;
+  currentDurationSec: number;
+  proposedDurationSec: number;
+
+  beforeBeat: BeatData | null;
+  proposedBeat: BeatData | null;
+  beforeBands: energy.BandCurves | null;
+  proposedBands: energy.BandCurves | null;
+  beforeInfo: FluidBeatgridInfo;
+  proposedInfo: FluidBeatgridInfo;
+  cues: CuePreviewTuple[];
+  proposedCues?: CuePreviewTuple[];
+  beforeCueBars: (number | null)[];
+  proposedCueBars: (number | null)[];
+  cueCount: number;
+
+  proposedBeatBlob: Uint8Array | null;
+  proposedOverviewBlob: Uint8Array | null;
+  proposedTrackDataBlob: Uint8Array | null;
+  proposedQuickCuesBlob: Uint8Array | null;
+  proposedLengthSec: number | null;
+  proposedTrackBpm: number | null;
+
+  authorize: boolean;
+  authorizeSnapCues: boolean;
+}
+
+export interface AuditOptions {
+  checkBeatgrid: boolean;
+  checkWaveform: boolean;
+  defaultSnapCues: boolean;
+  respectBeatgridLock?: boolean;
+}
+
+function trackDbLengthSec(track: TrackRow): number {
+  if (!track.length || track.length <= 0) return 0;
+  return track.length > 1e5 ? track.length / 1e7 : track.length;
+}
+
+function cuesToPreviewTuples(
+  quickCuesBlob: Uint8Array | null,
+  sr: number,
+  beat: BeatData | null
+): {
+  cues: CuePreviewTuple[];
+  bars: (number | null)[];
+  totalActive: number;
+} {
+  if (!quickCuesBlob) return { cues: [], bars: [], totalActive: 0 };
+  try {
+    const { cues } = decodeQuickCues(quickCuesBlob);
+    const items: { tuple: CuePreviewTuple; bar: number | null }[] = [];
+    for (const c of cues) {
+      if (c.pos === undefined || c.pos === null || c.pos < 0) continue;
+      const rgba: [number, number, number, number] =
+        c.colour && c.colour.length === 4
+          ? [c.colour[0], c.colour[1], c.colour[2], c.colour[3]]
+          : [0xff, 0xea, 0xc5, 0x32];
+      const bar =
+        beat && beat.grid.length >= 2 ? autocue.barNumberForPos(beat, c.pos) : null;
+      items.push({
+        tuple: [c.label || '', c.pos / sr, rgba, 0],
+        bar,
+      });
+    }
+    items.sort((a, b) => a.tuple[1] - b.tuple[1]);
+    return {
+      cues: items.map((x) => x.tuple),
+      bars: items.map((x) => x.bar),
+      totalActive: items.length,
+    };
+  } catch {
+    return { cues: [], bars: [], totalActive: 0 };
+  }
+}
+
+function buildRealignedQuickCuesBlob(
+  quickCuesBlob: Uint8Array | null,
+  oldBeat: BeatData | null,
+  newBeat: BeatData | null,
+  oldSr: number,
+  newSr: number
+): Uint8Array | null {
+  if (!quickCuesBlob || !newBeat || newBeat.grid.length < 2) return null;
+  try {
+    const { cues, main, overridden } = decodeQuickCues(quickCuesBlob);
+    const active = cues.filter((c) => c.pos !== undefined && c.pos >= 0);
+    if (!active.length) return null;
+
+    const oldOriginSec =
+      oldBeat && oldBeat.grid.length >= 2
+        ? fluidBeatToSample(oldBeat, 0) / oldSr
+        : 0;
+    const newOriginSec = fluidBeatToSample(newBeat, 0) / newSr;
+    const phaseShiftSec = newOriginSec - oldOriginSec;
+
+    let anyChanged = false;
+    const updated = cues.map((c) => {
+      if (c.pos === undefined || c.pos === null || c.pos < 0) return c;
+      let targetPos = c.pos;
+      if (oldBeat && oldBeat.grid.length >= 2) {
+        const beatPos = fluidSampleToBeat(oldBeat, c.pos);
+        targetPos = Math.max(0, Math.round(fluidBeatToSample(newBeat, beatPos)));
+      } else {
+        targetPos = Math.max(0, Math.round((c.pos / oldSr + phaseShiftSec) * newSr));
+      }
+      const snapped = autocue.snapPosFluid(newBeat, targetPos, 'beat');
+      if (Math.abs(snapped - c.pos) >= 4) anyChanged = true;
+      return { ...c, pos: snapped };
+    });
+
+    if (!anyChanged) return null;
+    let nextMain = main;
+    if (main >= 0) {
+      if (oldBeat && oldBeat.grid.length >= 2) {
+        const mBeat = fluidSampleToBeat(oldBeat, main);
+        nextMain = autocue.snapPosFluid(newBeat, fluidBeatToSample(newBeat, mBeat), 'beat');
+      } else {
+        nextMain = Math.max(0, Math.round((main / oldSr + phaseShiftSec) * newSr));
+      }
+    }
+    return encodeQuickCues(updated, nextMain, overridden);
+  } catch {
+    return null;
+  }
+}
+
+export async function auditPlaylistTracks(
+  lib: EngineLibrary,
+  tracks: TrackRow[],
+  opts: AuditOptions,
+  audioSources: AudioSourceMap,
+  progress?: (done: number, total: number, detail: string) => void,
+  shouldStop?: () => boolean
+): Promise<AuditTrackResult[]> {
+  const results: AuditTrackResult[] = [];
+  const total = tracks.length;
+
+  for (let idx = 0; idx < tracks.length; idx++) {
+    if (shouldStop && shouldStop()) break;
+    const t = tracks[idx];
+    if (progress) progress(idx, total, t.title || t.filename || `Track #${t.id}`);
+
+    const pd = lib.performanceData(t.id);
+    const hasBeatBlob = Boolean(pd?.beatData && pd.beatData.length > 0);
+    const decodedBeat = hasBeatBlob ? decodeBeatData(pd!.beatData) : null;
+    const usableBeat = Boolean(decodedBeat && decodedBeat.grid && decodedBeat.grid.length >= 2);
+    const currentBeatInfo = inspectBeatgrid(decodedBeat);
+    const decodedTrackData = pd?.trackData ? decodeTrackData(pd.trackData) : null;
+
+    const sr =
+      (decodedBeat?.sample_rate && decodedBeat.sample_rate > 0
+        ? decodedBeat.sample_rate
+        : decodedTrackData?.sample_rate) ||
+      t.sample_rate ||
+      44100;
+
+    const dbTrackLenSec = trackDbLengthSec(t);
+    const tdLenSec =
+      decodedTrackData && decodedTrackData.length > 0
+        ? decodedTrackData.length / (decodedTrackData.sample_rate || sr)
+        : 0;
+    const bdLenSec =
+      decodedBeat && decodedBeat.length > 0 ? decodedBeat.length / sr : 0;
+    const currentDurationSec = bdLenSec || tdLenSec || dbTrackLenSec;
+
+    const currentOriginSec =
+      usableBeat && decodedBeat ? fluidBeatToSample(decodedBeat, 0) / sr : 0;
+    const currentOriginMs = Math.round(currentOriginSec * 1000);
+    const currentBpm =
+      currentBeatInfo.avgBpm > 0
+        ? currentBeatInfo.avgBpm
+        : t.bpmAnalyzed > 0
+        ? t.bpmAnalyzed
+        : 0;
+
+    // Resolve attached audio & analyze waveform + transients
+    const src = audioSources.resolveAudioForTrack
+      ? await audioSources.resolveAudioForTrack(t)
+      : audioSources.getAudioForTrack(t);
+    const hasAudio = Boolean(src);
+    let checkedWithAudio = false;
+    let audioBuffer: AudioBuffer | undefined = src?.buffer;
+    let audioBands: energy.BandCurves | null = null;
+    const cacheKey = `track_${t.id}_${t.path}`;
+
+    if (src) {
+      const existingCached = energy.bandsForTrack(cacheKey);
+      if (existingCached && existingCached.tempoEnv && existingCached.wavePeak) {
+        audioBands = existingCached;
+        checkedWithAudio = true;
+      } else {
+        try {
+          if (!audioBuffer && src.blob) {
+            audioBuffer = await energy.decodeAudioBlob(src.blob);
+          }
+          if (audioBuffer) {
+            await energy.curveFromAudioBuffer(cacheKey, audioBuffer);
+            audioBands = energy.bandsForTrack(cacheKey) || null;
+            checkedWithAudio = Boolean(audioBands);
+          }
+        } catch {
+          checkedWithAudio = false;
+        }
+      }
+    }
+
+    const decodedOverview = pd?.overviewWaveFormData
+      ? decodeOverviewWaveformData(pd.overviewWaveFormData)
+      : null;
+    const dbOverviewBands = decodedOverview
+      ? energy.bandsFromOverviewWaveform(
+          decodedOverview,
+          sr,
+          currentDurationSec || audioBuffer?.duration || 0
+        )
+      : null;
+
+    // Keep actual Engine DJ DB overview waveform for "Before (Current m.db)"
+    // so missing/blank/corrupt DB waveforms aren't silently masked by decoded audio.
+    const beforeBands = dbOverviewBands;
+
+    const validRate = (r: number | undefined | null) =>
+      typeof r === 'number' && Number.isFinite(r) && r >= 8000 && r <= 384000 ? r : 0;
+    const trackSr = validRate(t.sample_rate);
+    const tdSr = decodedTrackData ? validRate(decodedTrackData.sample_rate) : 0;
+    const bdSr = usableBeat && decodedBeat ? validRate(decodedBeat.sample_rate) : 0;
+    const audioSr = validRate(audioBuffer?.sampleRate);
+
+    // Web Audio decodeAudioData resamples files to the hardware output mixer rate
+    // (often 48kHz on Windows) even when source audio & Engine DJ DB are 44.1kHz.
+    // Preserve Engine DJ's canonical source sample rate instead of browser output rate.
+    const targetSr = trackSr || tdSr || bdSr || audioSr || 44100;
+    const trueDurationSec =
+      audioBuffer?.duration || audioBands?.durationSec || currentDurationSec;
+    const targetTotalSamples =
+      trueDurationSec > 0
+        ? Math.round(trueDurationSec * targetSr)
+        : decodedBeat?.length || decodedTrackData?.length || 0;
+
+    const issues: AuditIssueItem[] = [];
+    let proposedBeat: BeatData | null = decodedBeat;
+    let proposedBeatBlob: Uint8Array | null = null;
+    let proposedOverviewBlob: Uint8Array | null = null;
+    let proposedTrackDataBlob: Uint8Array | null = null;
+    let proposedLengthSec: number | null = null;
+    let proposedTrackBpm: number | null = null;
+    let proposedBpm = currentBpm;
+    let proposedOriginMs = currentOriginMs;
+    let phaseDeltaMs = 0;
+
+    const gridLockProtected = Boolean(
+      t.isBeatGridLocked && opts.respectBeatgridLock !== false
+    );
+
+    // ---------------- Beatgrid checks ----------------
+    if (opts.checkBeatgrid) {
+      if (gridLockProtected) {
+        issues.push({
+          kind: 'locked_beatgrid',
+          severity: 'info',
+          label: 'Beatgrid Locked (Protected)',
+          detail:
+            'Engine DJ beatgrid lock is active — unlock track or disable Grid-Lock protection to rewrite timing',
+          fixable: false,
+        });
+      } else {
+        if (!usableBeat) {
+          issues.push({
+            kind: 'missing_beatgrid',
+            severity: 'error',
+            label: 'Missing / Invalid Beatgrid',
+            detail: hasBeatBlob
+              ? 'beatData contains fewer than 2 valid markers'
+              : 'No beatData grid stored in PerformanceData',
+            fixable: checkedWithAudio || (currentBpm > 0 && targetTotalSamples > 0),
+          });
+        }
+
+        if (
+          usableBeat &&
+          t.bpmAnalyzed > 0 &&
+          currentBeatInfo.avgBpm > 0 &&
+          Math.abs(t.bpmAnalyzed - currentBeatInfo.avgBpm) >= 0.25
+        ) {
+          issues.push({
+            kind: 'bpm_mismatch',
+            severity: 'warn',
+            label: 'DB BPM Disagrees with Grid',
+            detail: `Track BPM ${t.bpmAnalyzed.toFixed(2)} vs Beatgrid ${currentBeatInfo.avgBpm.toFixed(2)} BPM`,
+            fixable: true,
+          });
+          proposedTrackBpm = currentBeatInfo.avgBpm;
+        }
+
+        if (checkedWithAudio && audioBands?.tempoEnv && audioBands.tempoFps) {
+          let hintBpm = currentBpm > 20 ? currentBpm : 0;
+          // If DB has no BPM or suspiciously large mismatch, run wide-range BPM estimation first
+          if (!hintBpm && audioBuffer) {
+            const wide = estimateBpmAndDownbeatFromAudio(audioBuffer, null);
+            hintBpm = wide.bpm;
+          }
+          const workingBaseBeat: BeatData =
+            usableBeat && decodedBeat
+              ? {
+                  ...decodedBeat,
+                  sample_rate: targetSr,
+                  length: targetTotalSamples,
+                  defaultGrid: decodedBeat.defaultGrid?.map((m) => ({
+                    beat: m.beat,
+                    pos: Math.round((m.pos / sr) * targetSr * 100) / 100,
+                  })),
+                  grid: decodedBeat.grid.map((m) => ({
+                    beat: m.beat,
+                    pos: Math.round((m.pos / sr) * targetSr * 100) / 100,
+                  })),
+                }
+              : decodeBeatData(buildBeatData(targetSr, targetTotalSamples, hintBpm || 128, 0));
+
+          let beatRes = analyzeFluidBeatgridFromEnvelope(
+            audioBands.tempoFps,
+            audioBands.tempoEnv,
+            workingBaseBeat,
+            hintBpm || 128,
+            audioBands.tempoLowEnv
+          );
+
+          // Also check wide-band audio BPM if DB BPM might be completely off (>1.5 BPM)
+          if (audioBuffer && hintBpm > 20) {
+            const wideCheck = estimateBpmAndDownbeatFromAudio(audioBuffer, null);
+            const ratio = wideCheck.bpm / hintBpm;
+            const isOctave =
+              Math.abs(ratio - 2) < 0.04 || Math.abs(ratio - 0.5) < 0.03;
+            if (!isOctave && Math.abs(wideCheck.bpm - beatRes.info.avgBpm) >= 1.5) {
+              const wideRes = analyzeFluidBeatgridFromEnvelope(
+                audioBands.tempoFps,
+                audioBands.tempoEnv,
+                workingBaseBeat,
+                wideCheck.bpm,
+                audioBands.tempoLowEnv
+              );
+              // Replace if existing beatgrid was missing or noticeably mismatched
+              if (!usableBeat || Math.abs(wideRes.info.avgBpm - wideCheck.bpm) < 0.8) {
+                beatRes = wideRes;
+              }
+            }
+          }
+
+          const candInfo = beatRes.info;
+          const candOriginSec = fluidBeatToSample(beatRes.beatData, 0) / targetSr;
+          const candOriginMs = Math.round(candOriginSec * 1000);
+          const rawOriginDiffMs = candOriginMs - currentOriginMs;
+
+          // Modulo-beat phase error relative to active beatgrid
+          const spbMs = candInfo.avgBpm > 0 ? (60 / candInfo.avgBpm) * 1000 : 468.75;
+          let modDiff = ((rawOriginDiffMs % spbMs) + spbMs) % spbMs;
+          if (modDiff > spbMs / 2) modDiff -= spbMs;
+          const absModDiff = Math.abs(modDiff);
+          const absOriginDiff = Math.abs(rawOriginDiffMs);
+          const bpmDiff = currentBpm > 0 ? Math.abs(candInfo.avgBpm - currentBpm) : 99;
+
+          const isNewFluid = candInfo.isFluid && !currentBeatInfo.isFluid;
+          const phaseBad = usableBeat && (absModDiff >= 18 || absOriginDiff >= 25);
+          const bpmBad = usableBeat && bpmDiff >= 0.3;
+
+          if (!usableBeat || isNewFluid || phaseBad || bpmBad || beatRes.changed) {
+            if (bpmBad && currentBpm > 0) {
+              issues.push({
+                kind: 'bpm_mismatch',
+                severity: 'error',
+                label: 'Audio BPM Mismatch',
+                detail: `Grid ${currentBpm.toFixed(2)} BPM vs audio ${candInfo.avgBpm.toFixed(2)} BPM`,
+                fixable: true,
+              });
+            }
+            if (phaseBad) {
+              const signed = Math.round(absModDiff >= 18 ? modDiff : rawOriginDiffMs);
+              issues.push({
+                kind: 'phase_offset',
+                severity: 'error',
+                label: `Downbeat Off by ${signed >= 0 ? '+' : ''}${signed} ms`,
+                detail: `Kick transient onset at ${candOriginMs}ms vs Beat 1 at ${currentOriginMs}ms`,
+                fixable: true,
+              });
+            }
+            if (isNewFluid) {
+              issues.push({
+                kind: 'fluid_tempo_drift',
+                severity: 'warn',
+                label: 'Tempo Drift Detected',
+                detail: `Variable tempo ${candInfo.minBpm.toFixed(1)}–${candInfo.maxBpm.toFixed(1)} BPM across ${candInfo.segments.length} segments`,
+                fixable: true,
+              });
+            }
+
+            if (
+              !usableBeat ||
+              bpmBad ||
+              phaseBad ||
+              isNewFluid ||
+              (currentBeatInfo.avgBpm > 0 && Math.abs(candInfo.avgBpm - currentBeatInfo.avgBpm) >= 0.25)
+            ) {
+              proposedBeat = beatRes.beatData;
+              proposedBeatBlob = encodeBeatData(beatRes.beatData);
+              proposedBpm = candInfo.avgBpm;
+              proposedOriginMs = candOriginMs;
+              phaseDeltaMs = Math.round(absModDiff >= 18 ? modDiff : rawOriginDiffMs);
+              proposedTrackBpm = candInfo.avgBpm;
+            }
+          }
+        } else if (!usableBeat && currentBpm > 0 && targetTotalSamples > 0) {
+          // Fallback DB-only missing beatgrid repair from BPM + duration
+          const fallbackBlob = buildBeatData(targetSr, targetTotalSamples, currentBpm, 0);
+          proposedBeatBlob = fallbackBlob;
+          proposedBeat = decodeBeatData(fallbackBlob);
+          proposedBpm = currentBpm;
+        }
+      }
+    }
+
+    // ---------------- Duration / Sample-Rate Sync & Waveform Checks ----------------
+    if (opts.checkWaveform || opts.checkBeatgrid) {
+      if (checkedWithAudio && trueDurationSec > 0) {
+        const beatLenMismatch =
+          usableBeat && decodedBeat && bdLenSec > 0 && Math.abs(bdLenSec - trueDurationSec) >= 0.5;
+        const dbLenMismatch =
+          dbTrackLenSec > 0 && Math.abs(dbTrackLenSec - trueDurationSec) >= 1.5;
+        const tdLenMismatch =
+          !decodedTrackData ||
+          decodedTrackData.length <= 0 ||
+          Math.abs(tdLenSec - trueDurationSec) >= 0.75;
+        // Flag only real internal DB sample-rate disagreement (not OS 48kHz mixer resampling)
+        const srMismatch = Boolean(
+          (usableBeat && bdSr > 0 && Math.abs(bdSr - targetSr) >= 100) ||
+            (decodedTrackData && tdSr > 0 && Math.abs(tdSr - targetSr) >= 100)
+        );
+
+        if (beatLenMismatch || dbLenMismatch || tdLenMismatch || srMismatch) {
+          issues.push({
+            kind: 'length_sr_mismatch',
+            severity: 'warn',
+            label: srMismatch ? 'DB Sample Rate / Length Mismatch' : 'Duration Mismatch',
+            detail: `Audio ${trueDurationSec.toFixed(1)}s vs DB ${currentDurationSec.toFixed(1)}s @ ${sr}Hz (target ${targetSr}Hz)`,
+            fixable: true,
+          });
+          proposedTrackDataBlob = buildTrackData(targetSr, targetTotalSamples);
+          proposedLengthSec = Math.round(trueDurationSec);
+
+          if (!gridLockProtected && !proposedBeatBlob && usableBeat && decodedBeat) {
+            const srRatio = targetSr / (decodedBeat.sample_rate || sr);
+            const scaled: BeatData = {
+              sample_rate: targetSr,
+              length: targetTotalSamples,
+              defaultGrid: decodedBeat.defaultGrid?.map((m) => ({
+                beat: m.beat,
+                pos: Math.round(m.pos * srRatio * 100) / 100,
+              })),
+              grid: decodedBeat.grid.map((m) => ({
+                beat: m.beat,
+                pos: Math.round(m.pos * srRatio * 100) / 100,
+              })),
+            };
+            proposedBeat = scaled;
+            proposedBeatBlob = encodeBeatData(scaled);
+          }
+        }
+      }
+    }
+
+    if (opts.checkWaveform) {
+      const rawOv = pd?.overviewWaveFormData;
+      if (!rawOv || rawOv.length === 0) {
+        issues.push({
+          kind: 'missing_overview_waveform',
+          severity: 'warn',
+          label: 'Missing Overview Waveform',
+          detail: checkedWithAudio
+            ? 'No Engine DJ overviewWaveFormData stored — ready to generate from audio'
+            : 'No Engine DJ overviewWaveFormData stored (attach audio folder to generate)',
+          fixable: Boolean(checkedWithAudio && audioBands?.waveLow && audioBands?.waveMid && audioBands?.waveHigh),
+        });
+        if (
+          checkedWithAudio &&
+          audioBands?.waveLow &&
+          audioBands?.waveMid &&
+          audioBands?.waveHigh
+        ) {
+          proposedOverviewBlob = encodeOverviewWaveformData(
+            audioBands.waveLow,
+            audioBands.waveMid,
+            audioBands.waveHigh,
+            targetTotalSamples
+          );
+          if (!proposedTrackDataBlob) {
+            proposedTrackDataBlob = buildTrackData(targetSr, targetTotalSamples);
+          }
+        }
+      } else {
+        const inflated = qUncompress(rawOv);
+        if (!inflated.length) {
+          issues.push({
+            kind: 'corrupt_overview_waveform',
+            severity: 'error',
+            label: 'Corrupt Overview Waveform',
+            detail: checkedWithAudio
+              ? 'Stored overviewWaveFormData failed zlib decompression — ready to rebuild'
+              : 'Stored overviewWaveFormData is unreadable (attach audio folder to rebuild)',
+            fixable: Boolean(checkedWithAudio && audioBands?.waveLow && audioBands?.waveMid && audioBands?.waveHigh),
+          });
+          if (
+            checkedWithAudio &&
+            audioBands?.waveLow &&
+            audioBands?.waveMid &&
+            audioBands?.waveHigh
+          ) {
+            proposedOverviewBlob = encodeOverviewWaveformData(
+              audioBands.waveLow,
+              audioBands.waveMid,
+              audioBands.waveHigh,
+              targetTotalSamples
+            );
+          }
+        } else if (decodedOverview && checkedWithAudio && trueDurationSec > 0) {
+          const ovSr = tdSr || sr || targetSr;
+          const ovDur = (decodedOverview.entries * decodedOverview.samplesPerEntry) / ovSr;
+          let maxOvAmp = 0;
+          for (let i = 0; i < decodedOverview.entries; i++) {
+            const p = Math.max(
+              decodedOverview.low[i] || 0,
+              decodedOverview.mid[i] || 0,
+              decodedOverview.high[i] || 0
+            );
+            if (p > maxOvAmp) maxOvAmp = p;
+          }
+          const spanOff = Math.abs(ovDur - trueDurationSec) > Math.max(1.5, trueDurationSec * 0.03);
+          const flatDead = maxOvAmp < 0.02 && (audioBands?.full.some((v) => v > 0.02) ?? false);
+          if (spanOff || flatDead) {
+            issues.push({
+              kind: 'waveform_span_mismatch',
+              severity: 'warn',
+              label: flatDead ? 'Flat/Blank Waveform Data' : 'Waveform Span Mismatch',
+              detail: flatDead
+                ? 'Database overview waveform is blank despite audible audio signal'
+                : `Overview spans ${ovDur.toFixed(1)}s vs actual audio ${trueDurationSec.toFixed(1)}s`,
+              fixable: Boolean(audioBands?.waveLow && audioBands?.waveMid && audioBands?.waveHigh),
+            });
+            if (audioBands?.waveLow && audioBands?.waveMid && audioBands?.waveHigh) {
+              proposedOverviewBlob = encodeOverviewWaveformData(
+                audioBands.waveLow,
+                audioBands.waveMid,
+                audioBands.waveHigh,
+                targetTotalSamples
+              );
+            }
+          }
+        }
+      }
+    }
+
+    // Build proposed cue re-alignment blob if beatgrid changes and track has existing cues
+    const { cues, bars: beforeCueBars, totalActive: cueCount } = cuesToPreviewTuples(
+      pd?.quickCues || null,
+      sr,
+      decodedBeat
+    );
+    const effectiveProposedBeat = proposedBeat || decodedBeat;
+    const proposedQuickCuesBlob =
+      proposedBeatBlob && cueCount > 0
+        ? buildRealignedQuickCuesBlob(
+            pd?.quickCues || null,
+            decodedBeat,
+            effectiveProposedBeat,
+            sr,
+            targetSr
+          )
+        : null;
+    const proposedCueInfo =
+      proposedQuickCuesBlob && effectiveProposedBeat
+        ? cuesToPreviewTuples(proposedQuickCuesBlob, targetSr, effectiveProposedBeat)
+        : null;
+    const proposedCueBars = proposedCueInfo ? proposedCueInfo.bars : beforeCueBars;
+
+    const canApplyFix = Boolean(
+      proposedBeatBlob ||
+        proposedOverviewBlob ||
+        proposedTrackDataBlob ||
+        proposedTrackBpm ||
+        proposedLengthSec
+    );
+
+    const fixableIssues = issues.filter((it) => it.fixable);
+    const status: AuditTrackResult['status'] =
+      fixableIssues.length > 0
+        ? 'needs_fix'
+        : !checkedWithAudio
+        ? 'missing_audio'
+        : 'ok';
+
+    results.push({
+      trackId: t.id,
+      playlistOrder: idx + 1,
+      title: t.title || t.filename || `Track #${t.id}`,
+      artist: t.artist || '',
+      hasAudio,
+      checkedWithAudio,
+      isBeatGridLocked: Boolean(t.isBeatGridLocked),
+      status,
+      issues,
+      canApplyFix,
+      currentBpm,
+      proposedBpm,
+      currentOriginMs,
+      proposedOriginMs,
+      phaseDeltaMs,
+      currentDurationSec,
+      proposedDurationSec: trueDurationSec,
+      beforeBeat: decodedBeat,
+      proposedBeat: effectiveProposedBeat,
+      beforeBands,
+      proposedBands: audioBands || beforeBands,
+      beforeInfo: currentBeatInfo,
+      proposedInfo: inspectBeatgrid(effectiveProposedBeat),
+      cues,
+      proposedCues: proposedCueInfo ? proposedCueInfo.cues : cues,
+      beforeCueBars,
+      proposedCueBars,
+      cueCount,
+      proposedBeatBlob,
+      proposedOverviewBlob,
+      proposedTrackDataBlob,
+      proposedQuickCuesBlob,
+      proposedLengthSec,
+      proposedTrackBpm,
+      authorize: canApplyFix,
+      authorizeSnapCues: opts.defaultSnapCues && Boolean(proposedQuickCuesBlob),
+    });
+
+    if (idx % 3 === 0) {
+      await new Promise((r) => setTimeout(r, 0));
+    }
+  }
+
+  if (progress) progress(total, total, 'Scan complete');
+  return results;
+}
+
+export function applyAuthorizedAuditFixes(
+  lib: EngineLibrary,
+  results: AuditTrackResult[]
+): {
+  updatedTracks: number;
+  beatGridsFixed: number;
+  waveformsFixed: number;
+  lengthsSynced: number;
+  cuesRealigned: number;
+  backup: string | null;
+} {
+  const authorized = results.filter((r) => r.authorize && r.canApplyFix);
+  if (!authorized.length) {
+    return {
+      updatedTracks: 0,
+      beatGridsFixed: 0,
+      waveformsFixed: 0,
+      lengthsSynced: 0,
+      cuesRealigned: 0,
+      backup: null,
+    };
+  }
+
+  const backup = lib.backup();
+  const payloadMap = new Map<
+    number,
+    {
+      beatData?: Uint8Array | null;
+      overviewWaveFormData?: Uint8Array | null;
+      trackData?: Uint8Array | null;
+      quickCues?: Uint8Array | null;
+      bpm?: number | null;
+      lengthSec?: number | null;
+    }
+  >();
+
+  for (const r of authorized) {
+    payloadMap.set(r.trackId, {
+      beatData: r.proposedBeatBlob,
+      overviewWaveFormData: r.proposedOverviewBlob,
+      trackData: r.proposedTrackDataBlob,
+      quickCues: r.authorizeSnapCues ? r.proposedQuickCuesBlob : null,
+      bpm: r.proposedTrackBpm,
+      lengthSec: r.proposedLengthSec,
+    });
+  }
+
+  const res = lib.applyBeatgridWaveformFixes(payloadMap);
+  return { ...res, backup };
+}

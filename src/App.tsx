@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
+  Activity,
   ChevronDown,
   ChevronRight,
   Compass,
@@ -7,16 +9,20 @@ import {
   Download,
   Folder,
   FolderOpen,
+  HelpCircle,
   ListMusic,
   Lock,
+  Moon,
   Music2,
   Pause,
   Pin,
   Play,
   Sparkles,
   Square,
+  Sun,
   Trash2,
   Unlock,
+  Wand2,
   Waves,
   X,
 } from 'lucide-react';
@@ -43,12 +49,27 @@ import {
   TrackSenseProfile,
 } from './core/djayPro';
 import {
+  endRcgDrag,
+  hasExternalFiles,
+  moveIdsInOrder,
+  peekRcgDrag,
+  readRcgDrop,
+  startRcgDrag,
+} from './core/dragDrop';
+import {
+  BeatData,
   EngineLibrary,
   PlaylistRow,
   TrackRow,
   decodeBeatData,
+  decodeOverviewWaveformData,
   encodeBeatData,
 } from './core/engineLib';
+import {
+  getCuePadNumberFromKeyEvent,
+  getTransportShortcutFromKeyEvent,
+  isEditableKeyboardTarget,
+} from './core/keyboard';
 import { SUPPORTED_EXTS, addFilesToLibrary } from './core/libraryImport';
 import {
   DirHandleWithPerm,
@@ -60,6 +81,7 @@ import {
   deleteBrowserTrackFiles,
   deleteDesktopDiskPaths,
   findDesktopLibraries,
+  getDesktopFullScreen,
   grantAndLoadSavedLibrary,
   indexAudioHandles,
   isDesktopApp,
@@ -71,6 +93,9 @@ import {
   saveLocatedHandles,
   saveUpdateFolderHandle,
   scanDirectoryForEngineDbs,
+  setDesktopFullScreen,
+  subscribeDesktopFullScreen,
+  toggleDesktopFullScreen,
   tryAutoReconnectBrowserDb,
 } from './core/libraryLocator';
 import {
@@ -92,6 +117,7 @@ import {
   DEFAULTS,
   DEFAULT_SMARTLISTS,
   LearnedStyleProfile,
+  PlaylistCreatorSettings,
   SmartlistDefinition,
   loadSettings,
   saveSettings,
@@ -120,10 +146,12 @@ import {
 } from './core/updater';
 import { ConfirmModal, DialogState } from './components/ConfirmModal';
 import { CueCanvas } from './components/CueCanvas';
+import { BeatgridWaveformAuditWorkspace } from './components/BeatgridWaveformAuditWorkspace';
 import { CuePreviewDialog } from './components/CuePreviewDialog';
 import { DualDeckPlayer } from './components/DualDeckPlayer';
 import { DexiconWorkspace } from './components/LexiconWorkspace';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
+import { PlaylistCreatorWorkspace } from './components/PlaylistCreatorWorkspace';
 import { AUDIO_TYPES, SettingsModal } from './components/SettingsModal';
 
 interface TrackViewState {
@@ -133,7 +161,9 @@ interface TrackViewState {
 
 export default function App() {
   const [cfg, setCfg] = useState<AppSettings>(() => loadSettings());
-  const [workspaceMode, setWorkspaceMode] = useState<'cue_gen' | 'dexicon'>('cue_gen');
+  const [workspaceMode, setWorkspaceMode] = useState<
+    'cue_gen' | 'dexicon' | 'playlist_creator' | 'beatgrid_audit'
+  >('cue_gen');
   const [lib, setLib] = useState<EngineLibrary | null>(null);
   const [dbPath, setDbPath] = useState<string>(() => {
     const saved = loadSettings().db_path;
@@ -155,6 +185,10 @@ export default function App() {
   const [filterText, setFilterText] = useState<string>('');
   const [selectedTracks, setSelectedTracks] = useState<Set<number>>(() => new Set());
   const lastClickedTrackRef = useRef<number | null>(null);
+  const [dndCueOver, setDndCueOver] = useState<{
+    kind: 'pl-into' | 'pl-before' | 'pl-root' | 'pl-fav' | 'track' | 'track-box' | 'preview' | 'dual-btn';
+    id?: number;
+  } | null>(null);
   const [trackViewMap, setTrackViewMap] = useState<Map<number, TrackViewState>>(
     () => new Map()
   );
@@ -176,7 +210,8 @@ export default function App() {
   );
   const [overwrite, setOverwrite] = useState<boolean>(Boolean(cfg.overwrite));
   const [flatImport, setFlatImport] = useState<boolean>(Boolean(cfg.flat_import));
-  const [fullScreen, setFullScreen] = useState<boolean>(false);
+  const [fullScreen, setFullScreen] = useState<boolean>(() => isDesktopApp());
+  const userExitedFsRef = useRef<boolean>(false);
 
   // Split pane width
   const [leftWidthPct, setLeftWidthPct] = useState<number>(27);
@@ -211,6 +246,8 @@ export default function App() {
   const [deckATrackId, setDeckATrackId] = useState<number | null>(null);
   const [deckBTrackId, setDeckBTrackId] = useState<number | null>(null);
   const [showRadarDrawer, setShowRadarDrawer] = useState<boolean>(false);
+  const [activeCueIdx, setActiveCueIdx] = useState<number | null>(null);
+  const cueHitTimerRef = useRef<number | null>(null);
 
   // Dialogs & Menus
   const [dialog, setDialog] = useState<DialogState | null>(null);
@@ -237,6 +274,7 @@ export default function App() {
     reconnect: () => Promise<void>;
   } | null>(null);
   const [showFolderUpdateModal, setShowFolderUpdateModal] = useState<boolean>(false);
+  const [showShortcutsModal, setShowShortcutsModal] = useState<boolean>(false);
   const [savedBrowserUpdateName, setSavedBrowserUpdateName] = useState<string>('');
 
   // Hidden file inputs for universal browser compatibility
@@ -247,6 +285,7 @@ export default function App() {
   const attachAudioInputRef = useRef<HTMLInputElement | null>(null);
   const usbUpdateInputRef = useRef<HTMLInputElement | null>(null);
   const usbUpdateFolderInputRef = useRef<HTMLInputElement | null>(null);
+  const cueTableScrollRef = useRef<HTMLDivElement | null>(null);
   const [bandVersion, setBandVersion] = useState<number>(0);
 
   // Helper to show modal alerts/confirms
@@ -756,6 +795,177 @@ export default function App() {
     []
   );
 
+  const handleStageDualDeckTransition = useCallback(
+    (deckA: TrackRow, deckB: TrackRow) => {
+      setShowDualDeck(true);
+      setDeckATrackId(deckA.id);
+      setDeckBTrackId(deckB.id);
+      setStatus(
+        `Staged transition "${deckA.title || deckA.filename}" (Deck A) → "${
+          deckB.title || deckB.filename
+        }" (Deck B) with Auto-Beatmatch.`
+      );
+    },
+    []
+  );
+
+  const handleUpdatePlaylistCreatorSettings = useCallback(
+    (patch: Partial<PlaylistCreatorSettings>) => {
+      persistConfig({
+        playlist_creator: {
+          ...cfg.playlist_creator,
+          ...patch,
+        },
+      });
+    },
+    [cfg.playlist_creator, persistConfig]
+  );
+
+  const handleCommitMixPlaylist = async (payload: {
+    title: string;
+    parentFolderId: number | null;
+    overwritePlaylistId?: number | null;
+    saveMode?: 'create' | 'mark_only' | 'overwrite';
+    markMixOrderInDb?: boolean;
+    orderedTrackIds: number[];
+    updates: Map<number, Uint8Array>;
+    beatUpdates: Map<number, { beatData: Uint8Array; bpm?: number }>;
+    writeCuesAndBeatgrids: boolean;
+  }) => {
+    if (!lib || !payload.orderedTrackIds.length) return;
+    try {
+      const effectiveMode: 'create' | 'mark_only' | 'overwrite' =
+        payload.saveMode ||
+        (payload.overwritePlaylistId !== null && payload.overwritePlaylistId !== undefined
+          ? 'overwrite'
+          : 'create');
+
+      let targetPlId: number | null = currentList;
+      let targetTitle: string = payload.title;
+      let backup: string | null = null;
+
+      if (effectiveMode === 'overwrite' && payload.overwritePlaylistId != null) {
+        targetPlId = payload.overwritePlaylistId;
+        const existingPl = lib.playlists().find((p) => p.id === targetPlId);
+        targetTitle = existingPl?.title || payload.title;
+        const rep = lib.replacePlaylistTracks(targetPlId, payload.orderedTrackIds);
+        backup = rep.backup;
+      } else if (effectiveMode === 'create') {
+        const created = lib.createPlaylist(payload.title, payload.parentFolderId);
+        targetPlId = created.id;
+        targetTitle = payload.title;
+        backup = created.backup;
+        lib.addTracksToPlaylist(targetPlId, payload.orderedTrackIds, false);
+      } else {
+        // mark_only: leave original playlist entity order 100% untouched!
+        const activePl =
+          currentList !== null ? lib.playlists().find((p) => p.id === currentList) : undefined;
+        targetTitle = payload.title.trim() || activePl?.title || 'Mix Set';
+      }
+
+      let markedCount = 0;
+      if (effectiveMode === 'mark_only' || payload.markMixOrderInDb !== false) {
+        const markRes = lib.markTrackMixOrder(payload.orderedTrackIds, targetTitle);
+        markedCount = markRes.marked;
+        if (!backup && markRes.backup) backup = markRes.backup;
+      }
+
+      let cuesWritten = 0;
+      let beatsWritten = 0;
+      if (payload.writeCuesAndBeatgrids) {
+        if (payload.beatUpdates.size > 0) {
+          beatsWritten = lib.writeBeatGrids(payload.beatUpdates);
+        }
+        if (payload.updates.size > 0) {
+          cuesWritten = lib.writeQuickCues(payload.updates);
+        }
+      }
+
+      const diskRes = await persistDbChanges(backup, {
+        quiet: true,
+        downloadFallbackOnReadonly: true,
+      });
+
+      refreshLibraryState(lib, targetPlId);
+      setBandVersion((v) => v + 1);
+      if (effectiveMode !== 'mark_only' && targetPlId !== null) {
+        const ids = lib.playlistTracks(targetPlId);
+        setVisibleIds(new Set(ids));
+        setTracksHeader(`${targetTitle}  -  ${ids.length} track(s)`);
+        setCurrentList(targetPlId);
+      }
+
+      const cueSuffix =
+        cuesWritten > 0 || beatsWritten > 0
+          ? ` + ${cuesWritten} cues / ${beatsWritten} beatgrids`
+          : '';
+      const markSuffix =
+        markedCount > 0
+          ? ` + marked ${markedCount} track(s) in DB ([Mix #01] Comment & playOrder)`
+          : '';
+      const diskNote = diskRes.saved
+        ? `Written directly to Engine DJ database: ${lib.dbPath}`
+        : diskRes.downloaded
+        ? `Exported updated m.db file — replace your Engine Library/Database2/m.db with Engine DJ closed.`
+        : diskRes.error
+        ? `Disk write warning: ${diskRes.error}. Changes are in session — click "Save m.db..." to export.`
+        : lib.isDemo
+        ? `Saved into active Demo session (open your real Engine DJ m.db folder above to write to disk).`
+        : `Changes kept in session — click "Save m.db..." to export.`;
+
+      if (effectiveMode === 'mark_only') {
+        setStatus(
+          `Marked mix order (#01..#${String(payload.orderedTrackIds.length).padStart(2, '0')}) on ${markedCount} track(s) in Engine DJ DB while keeping original playlist order${cueSuffix}.`
+        );
+        showAlert(
+          APP_NAME,
+          `Marked mix order ([Mix #01] in Comments & playOrder) on ${markedCount} track(s) in Engine DJ m.db while keeping your original playlist track order untouched${cueSuffix}.\n\nBackup created: ${diskRes.backupPath || backup}\n${diskNote}`
+        );
+      } else {
+        const actionVerb = effectiveMode === 'overwrite' ? 'Updated' : 'Created';
+        const preservedNote =
+          effectiveMode === 'create' ? ' (original playlist order kept intact)' : '';
+        setStatus(
+          `${actionVerb} playlist "${targetTitle}" (${payload.orderedTrackIds.length} tracks in mix order${preservedNote})${markSuffix}${cueSuffix}.`
+        );
+        showAlert(
+          APP_NAME,
+          `${actionVerb} Engine DJ playlist "${targetTitle}" with ${payload.orderedTrackIds.length} track(s) in mix order${preservedNote}${markSuffix}${cueSuffix}.\n\nBackup created: ${diskRes.backupPath || backup}\n${diskNote}`
+        );
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setStatus(`Failed to write playlist to Engine DJ database: ${msg}`);
+      showAlert('Engine DJ Database Write Error', msg, 'error');
+    }
+  };
+
+  const handleClearMixMarks = async (trackIds: number[]) => {
+    if (!lib || !trackIds.length) return;
+    try {
+      const { cleared, backup } = lib.clearTrackMixOrderMarks(trackIds);
+      if (cleared > 0) {
+        await persistDbChanges(backup, {
+          quiet: true,
+          downloadFallbackOnReadonly: true,
+        });
+        refreshLibraryState(lib, currentList);
+        setBandVersion((v) => v + 1);
+        setStatus(`Cleared [Mix #] database markers from ${cleared} track(s).`);
+      } else {
+        setStatus('No [Mix #] database markers found on the selected tracks.');
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      showAlert('Engine DJ Database Error', msg, 'error');
+    }
+  };
+
+  // Booth Dark Mode class sync on <html>
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', cfg.theme === 'dark');
+  }, [cfg.theme]);
+
   // Audio element setup
   useEffect(() => {
     const audio = new Audio();
@@ -818,19 +1028,33 @@ export default function App() {
     return () => window.removeEventListener('click', closeMenus);
   }, []);
 
-  // Fullscreen sync
+  // Fullscreen / Maximized Window Sync (keeps top bar in desktop & PWA)
   const toggleFullScreen = useCallback(() => {
+    if (isDesktopApp()) {
+      void toggleDesktopFullScreen().then((next) => {
+        setFullScreen(next);
+        userExitedFsRef.current = !next;
+        setStatus(
+          next
+            ? 'Full screen (maximized with top bar) - press F11 or click Full screen to restore.'
+            : 'Restored window size.'
+        );
+      });
+      return;
+    }
     if (!document.fullscreenElement) {
       document.documentElement
         .requestFullscreen?.()
         .then(() => {
           setFullScreen(true);
+          userExitedFsRef.current = false;
           setStatus('Full screen - press Esc or F11 to go back.');
         })
         .catch(() => {
           setFullScreen((v) => !v);
         });
     } else {
+      userExitedFsRef.current = true;
       document.exitFullscreen?.().then(() => {
         setFullScreen(false);
         setStatus('Back to the window.');
@@ -839,8 +1063,53 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (isDesktopApp()) {
+      let active = true;
+      void getDesktopFullScreen().then((isFs) => {
+        if (!active) return;
+        if (!isFs && !userExitedFsRef.current) {
+          void setDesktopFullScreen(true).then((updated) => {
+            if (active) setFullScreen(updated);
+          });
+        } else {
+          setFullScreen(isFs);
+        }
+      });
+      const unsub = subscribeDesktopFullScreen((isFs) => {
+        if (!isFs) userExitedFsRef.current = true;
+        setFullScreen(isFs);
+      });
+      const onDesktopKey = (e: KeyboardEvent) => {
+        if (e.key === 'F11') {
+          e.preventDefault();
+          toggleFullScreen();
+        }
+      };
+      window.addEventListener('keydown', onDesktopKey);
+      return () => {
+        active = false;
+        unsub();
+        window.removeEventListener('keydown', onDesktopKey);
+      };
+    }
+
+    // Installed PWA standalone window: expand to fill available screen while keeping top bar
+    if (
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(display-mode: standalone)').matches
+    ) {
+      try {
+        window.moveTo(0, 0);
+        window.resizeTo(window.screen.availWidth, window.screen.availHeight);
+      } catch {
+        // Ignored if browser blocks window resize
+      }
+    }
+
     const onFsChange = () => {
-      setFullScreen(Boolean(document.fullscreenElement));
+      const active = Boolean(document.fullscreenElement);
+      setFullScreen(active);
+      if (!active) userExitedFsRef.current = true;
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'F11') {
@@ -923,7 +1192,11 @@ export default function App() {
   const togglePlay = useCallback(async () => {
     const firstId = Array.from(selectedTracks)[0];
     const activeTrack =
-      (playingTrackId !== null && (workspaceMode === 'dexicon' || !firstId || firstId === playingTrackId)
+      (playingTrackId !== null &&
+      (workspaceMode === 'dexicon' ||
+        workspaceMode === 'beatgrid_audit' ||
+        !firstId ||
+        firstId === playingTrackId)
         ? rows.find((r) => r.id === playingTrackId)
         : undefined) || rows.find((r) => r.id === firstId);
     if (!activeTrack) {
@@ -969,11 +1242,19 @@ export default function App() {
     return list.filter((t) => matchesParsedQuery(t, parsedCueFilter, lib));
   }, [currentList, filterText, lib, parsedCueFilter, rows, visibleIds]);
 
+  const cueTrackVirtualizer = useVirtualizer({
+    count: visibleTracks.length,
+    getScrollElement: () => cueTableScrollRef.current,
+    estimateSize: () => 30,
+    overscan: 15,
+  });
+
   const selectedTrackCuePreview = useMemo(() => {
     const empty = {
       cues: [] as ReturnType<typeof trackCuePreview>['cues'],
       total: 0,
       bars: [] as (number | null)[],
+      beat: null as BeatData | null,
       bands: null as energy.BandCurves | null,
       energyRating: null as number | null,
       sections: [] as SongSectionSpan[],
@@ -982,17 +1263,27 @@ export default function App() {
       phraseSyncMatch: null as PhraseSyncMatch | null,
       message: 'Select a track to see its cue points',
     };
-    if (!lib || selectedTracks.size === 0) return empty;
-
-    const tid = Array.from(selectedTracks)[0];
+    const tid = Array.from(selectedTracks)[0] ?? playingTrackId ?? null;
+    if (!lib || tid === null) return empty;
     const track = rows.find((r) => r.id === tid) || null;
-    const { cues, length, bars } = trackCuePreview(lib, track);
+    const { cues, length: rawLength, bars } = trackCuePreview(lib, track);
     const cacheKey = track ? `track_${track.id}_${track.path}` : '';
-    const bands = cacheKey ? energy.bandsForTrack(cacheKey) || null : null;
-    const energyRating = trackEnergyRating(bands);
-
     const pd = lib.performanceData(tid);
     const beat = pd?.beatData ? decodeBeatData(pd.beatData) : null;
+    const sr = beat?.sample_rate || track?.sample_rate || 44100;
+    const cachedBands = cacheKey ? energy.bandsForTrack(cacheKey) || null : null;
+    const bands =
+      cachedBands ||
+      (pd?.overviewWaveFormData
+        ? energy.bandsFromOverviewWaveform(
+            decodeOverviewWaveformData(pd.overviewWaveFormData),
+            sr,
+            rawLength
+          )
+        : null);
+    const length = rawLength > 0 ? rawLength : bands?.durationSec || 0;
+    const energyRating = trackEnergyRating(bands);
+
     const fluidInfo = inspectBeatgrid(beat);
     const autoSections =
       cfg.tracksense_auto !== false && length > 0
@@ -1039,6 +1330,7 @@ export default function App() {
         cues: [],
         total: length,
         bars: [],
+        beat,
         bands,
         energyRating,
         sections,
@@ -1052,6 +1344,7 @@ export default function App() {
       cues,
       total: length,
       bars,
+      beat,
       bands,
       energyRating,
       sections,
@@ -1065,6 +1358,7 @@ export default function App() {
     lib,
     rows,
     selectedTracks,
+    playingTrackId,
     trackViewMap,
     bandVersion,
     phraseSyncDeckId,
@@ -1073,17 +1367,165 @@ export default function App() {
     cfg.phrase_sync,
   ]);
 
+  const activePreviewTrackId = useMemo(
+    () => Array.from(selectedTracks)[0] ?? playingTrackId ?? null,
+    [selectedTracks, playingTrackId]
+  );
+
   const selectedTrackKey = useMemo(() => {
-    if (selectedTracks.size === 0) return null;
-    const tid = Array.from(selectedTracks)[0];
-    return rows.find((r) => r.id === tid)?.key ?? null;
-  }, [rows, selectedTracks]);
+    if (activePreviewTrackId === null) return null;
+    return rows.find((r) => r.id === activePreviewTrackId)?.key ?? null;
+  }, [rows, activePreviewTrackId]);
 
   const primarySelectedTrack = useMemo(() => {
-    if (selectedTracks.size === 0) return null;
-    const tid = Array.from(selectedTracks)[0];
-    return rows.find((r) => r.id === tid) || null;
-  }, [rows, selectedTracks]);
+    if (activePreviewTrackId === null) return null;
+    return rows.find((r) => r.id === activePreviewTrackId) || null;
+  }, [rows, activePreviewTrackId]);
+
+  // Global keyboard numbers 1-8 cue preview listener (Single Deck mode across all workspaces)
+  const triggerCuePreviewPad = useCallback(
+    (padIdx: number) => {
+      if (padIdx < 0 || padIdx >= selectedTrackCuePreview.cues.length) return false;
+      const track = primarySelectedTrack;
+      if (!track) return false;
+      const [label, secs] = selectedTrackCuePreview.cues[padIdx];
+      setActiveCueIdx(padIdx);
+      if (cueHitTimerRef.current) window.clearTimeout(cueHitTimerRef.current);
+      cueHitTimerRef.current = window.setTimeout(() => setActiveCueIdx(null), 1100);
+      void playTrackAt(track, secs).then((ok) => {
+        if (ok) {
+          setStatus(`Cue ${padIdx + 1}: ${label} (${fmtTime(secs * 1000)})`);
+        }
+      });
+      return true;
+    },
+    [playTrackAt, primarySelectedTrack, selectedTrackCuePreview.cues]
+  );
+
+  useEffect(() => {
+    const onGlobalDeckKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && showShortcutsModal) {
+        e.preventDefault();
+        setShowShortcutsModal(false);
+        return;
+      }
+      if (
+        showDualDeck ||
+        previewModal ||
+        showSettings ||
+        dialog ||
+        libraryPickerModal ||
+        pendingReconnect
+      ) {
+        return;
+      }
+      if (e.key === '?' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (!isEditableKeyboardTarget(e.target) && !document.querySelector('.fixed.inset-0')) {
+          e.preventDefault();
+          setShowShortcutsModal((v) => !v);
+          return;
+        }
+      }
+      if (showShortcutsModal) return;
+      // Also skip if any inline overlay modal (e.g. PlaylistPickerModal / Smartlist modal) is open
+      if (document.querySelector('.fixed.inset-0')) return;
+
+      const padIdx = getCuePadNumberFromKeyEvent(e);
+      if (padIdx !== null) {
+        if (triggerCuePreviewPad(padIdx)) {
+          e.preventDefault();
+        }
+        return;
+      }
+
+      const seekRelative = (deltaSec: number, label: string) => {
+        const audio = audioElRef.current;
+        const baseTrack =
+          (playingTrackId !== null ? rows.find((r) => r.id === playingTrackId) : undefined) ||
+          primarySelectedTrack;
+        if (!baseTrack) return;
+        const curSec =
+          audio && playingTrackId === baseTrack.id ? audio.currentTime : playPosMs / 1000;
+        const nextSec = Math.max(0, curSec + deltaSec);
+        if (audio && playingTrackId === baseTrack.id && audio.src) {
+          audio.currentTime = nextSec;
+          setPlayPosMs(nextSec * 1000);
+          setStatus(`${label}: ${fmtTime(nextSec * 1000)}`);
+        } else {
+          void playTrackAt(baseTrack, nextSec);
+        }
+      };
+
+      const transport = getTransportShortcutFromKeyEvent(e);
+      if (transport) {
+        e.preventDefault();
+        const bpm =
+          primarySelectedTrack?.bpmAnalyzed && primarySelectedTrack.bpmAnalyzed > 40
+            ? primarySelectedTrack.bpmAnalyzed
+            : 128;
+        const secPerBar = 240 / bpm;
+        if (transport === 'prev_phrase') {
+          seekRelative(-8 * secPerBar, 'Jump -8 bars');
+        } else if (transport === 'next_phrase') {
+          seekRelative(8 * secPerBar, 'Jump +8 bars');
+        } else if (transport === 'back_4_bars') {
+          seekRelative(-4 * secPerBar, 'Jump -4 bars');
+        } else if (transport === 'fwd_4_bars') {
+          seekRelative(4 * secPerBar, 'Jump +4 bars');
+        } else if (transport === 'audition_mix') {
+          if (!triggerCuePreviewPad(0) && primarySelectedTrack) {
+            setDeckATrackId(primarySelectedTrack.id);
+            setShowDualDeck(true);
+          }
+        }
+        return;
+      }
+
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && !isEditableKeyboardTarget(e.target)) {
+        const tag = e.target instanceof HTMLElement ? e.target.tagName : '';
+        if (e.key === ' ' && tag !== 'BUTTON' && tag !== 'A') {
+          e.preventDefault();
+          void togglePlay();
+        } else if (e.key === 'k' || e.key === 'K') {
+          e.preventDefault();
+          void togglePlay();
+        } else if (e.key === 'j' || e.key === 'J') {
+          e.preventDefault();
+          seekRelative(-10, 'Seek -10s');
+        } else if (e.key === 'l' || e.key === 'L') {
+          e.preventDefault();
+          seekRelative(10, 'Seek +10s');
+        } else if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          seekRelative(-5, 'Seek -5s');
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          seekRelative(5, 'Seek +5s');
+        }
+      }
+    };
+    window.addEventListener('keydown', onGlobalDeckKey);
+    return () => window.removeEventListener('keydown', onGlobalDeckKey);
+  }, [
+    showDualDeck,
+    previewModal,
+    showSettings,
+    dialog,
+    libraryPickerModal,
+    pendingReconnect,
+    showShortcutsModal,
+    triggerCuePreviewPad,
+    playingTrackId,
+    rows,
+    primarySelectedTrack,
+    playPosMs,
+    playTrackAt,
+    togglePlay,
+  ]);
+
+  const handleDexiconSelectedIds = useCallback((ids: Set<number>) => {
+    if (ids.size > 0) setSelectedTracks(new Set(ids));
+  }, []);
 
   const trackPlaylistsIndex = useMemo(
     () => buildTrackPlaylistsIndex(lib, playlists),
@@ -1113,17 +1555,22 @@ export default function App() {
     return { playlistCount: plTicks.size, tracks };
   }, [lib, plTicks, rows]);
 
-  // Background audio band computation for RGB waveform preview & energy meter on selected track
+  // Background audio band computation & persistent cache hydration for waveform preview
   useEffect(() => {
-    if (!lib || selectedTracks.size === 0) return;
-    const tid = Array.from(selectedTracks)[0];
-    const track = rows.find((r) => r.id === tid);
+    if (!lib || activePreviewTrackId === null) return;
+    const track = rows.find((r) => r.id === activePreviewTrackId);
     if (!track) return;
     const cacheKey = `track_${track.id}_${track.path}`;
     if (energy.bandsForTrack(cacheKey)) return;
 
     let cancelled = false;
     (async () => {
+      const cached = await energy.hydrateBandCache(cacheKey);
+      if (cached) {
+        if (!cancelled) setBandVersion((v) => v + 1);
+        return;
+      }
+      if (cancelled) return;
       const src = await resolveAudioForTrack(track);
       if (!src || cancelled) return;
       try {
@@ -1141,7 +1588,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [lib, rows, selectedTracks, resolveAudioForTrack]);
+  }, [lib, rows, activePreviewTrackId, resolveAudioForTrack]);
 
   // ------------------------------------------------------------- Playlist Tree
 
@@ -1184,6 +1631,70 @@ export default function App() {
     [favPlaylistSet, playlists]
   );
 
+  const handleCueGenDropOnPlaylist = async (
+    e: React.DragEvent,
+    targetListId: number | null,
+    mode: 'into' | 'before' | 'root' | 'fav'
+  ) => {
+    setDndCueOver(null);
+    if (!lib) return;
+    const payload = readRcgDrop(e);
+    if (!payload) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (payload.kind === 'tracks') {
+      if (targetListId === null) return;
+      const { added, skipped, backup } = lib.addTracksToPlaylist(
+        targetListId,
+        payload.trackIds,
+        true
+      );
+      const plName = playlists.find((p) => p.id === targetListId)?.title || 'playlist';
+      refreshLibraryState(lib, currentList);
+      await persistDbChanges(backup, { quiet: true, downloadFallbackOnReadonly: false });
+      setStatus(
+        `Added ${added} track(s) to "${plName}"${skipped ? ` (${skipped} already there)` : ''}.`
+      );
+      return;
+    }
+
+    if (payload.kind === 'playlist') {
+      if (mode === 'fav') {
+        if (!favPlaylistSet.has(payload.playlistId)) {
+          toggleFavoritePlaylist(payload.playlistId);
+        }
+        return;
+      }
+      if (mode === 'root') {
+        const res = lib.movePlaylist(payload.playlistId, null, null);
+        if (res.moved) {
+          refreshLibraryState(lib, currentList);
+          await persistDbChanges(res.backup, { quiet: true, downloadFallbackOnReadonly: false });
+          setStatus('Moved playlist to Top Level in Engine DJ database.');
+        }
+        return;
+      }
+      if (targetListId === null || targetListId === payload.playlistId) return;
+      const targetPl = playlists.find((p) => p.id === targetListId);
+      const newParent = mode === 'before' ? (targetPl?.parent ?? null) : targetListId;
+      const insertBefore = mode === 'before' ? targetListId : null;
+      const res = lib.movePlaylist(payload.playlistId, newParent, insertBefore);
+      if (res.moved) {
+        if (mode === 'into') {
+          setExpandedPl((prev) => new Set(prev).add(targetListId));
+        }
+        refreshLibraryState(lib, currentList);
+        await persistDbChanges(res.backup, { quiet: true, downloadFallbackOnReadonly: false });
+        setStatus(
+          mode === 'before'
+            ? `Reordered playlist before "${targetPl?.title || 'target'}".`
+            : `Moved playlist into "${targetPl?.title || 'folder'}".`
+        );
+      }
+    }
+  };
+
   const renderPlaylistNodes = (parentId: number | null, depth = 0): React.ReactNode => {
     const children = playlistsByParent.get(parentId) || [];
     return children.map((p) => {
@@ -1195,10 +1706,47 @@ export default function App() {
       const isTicked = plTicks.has(p.id);
       const isFav = favPlaylistSet.has(p.id);
       const colorHex = playlistColors[String(p.id)] || '';
+      const isDropInto = dndCueOver?.kind === 'pl-into' && dndCueOver.id === p.id;
+      const isDropBefore = dndCueOver?.kind === 'pl-before' && dndCueOver.id === p.id;
 
       return (
         <React.Fragment key={p.id}>
           <div
+            draggable
+            onDragStart={(e) =>
+              startRcgDrag(e, { kind: 'playlist', playlistId: p.id, source: 'cue_gen' }, p.title)
+            }
+            onDragEnd={() => {
+              endRcgDrag();
+              setDndCueOver(null);
+            }}
+            onDragOver={(e) => {
+              const peek = peekRcgDrag(e);
+              if (!peek) return;
+              if (peek.kind === 'playlist' && peek.playlistId === p.id) return;
+              e.preventDefault();
+              e.dataTransfer.dropEffect = peek.kind === 'tracks' ? 'copy' : 'move';
+              if (peek.kind === 'playlist') {
+                const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                const nearTop = e.clientY - rect.top < 6 || e.shiftKey;
+                const nextKind = nearTop ? 'pl-before' : 'pl-into';
+                if (dndCueOver?.kind !== nextKind || dndCueOver.id !== p.id) {
+                  setDndCueOver({ kind: nextKind, id: p.id });
+                }
+              } else if (dndCueOver?.kind !== 'pl-into' || dndCueOver.id !== p.id) {
+                setDndCueOver({ kind: 'pl-into', id: p.id });
+              }
+            }}
+            onDragLeave={() => {
+              if (dndCueOver?.id === p.id) setDndCueOver(null);
+            }}
+            onDrop={(e) => {
+              const mode =
+                dndCueOver?.kind === 'pl-before' && dndCueOver.id === p.id
+                  ? 'before'
+                  : 'into';
+              void handleCueGenDropOnPlaylist(e, p.id, mode);
+            }}
             onClick={(e) => {
               if (e.ctrlKey || e.metaKey) {
                 togglePlTick(p.id);
@@ -1213,9 +1761,13 @@ export default function App() {
               setPlContextMenu({ x: e.clientX, y: e.clientY, lid: p.id });
             }}
             className={`group flex items-center justify-between pr-2 py-1 text-[13px] cursor-pointer select-none transition-colors ${
-              isSelected
-                ? 'bg-[#e0f2fe] text-[#0c2432] font-medium'
-                : 'hover:bg-[#f1f5f9] text-[#141b26]'
+              isDropBefore ? 'border-t-2 border-[#0891b2] dark:border-cyan-400' : ''
+            } ${
+              isDropInto
+                ? 'bg-[#bae6fd] dark:bg-cyan-900/70 ring-1 ring-inset ring-[#0891b2] dark:ring-cyan-400 text-[#0c2432] dark:text-cyan-100 font-medium'
+                : isSelected
+                ? 'bg-[#e0f2fe] dark:bg-cyan-950/70 text-[#0c2432] dark:text-cyan-200 font-medium'
+                : 'hover:bg-[#f1f5f9] dark:hover:bg-slate-800/80 text-[#141b26] dark:text-slate-200'
             }`}
             style={{
               paddingLeft: `${8 + depth * 16}px`,
@@ -1235,7 +1787,7 @@ export default function App() {
                       return next;
                     });
                   }}
-                  className="p-0.5 text-[#4b586e] hover:text-[#0891b2] shrink-0 cursor-pointer"
+                  className="p-0.5 text-[#4b586e] dark:text-slate-400 hover:text-[#0891b2] dark:hover:text-cyan-400 shrink-0 cursor-pointer"
                 >
                   {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                 </button>
@@ -1244,26 +1796,26 @@ export default function App() {
               )}
               {colorHex && (
                 <span
-                  className="w-2 h-2 rounded-full shrink-0 border border-black/10"
+                  className="w-2 h-2 rounded-full shrink-0 border border-black/10 dark:border-white/20"
                   style={{ backgroundColor: colorHex }}
                 />
               )}
               {hasKids ? (
                 isExpanded ? (
-                  <FolderOpen size={13} className="text-[#0891b2] shrink-0" />
+                  <FolderOpen size={13} className="text-[#0891b2] dark:text-cyan-400 shrink-0" />
                 ) : (
-                  <Folder size={13} className="text-[#d97706] shrink-0" />
+                  <Folder size={13} className="text-[#d97706] dark:text-amber-400 shrink-0" />
                 )
               ) : (
                 <ListMusic
                   size={13}
-                  className={isSelected ? 'text-[#0891b2] shrink-0' : 'text-[#64748b] shrink-0'}
+                  className={isSelected ? 'text-[#0891b2] dark:text-cyan-400 shrink-0' : 'text-[#64748b] dark:text-slate-400 shrink-0'}
                 />
               )}
               <span className="truncate">
                 {p.title}
                 {p.count > 0 && (
-                  <span className="text-[#4b586e] ml-1.5 font-mono-num text-[11px]">
+                  <span className="text-[#4b586e] dark:text-slate-400 ml-1.5 font-mono-num text-[11px]">
                     ({p.count})
                   </span>
                 )}
@@ -1281,7 +1833,7 @@ export default function App() {
                 className={`p-0.5 cursor-pointer transition-opacity ${
                   isFav
                     ? 'text-[#f59e0b] opacity-100'
-                    : 'text-[#cbd5e1] opacity-0 group-hover:opacity-100 hover:text-[#f59e0b]'
+                    : 'text-[#cbd5e1] dark:text-slate-600 opacity-0 group-hover:opacity-100 hover:text-[#f59e0b]'
                 }`}
               >
                 <Pin size={11} />
@@ -1294,7 +1846,9 @@ export default function App() {
                 }}
                 title="Tick playlist for batch actions"
                 className={`w-6 text-center font-mono-num text-[11px] shrink-0 cursor-pointer ${
-                  isTicked ? 'text-[#0891b2] font-bold' : 'text-[#64748b]/60 hover:text-[#141b26]'
+                  isTicked
+                    ? 'text-[#0891b2] dark:text-cyan-400 font-bold'
+                    : 'text-[#64748b]/60 dark:text-slate-500 hover:text-[#141b26] dark:hover:text-slate-200'
                 }`}
               >
                 {isTicked ? '[x]' : '[ ]'}
@@ -1791,6 +2345,7 @@ export default function App() {
 
     let updates: Map<number, Uint8Array>;
     let beatUpdates: Map<number, { beatData: Uint8Array; bpm?: number }>;
+    let loopUpdates: Map<number, { loops: Uint8Array; activeOnLoadMask: number }>;
     let report: Awaited<ReturnType<typeof buildPlan>>['report'];
     let previews: Map<number, PreviewPlanItem>;
     try {
@@ -1815,6 +2370,7 @@ export default function App() {
       );
       updates = res.updates;
       beatUpdates = res.beatUpdates;
+      loopUpdates = res.loopUpdates;
       report = res.report;
       previews = res.previews;
     } finally {
@@ -1865,6 +2421,12 @@ export default function App() {
         if (!approved.has(tid)) {
           updates.delete(tid);
           beatUpdates.delete(tid);
+          loopUpdates.delete(tid);
+        }
+      }
+      for (const tid of Array.from(loopUpdates.keys())) {
+        if (!approved.has(tid)) {
+          loopUpdates.delete(tid);
         }
       }
       if (updates.size === 0) {
@@ -1875,6 +2437,9 @@ export default function App() {
       let msg = `${updates.size} unique track(s)${scopeSuffix} will get new hot cues.`;
       if (beatUpdates.size > 0) {
         msg += `\n${beatUpdates.size} track(s) will also get Fluid Beatgrid multi-anchor timing.`;
+      }
+      if (loopUpdates.size > 0) {
+        msg += `\n${loopUpdates.size} track(s) will also get saved phrase loops (Mix-In / Drop / Break / Mix-Out).`;
       }
       if (skipped) msg += `\n${skipped} track(s) already have cues and will be skipped.`;
       msg += `\n\nA backup of m.db is made first.\nEngine DJ must be closed for this to work.\n\nWrite now?`;
@@ -1897,6 +2462,10 @@ export default function App() {
     const bak = lib.backup();
     if (beatUpdates.size > 0) {
       lib.writeBeatGrids(beatUpdates);
+    }
+    let loopsWritten = 0;
+    if (loopUpdates.size > 0) {
+      loopsWritten = lib.writeLoops(loopUpdates);
     }
     const written = lib.writeQuickCues(
       updates,
@@ -1921,6 +2490,8 @@ export default function App() {
 
     const fluidSuffix =
       beatUpdates.size > 0 ? ` + ${beatUpdates.size} Fluid Beatgrid(s)` : '';
+    const loopSuffix =
+      loopsWritten > 0 ? ` + ${loopsWritten} saved loop set(s)` : '';
     const tail = skipped ? ` (${skipped} skipped)` : '';
     const savedNote = diskRes.saved
       ? `Saved directly to ${lib.dbPath}.`
@@ -1929,13 +2500,13 @@ export default function App() {
       : `Use Export m.db in the Update menu to save to disk.`;
     setStatus(
       diskRes.saved
-        ? `Wrote cues to ${written} track(s)${scopeSuffix}${fluidSuffix}${tail} and saved m.db. Backup: ${diskRes.backupPath || bak}`
-        : `Wrote cues to ${written} track(s)${scopeSuffix}${fluidSuffix}${tail}. Backup: ${bak}`
+        ? `Wrote cues to ${written} track(s)${scopeSuffix}${fluidSuffix}${loopSuffix}${tail} and saved m.db. Backup: ${diskRes.backupPath || bak}`
+        : `Wrote cues to ${written} track(s)${scopeSuffix}${fluidSuffix}${loopSuffix}${tail}. Backup: ${bak}`
     );
     if (written === updates.size) {
       showAlert(
         APP_NAME,
-        `Wrote hot cues to ${written} track(s)${scopeSuffix}${fluidSuffix}${tail}.\n\nBackup created: ${diskRes.backupPath || bak}\n${savedNote}`
+        `Wrote hot cues to ${written} track(s)${scopeSuffix}${fluidSuffix}${loopSuffix}${tail}.\n\nBackup created: ${diskRes.backupPath || bak}\n${savedNote}`
       );
     }
     return { written, skipped };
@@ -1951,7 +2522,19 @@ export default function App() {
       showAlert(APP_NAME, 'Select one or more tracks first.');
       return;
     }
-    const target = rows.filter((r) => selectedTracks.has(r.id));
+    const selectedList = rows.filter((r) => selectedTracks.has(r.id));
+    const respectLock = cfg.respect_beatgrid_lock !== false;
+    const lockedCount = respectLock ? selectedList.filter((r) => r.isBeatGridLocked).length : 0;
+    const target = respectLock ? selectedList.filter((r) => !r.isBeatGridLocked) : selectedList;
+    if (target.length === 0) {
+      showAlert(
+        'Beatgrid Locked',
+        `All ${lockedCount} selected track(s) have Beatgrid Lock enabled in Engine DJ.\n\nUnlock the track beatgrid first (in Lexicon Tags or Beatgrid Audit) or uncheck "Respect Engine DJ Beatgrid Lock" in Settings.`,
+        'warning'
+      );
+      return;
+    }
+
     setBusy(true);
     cancelFlagRef.current = false;
     setProgressState({
@@ -1998,20 +2581,23 @@ export default function App() {
             bands.tempoFps,
             bands.tempoEnv,
             beat,
-            t.bpmAnalyzed || 128
+            t.bpmAnalyzed || 128,
+            bands.tempoLowEnv
           );
         } else if (src?.buffer) {
           res = analyzeFluidBeatgridFromAudio(src.buffer, beat, t.bpmAnalyzed || 128);
         }
         if (!res) continue;
         analyzedCount++;
-        if (res.changed && res.info.isFluid) {
+        if (res.changed) {
           beatUpdates.set(t.id, {
             beatData: encodeBeatData(res.beatData),
             bpm: res.info.avgBpm,
           });
           details.push(
-            `${t.title}: ${res.info.minBpm.toFixed(1)}–${res.info.maxBpm.toFixed(1)} BPM (${res.info.segments.length} segments)`
+            res.info.isFluid
+              ? `${t.title}: Fluid ${res.info.minBpm.toFixed(1)}–${res.info.maxBpm.toFixed(1)} BPM (${res.info.segments.length} segments)`
+              : `${t.title}: Phase-locked ${res.info.avgBpm.toFixed(2)} BPM`
           );
         } else {
           details.push(`${t.title}: steady ${res.info.avgBpm.toFixed(1)} BPM`);
@@ -2025,7 +2611,7 @@ export default function App() {
     if (beatUpdates.size > 0) {
       const bak = lib.backup();
       lib.writeBeatGrids(beatUpdates);
-      await lib.saveToDisk(bak);
+      await persistDbChanges(bak, { quiet: true, downloadFallbackOnReadonly: true });
       refreshLibraryState(lib, currentList);
       setBandVersion((v) => v + 1);
     }
@@ -2039,16 +2625,62 @@ export default function App() {
       return;
     }
 
+    const lockNote = lockedCount > 0 ? ` (${lockedCount} locked track(s) skipped)` : '';
     setStatus(
       beatUpdates.size > 0
-        ? `Fluid Beatgrid updated ${beatUpdates.size} track(s) with multi-anchor tempo grids.`
-        : `Analyzed ${analyzedCount} track(s) — steady tempo confirmed.`
+        ? `Fluid Beatgrid updated ${beatUpdates.size} track(s) with multi-anchor tempo grids.${lockNote}`
+        : `Analyzed ${analyzedCount} track(s) — steady tempo confirmed.${lockNote}`
     );
     showAlert(
       'Fluid Beatgrid analysis',
-      `Scanned ${analyzedCount} track(s); saved multi-anchor Fluid Beatgrid on ${beatUpdates.size} track(s).\n\n${details.slice(0, 10).join('\n')}`,
+      `Scanned ${analyzedCount} track(s); saved multi-anchor Fluid Beatgrid on ${beatUpdates.size} track(s).${lockNote}\n\n${details.slice(0, 10).join('\n')}`,
       'info'
     );
+  };
+
+  const handleAuditFixesApplied = async (summary: {
+    updatedTracks: number;
+    beatGridsFixed: number;
+    waveformsFixed: number;
+    lengthsSynced: number;
+    cuesRealigned: number;
+    backup: string | null;
+    fixedTrackKeys: string[];
+  }) => {
+    if (!lib) return;
+    const diskRes = await persistDbChanges(summary.backup, {
+      quiet: true,
+      downloadFallbackOnReadonly: true,
+    });
+    refreshLibraryState(lib, currentList);
+    if (currentList !== null && lib.playlists().some((p) => p.id === currentList)) {
+      const ids = lib.playlistTracks(currentList);
+      setVisibleIds(new Set(ids));
+    }
+    setBandVersion((v) => v + 1);
+
+    const diskNote = diskRes.saved
+      ? `Saved directly to ${lib.dbPath}`
+      : diskRes.downloaded
+      ? `Exported updated m.db`
+      : `Updated in session (click Save m.db... to export)`;
+
+    setStatus(
+      `Applied beatgrid/waveform fixes to ${summary.updatedTracks} track(s) ` +
+        `(${summary.beatGridsFixed} beatgrids, ${summary.waveformsFixed} waveforms` +
+        `${summary.cuesRealigned > 0 ? `, ${summary.cuesRealigned} cue sets re-aligned` : ''}). ${diskNote}`
+    );
+  };
+
+  const handleUnlockTrackGrid = async (trackId: number) => {
+    if (!lib) return;
+    const { updated, backup } = lib.setTrackBeatGridLocked([trackId], false);
+    if (updated > 0) {
+      await persistDbChanges(backup, { quiet: true, downloadFallbackOnReadonly: true });
+      refreshLibraryState(lib, currentList);
+      setBandVersion((v) => v + 1);
+      setStatus(`Unlocked Engine DJ beatgrid for track #${trackId}.`);
+    }
   };
 
   const handleGenerateTickedPlaylists = async (explicitListIds?: number[]) => {
@@ -3469,7 +4101,7 @@ export default function App() {
       : modeKey;
 
   return (
-    <div className="h-screen w-screen bg-[#f4f6fa] text-[#141b26] flex flex-col overflow-hidden select-none">
+    <div className="h-screen w-screen bg-[#f4f6fa] dark:bg-slate-950 text-[#141b26] dark:text-slate-100 flex flex-col overflow-hidden select-none">
       {/* Hidden native inputs */}
       <input
         ref={dbInputRef}
@@ -3578,29 +4210,59 @@ export default function App() {
       {/* Header */}
       <header className="px-4 pt-2.5 pb-1 flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-7 h-7 rounded-md bg-[#ffffff] border border-[#0891b2]/35 flex items-center justify-center shrink-0 shadow-2xs">
-            <Disc3 size={16} className="text-[#0891b2]" />
+          <div className="w-7 h-7 rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#0891b2]/35 dark:border-cyan-500/40 flex items-center justify-center shrink-0 shadow-2xs">
+            <Disc3 size={16} className="text-[#0891b2] dark:text-cyan-400" />
           </div>
           <div className="flex items-baseline gap-2.5 min-w-0">
-            <h1 className="text-[17px] font-bold tracking-tight text-[#141b26] whitespace-nowrap">
+            <h1 className="text-[17px] font-bold tracking-tight text-[#141b26] dark:text-slate-100 whitespace-nowrap">
               {APP_NAME}
             </h1>
-            <span className="text-[12px] text-[#4b586e] truncate">
+            <span className="text-[12px] text-[#4b586e] dark:text-slate-400 truncate">
               hot cues straight into your Engine DJ library
             </span>
           </div>
         </div>
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              const nextTheme = cfg.theme === 'dark' ? 'light' : 'dark';
+              persistConfig({ theme: nextTheme });
+            }}
+            title={cfg.theme === 'dark' ? 'Switch to Light Studio mode' : 'Switch to Booth Dark Mode'}
+            className="px-2 py-1 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#eef2f7] dark:hover:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 text-[12px] flex items-center gap-1.5 cursor-pointer transition-colors"
+          >
+            {cfg.theme === 'dark' ? (
+              <>
+                <Sun size={13} className="text-amber-400" />
+                <span>Light</span>
+              </>
+            ) : (
+              <>
+                <Moon size={13} className="text-[#0891b2]" />
+                <span>Dark</span>
+              </>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowShortcutsModal(true)}
+            title="Keyboard Shortcuts (?)"
+            className="px-2 py-1 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#eef2f7] dark:hover:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 text-[#4b586e] dark:text-slate-300 text-[12px] flex items-center gap-1 cursor-pointer transition-colors"
+          >
+            <HelpCircle size={13} />
+            <span className="font-mono-num">?</span>
+          </button>
           <PWAInstallButton />
-          <div className="text-[12px] text-[#4b586e] font-mono-num shrink-0">
+          <div className="text-[12px] text-[#4b586e] dark:text-slate-400 font-mono-num shrink-0">
             v{APP_VERSION}
           </div>
         </div>
       </header>
 
       {/* Top Database Bar */}
-      <div className="mx-4 mt-1 px-3 py-1.5 rounded-md bg-[#ffffff] border border-[#d6deea] flex flex-wrap items-center gap-2 shrink-0 text-[13px] shadow-2xs">
-        <label className="text-[#141b26] whitespace-nowrap shrink-0 flex items-center gap-1.5 font-medium">
+      <div className="mx-4 mt-1 px-3 py-1.5 rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 flex flex-wrap items-center gap-2 shrink-0 text-[13px] shadow-2xs">
+        <label className="text-[#141b26] dark:text-slate-200 whitespace-nowrap shrink-0 flex items-center gap-1.5 font-medium">
           <span
             title={lib ? 'Connected Engine DJ Library' : 'No Synced Library Connected'}
             className={`inline-block w-2 h-2 rounded-full ${
@@ -3615,7 +4277,7 @@ export default function App() {
           onChange={(e) => {
             void handleLocationDropdownChange(e.target.value);
           }}
-          className="flex-1 min-w-[240px] bg-[#f8fafc] border border-[#cbd5e1] rounded px-2.5 py-1 text-[13px] text-[#141b26] focus:outline-none focus:border-[#0891b2] cursor-pointer"
+          className="flex-1 min-w-[240px] bg-[#f8fafc] dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 rounded px-2.5 py-1 text-[13px] text-[#141b26] dark:text-slate-100 focus:outline-none focus:border-[#0891b2] dark:focus:border-cyan-400 cursor-pointer"
         >
           <option value="__current__">
             {dbPath} — Synced Engine DJ playlists ({playlists.length})
@@ -3655,14 +4317,14 @@ export default function App() {
           type="button"
           onClick={handleFindMyLibrary}
           title="Auto-locate Engine DJ library folder (Engine Library/Database2/m.db)"
-          className="px-3 py-1 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] border border-[#7dd3fc] text-[#0c4a6e] font-medium cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+          className="px-3 py-1 rounded bg-[#e0f2fe] dark:bg-cyan-950/70 hover:bg-[#bae6fd] dark:hover:bg-cyan-900 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-300 font-medium cursor-pointer whitespace-nowrap shrink-0 transition-colors"
         >
           Auto-locate library
         </button>
         <button
           type="button"
           onClick={() => setShowSettings(true)}
-          className="px-3 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+          className="px-3 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
         >
           Settings...
         </button>
@@ -3673,18 +4335,18 @@ export default function App() {
               e.stopPropagation();
               setShowUpdateMenu((v) => !v);
             }}
-            className="px-3 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer whitespace-nowrap transition-colors"
+            className="px-3 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 cursor-pointer whitespace-nowrap transition-colors"
           >
             Update ▾
           </button>
           {showUpdateMenu && (
             <div
               onClick={(e) => e.stopPropagation()}
-              className="absolute right-0 top-full mt-1 w-72 bg-[#ffffff] border border-[#d6deea] text-[#141b26] rounded shadow-lg py-1 z-40 text-[13px]"
+              className="absolute right-0 top-full mt-1 w-72 bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 text-[#141b26] dark:text-slate-100 rounded shadow-lg py-1 z-40 text-[13px]"
             >
-              <div className="px-3 py-1.5 bg-[#f8fafc] border-b border-[#e2e8f0] text-[11px] text-[#4b586e]">
-                <div className="font-semibold text-[#141b26]">Update folder location:</div>
-                <div className="font-mono-num text-[#0891b2] truncate" title={savedBrowserUpdateName || cfg.update_folder || DEFAULTS.update_folder}>
+              <div className="px-3 py-1.5 bg-[#f8fafc] dark:bg-slate-950 border-b border-[#e2e8f0] dark:border-slate-800 text-[11px] text-[#4b586e] dark:text-slate-400">
+                <div className="font-semibold text-[#141b26] dark:text-slate-200">Update folder location:</div>
+                <div className="font-mono-num text-[#0891b2] dark:text-cyan-400 truncate" title={savedBrowserUpdateName || cfg.update_folder || DEFAULTS.update_folder}>
                   {savedBrowserUpdateName || cfg.update_folder || DEFAULTS.update_folder}
                 </div>
               </div>
@@ -3694,7 +4356,7 @@ export default function App() {
                   setShowUpdateMenu(false);
                   handleCheckUpdatesOnline();
                 }}
-                className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] hover:text-[#0c4a6e] cursor-pointer"
+                className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 hover:text-[#0c4a6e] dark:hover:text-cyan-300 cursor-pointer"
               >
                 Check for updates online...
               </button>
@@ -3704,7 +4366,7 @@ export default function App() {
                   setShowUpdateMenu(false);
                   handleUpdateFromFolder();
                 }}
-                className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] hover:text-[#0c4a6e] cursor-pointer"
+                className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 hover:text-[#0c4a6e] dark:hover:text-cyan-300 cursor-pointer"
               >
                 Update from a USB stick / folder...
               </button>
@@ -3714,26 +4376,26 @@ export default function App() {
                   setShowUpdateMenu(false);
                   handleOpenUpdateFolderLocation();
                 }}
-                className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] hover:text-[#0c4a6e] cursor-pointer"
+                className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 hover:text-[#0c4a6e] dark:hover:text-cyan-300 cursor-pointer"
               >
                 Show / open update folder location...
               </button>
-              <div className="my-1 h-px bg-[#e2e8f0]" />
+              <div className="my-1 h-px bg-[#e2e8f0] dark:bg-slate-800" />
               <button
                 type="button"
                 onClick={() => {
                   setShowUpdateMenu(false);
                   handleExportDb();
                 }}
-                className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] hover:text-[#0c4a6e] flex items-center gap-2 cursor-pointer"
+                className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 hover:text-[#0c4a6e] dark:hover:text-cyan-300 flex items-center gap-2 cursor-pointer"
               >
                 <Download size={13} />
                 Save / Export m.db...
               </button>
               {lib && lib.backups.length > 0 && (
                 <>
-                  <div className="my-1 h-px bg-[#e2e8f0]" />
-                  <div className="px-3 py-1 text-[11px] text-[#4b586e]">
+                  <div className="my-1 h-px bg-[#e2e8f0] dark:bg-slate-800" />
+                  <div className="px-3 py-1 text-[11px] text-[#4b586e] dark:text-slate-400">
                     Session backups ({lib.backups.length})
                   </div>
                   {lib.backups.slice(0, 3).map((b, idx) => (
@@ -3744,7 +4406,7 @@ export default function App() {
                         setShowUpdateMenu(false);
                         handleDownloadBackup(idx);
                       }}
-                      className="w-full text-left px-3 py-1 text-[12px] hover:bg-[#e0f2fe] hover:text-[#0c4a6e] truncate cursor-pointer"
+                      className="w-full text-left px-3 py-1 text-[12px] hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 hover:text-[#0c4a6e] dark:hover:text-cyan-300 truncate cursor-pointer"
                     >
                       Save {b.filename}
                     </button>
@@ -3757,9 +4419,9 @@ export default function App() {
       </div>
 
       {/* Workspace Mode Switcher Bar */}
-      <div className="mx-4 mt-1.5 px-3 py-1.5 rounded-md bg-[#ffffff] border border-[#d6deea] flex flex-wrap items-center justify-between gap-2 shrink-0 text-[12.5px] shadow-2xs">
+      <div className="mx-4 mt-1.5 px-3 py-1.5 rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 flex flex-wrap items-center justify-between gap-2 shrink-0 text-[12.5px] shadow-2xs">
         <div className="flex items-center gap-1.5">
-          <span className="text-[11px] font-semibold uppercase tracking-wider text-[#4b586e] mr-1">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-[#4b586e] dark:text-slate-400 mr-1">
             Workspace:
           </span>
           <button
@@ -3768,7 +4430,7 @@ export default function App() {
             className={`px-3 py-1 rounded font-medium flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
               workspaceMode === 'cue_gen'
                 ? 'bg-[#0891b2] text-white'
-                : 'bg-[#f8fafc] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26]'
+                : 'bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200'
             }`}
           >
             <Sparkles size={13} />
@@ -3780,22 +4442,46 @@ export default function App() {
             className={`px-3 py-1 rounded font-medium flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
               workspaceMode === 'dexicon'
                 ? 'bg-[#0891b2] text-white'
-                : 'bg-[#f8fafc] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26]'
+                : 'bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200'
             }`}
           >
             <ListMusic size={13} />
             Dexicon Library Manager
           </button>
+          <button
+            type="button"
+            onClick={() => setWorkspaceMode('playlist_creator')}
+            className={`px-3 py-1 rounded font-medium flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+              workspaceMode === 'playlist_creator'
+                ? 'bg-[#0891b2] text-white'
+                : 'bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200'
+            }`}
+          >
+            <Wand2 size={13} />
+            Playlist Creator
+          </button>
+          <button
+            type="button"
+            onClick={() => setWorkspaceMode('beatgrid_audit')}
+            className={`px-3 py-1 rounded font-medium flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+              workspaceMode === 'beatgrid_audit'
+                ? 'bg-[#0891b2] text-white'
+                : 'bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200'
+            }`}
+          >
+            <Activity size={13} />
+            Beatgrid &amp; Waveform Audit
+          </button>
         </div>
 
-        <div className="flex items-center gap-3 text-[12px] text-[#4b586e]">
+        <div className="flex items-center gap-3 text-[12px] text-[#4b586e] dark:text-slate-400">
           {lib && (
             <span className="font-mono-num">
               {rows.length} track(s) · {playlists.length} playlist(s)
               {lib.dirty ? ' · Unsaved m.db edits' : ''}
             </span>
           )}
-          <label className="flex items-center gap-1.5 cursor-pointer whitespace-nowrap text-[#141b26]">
+          <label className="flex items-center gap-1.5 cursor-pointer whitespace-nowrap text-[#141b26] dark:text-slate-200">
             <input
               type="checkbox"
               checked={fullScreen}
@@ -3857,6 +4543,49 @@ export default function App() {
             }
           }}
           onImportAudioFiles={() => addFilesInputRef.current?.click()}
+          onImportDroppedFiles={(files) => void handleImportFiles(files)}
+          onSelectedIdsChange={handleDexiconSelectedIds}
+        />
+      ) : workspaceMode === 'playlist_creator' ? (
+        <PlaylistCreatorWorkspace
+          lib={lib}
+          rows={rows}
+          playlists={playlists}
+          currentList={currentList}
+          externalSelectedIds={selectedTracks}
+          cfg={cfg}
+          audioSources={{ getAudioForTrack, resolveAudioForTrack }}
+          playingTrackId={playingTrackId}
+          showDualDeck={showDualDeck}
+          onLoadDeckTrack={handleStageDualDeck}
+          onUpdateMixSettings={handleUpdatePlaylistCreatorSettings}
+          onOpenSettings={() => setShowSettings(true)}
+          onPlayTrack={(t) => {
+            setSelectedTracks(new Set([t.id]));
+            void playTrackAt(t);
+          }}
+          onStageDualDeckTransition={handleStageDualDeckTransition}
+          onCommitPlaylist={handleCommitMixPlaylist}
+          onClearMixMarks={handleClearMixMarks}
+          onExportDb={() => handleExportDb()}
+          onStatus={setStatus}
+        />
+      ) : workspaceMode === 'beatgrid_audit' ? (
+        <BeatgridWaveformAuditWorkspace
+          lib={lib}
+          rows={rows}
+          playlists={playlists}
+          currentList={currentList}
+          cfg={cfg}
+          audioSources={{ getAudioForTrack, resolveAudioForTrack }}
+          playingTrackId={playingTrackId}
+          playPosMs={playPosMs}
+          onPlayTrack={(t, seekSec) => void playTrackAt(t, seekSec)}
+          onUnlockTrackGrid={handleUnlockTrackGrid}
+          onFixesApplied={handleAuditFixesApplied}
+          onStatus={setStatus}
+          onAlert={showAlert}
+          onConfirm={askConfirm}
         />
       ) : (
       <>
@@ -3864,11 +4593,11 @@ export default function App() {
       <div className="px-4 py-1.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 shrink-0 text-[13px]">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
           <div className="flex items-center gap-2">
-            <label className="text-[#4b586e] whitespace-nowrap">Mode:</label>
+            <label className="text-[#4b586e] dark:text-slate-400 whitespace-nowrap">Mode:</label>
             <select
               value={currentModeLabel}
               onChange={(e) => handleModeChange(e.target.value)}
-              className="bg-[#ffffff] border border-[#cbd5e1] rounded px-2.5 py-1 text-[13px] text-[#141b26] focus:outline-none focus:border-[#0891b2]"
+              className="bg-[#ffffff] dark:bg-slate-900 border border-[#cbd5e1] dark:border-slate-700 rounded px-2.5 py-1 text-[13px] text-[#141b26] dark:text-slate-100 focus:outline-none focus:border-[#0891b2] dark:focus:border-cyan-400"
             >
               {MODE_LABELS.map((lbl) => (
                 <option key={lbl} value={lbl}>
@@ -3882,7 +4611,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setShowSettings(true)}
-              className="text-[12px] font-medium text-[#0891b2] hover:underline whitespace-nowrap cursor-pointer"
+              className="text-[12px] font-medium text-[#0891b2] dark:text-cyan-400 hover:underline whitespace-nowrap cursor-pointer"
               title="Using learned cue style — click to inspect or turn off in Settings"
             >
               Using my style ({cfg.learned_style.pads.length} pads)
@@ -3890,7 +4619,7 @@ export default function App() {
           )}
 
           <div className="flex items-center gap-2">
-            <label className="text-[#4b586e] whitespace-nowrap">
+            <label className="text-[#4b586e] dark:text-slate-400 whitespace-nowrap">
               Phrase length (bars):
             </label>
             <input
@@ -3903,11 +4632,11 @@ export default function App() {
                 setPhraseBars(v);
                 persistConfig({ phrase_bars: v });
               }}
-              className="w-14 bg-[#ffffff] border border-[#cbd5e1] rounded px-2 py-1 text-[#141b26] font-mono-num focus:outline-none focus:border-[#0891b2]"
+              className="w-14 bg-[#ffffff] dark:bg-slate-900 border border-[#cbd5e1] dark:border-slate-700 rounded px-2 py-1 text-[#141b26] dark:text-slate-100 font-mono-num focus:outline-none focus:border-[#0891b2] dark:focus:border-cyan-400"
             />
           </div>
 
-          <label className="flex items-center gap-1.5 cursor-pointer whitespace-nowrap text-[#141b26]">
+          <label className="flex items-center gap-1.5 cursor-pointer whitespace-nowrap text-[#141b26] dark:text-slate-200">
             <input
               type="checkbox"
               checked={overwrite}
@@ -3921,24 +4650,24 @@ export default function App() {
           </label>
 
           <div className="flex items-center gap-2">
-            <label className="text-[#4b586e] whitespace-nowrap">Filter:</label>
+            <label className="text-[#4b586e] dark:text-slate-400 whitespace-nowrap">Filter:</label>
             <input
               type="text"
               value={filterText}
               onChange={(e) => setFilterText(e.target.value)}
               placeholder='Title, artist, "124-128 8A no cues"...'
-              className="w-56 bg-[#ffffff] border border-[#cbd5e1] rounded px-2.5 py-1 text-[13px] text-[#141b26] focus:outline-none focus:border-[#0891b2]"
+              className="w-56 bg-[#ffffff] dark:bg-slate-900 border border-[#cbd5e1] dark:border-slate-700 rounded px-2.5 py-1 text-[13px] text-[#141b26] dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#0891b2] dark:focus:border-cyan-400"
             />
           </div>
         </div>
 
-        <div className="text-[12px] text-[#4b586e] font-mono-num">
+        <div className="text-[12px] text-[#4b586e] dark:text-slate-400 font-mono-num">
           {playlists.length} synced playlist(s)
         </div>
       </div>
 
       <div className="px-4 pb-1.5 flex items-center justify-between text-[12px] shrink-0">
-        <label className="flex items-center gap-1.5 cursor-pointer text-[#141b26]">
+        <label className="flex items-center gap-1.5 cursor-pointer text-[#141b26] dark:text-slate-200">
           <input
             type="checkbox"
             checked={flatImport}
@@ -3956,7 +4685,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => void handleExportDb()}
-              className="text-[#059669] hover:underline font-medium flex items-center gap-1 cursor-pointer"
+              className="text-[#059669] dark:text-emerald-400 hover:underline font-medium flex items-center gap-1 cursor-pointer"
             >
               <Download size={12} />
               Save / Export updated m.db
@@ -3965,7 +4694,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => attachAudioInputRef.current?.click()}
-            className="text-[#4b586e] hover:text-[#0891b2] flex items-center gap-1 cursor-pointer transition-colors"
+            className="text-[#4b586e] dark:text-slate-400 hover:text-[#0891b2] dark:hover:text-cyan-400 flex items-center gap-1 cursor-pointer transition-colors"
             title="Attach local audio files matching tracks in an external m.db for Web Audio analysis and playback"
           >
             <Music2 size={12} />
@@ -3983,10 +4712,10 @@ export default function App() {
         >
           <div className="flex items-center justify-between pb-1 gap-1">
             <div className="flex items-center gap-2 min-w-0">
-              <span className="text-[11px] font-semibold tracking-wider text-[#0891b2] whitespace-nowrap">
+              <span className="text-[11px] font-semibold tracking-wider text-[#0891b2] dark:text-cyan-400 whitespace-nowrap">
                 PLAYLISTS
               </span>
-              <span className="text-[11px] text-[#4b586e] truncate">
+              <span className="text-[11px] text-[#4b586e] dark:text-slate-400 truncate">
                 {plTicks.size > 0 ? `${plTicks.size} ticked` : 'Ctrl+click to tick'}
               </span>
             </div>
@@ -3994,21 +4723,21 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setPlTicks(new Set())}
-                className="px-2 py-0.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
+                className="px-2 py-0.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer"
               >
                 None
               </button>
               <button
                 type="button"
                 onClick={() => setPlTicks(new Set(playlists.map((p) => p.id)))}
-                className="px-2 py-0.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
+                className="px-2 py-0.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer"
               >
                 All
               </button>
               <button
                 type="button"
                 onClick={() => handleFindDuplicates()}
-                className="px-2 py-0.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
+                className="px-2 py-0.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer"
               >
                 Duplicates
               </button>
@@ -4017,21 +4746,43 @@ export default function App() {
 
           <div
             tabIndex={0}
+            onDragOver={(e) => {
+              const peek = peekRcgDrag(e);
+              if (peek?.kind === 'playlist') {
+                e.preventDefault();
+                if (dndCueOver?.kind !== 'pl-root') setDndCueOver({ kind: 'pl-root' });
+              }
+            }}
+            onDragLeave={(e) => {
+              if (e.currentTarget === e.target && dndCueOver?.kind === 'pl-root') {
+                setDndCueOver(null);
+              }
+            }}
+            onDrop={(e) => {
+              const peek = peekRcgDrag(e);
+              if (peek?.kind === 'playlist') {
+                void handleCueGenDropOnPlaylist(e, null, 'root');
+              }
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Delete') {
                 e.preventDefault();
                 handleDeletePlaylists();
               }
             }}
-            className="flex-1 min-h-0 bg-[#ffffff] border border-[#d6deea] rounded-md overflow-y-auto focus:outline-none focus:border-[#0891b2] shadow-2xs"
+            className={`flex-1 min-h-0 bg-[#ffffff] dark:bg-slate-900 border rounded-md overflow-y-auto focus:outline-none focus:border-[#0891b2] dark:focus:border-cyan-400 shadow-2xs transition-colors ${
+              dndCueOver?.kind === 'pl-root'
+                ? 'border-[#0891b2] dark:border-cyan-400 ring-2 ring-[#0891b2]/25'
+                : 'border-[#d6deea] dark:border-slate-700'
+            }`}
           >
             {playlists.length === 0 ? (
-              <div className="p-4 text-[12px] text-[#4b586e] space-y-2.5">
+              <div className="p-4 text-[12px] text-[#4b586e] dark:text-slate-400 space-y-2.5">
                 {!lib ? (
                   <>
                     <div>
                       No synced Engine DJ library connected. Locate your Engine Library folder or select{' '}
-                      <span className="font-mono-num text-[#141b26]">m.db</span> to load its playlists.
+                      <span className="font-mono-num text-[#141b26] dark:text-slate-200">m.db</span> to load its playlists.
                     </div>
                     <div className="flex flex-wrap gap-2">
                       {pendingReconnect && (
@@ -4059,7 +4810,7 @@ export default function App() {
                             void handleBrowseDb();
                           }
                         }}
-                        className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer whitespace-nowrap"
+                        className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer whitespace-nowrap"
                       >
                         Browse m.db...
                       </button>
@@ -4072,8 +4823,24 @@ export default function App() {
             ) : (
               <>
                 {favoritePlaylistRows.length > 0 && (
-                  <div className="border-b border-[#e2e8f0] pb-1 mb-1">
-                    <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#b45309] flex items-center gap-1">
+                  <div
+                    onDragOver={(e) => {
+                      const peek = peekRcgDrag(e);
+                      if (peek?.kind === 'playlist') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (dndCueOver?.kind !== 'pl-fav') setDndCueOver({ kind: 'pl-fav' });
+                      }
+                    }}
+                    onDragLeave={() => {
+                      if (dndCueOver?.kind === 'pl-fav') setDndCueOver(null);
+                    }}
+                    onDrop={(e) => void handleCueGenDropOnPlaylist(e, null, 'fav')}
+                    className={`border-b border-[#e2e8f0] dark:border-slate-800 pb-1 mb-1 transition-colors ${
+                      dndCueOver?.kind === 'pl-fav' ? 'bg-[#fef3c7]/60 dark:bg-amber-950/40' : ''
+                    }`}
+                  >
+                    <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#b45309] dark:text-amber-400 flex items-center gap-1">
                       <Pin size={10} />
                       Favorites
                     </div>
@@ -4084,11 +4851,31 @@ export default function App() {
                       return (
                         <div
                           key={`cue-fav-${fp.id}`}
+                          draggable
+                          onDragStart={(e) =>
+                            startRcgDrag(
+                              e,
+                              { kind: 'playlist', playlistId: fp.id, source: 'cue_gen' },
+                              fp.title
+                            )
+                          }
+                          onDragEnd={() => {
+                            endRcgDrag();
+                            setDndCueOver(null);
+                          }}
+                          onDragOver={(e) => {
+                            const peek = peekRcgDrag(e);
+                            if (peek?.kind === 'tracks') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                            }
+                          }}
+                          onDrop={(e) => void handleCueGenDropOnPlaylist(e, fp.id, 'into')}
                           onClick={() => selectPlaylistNode(iid)}
                           className={`flex items-center justify-between px-2.5 py-1 text-[12.5px] cursor-pointer transition-colors ${
                             isSel
-                              ? 'bg-[#e0f2fe] text-[#0c2432] font-medium'
-                              : 'hover:bg-[#f1f5f9] text-[#141b26]'
+                              ? 'bg-[#e0f2fe] dark:bg-cyan-950/70 text-[#0c2432] dark:text-cyan-200 font-medium'
+                              : 'hover:bg-[#f1f5f9] dark:hover:bg-slate-800/80 text-[#141b26] dark:text-slate-200'
                           }`}
                         >
                           <div className="flex items-center gap-1.5 min-w-0">
@@ -4100,7 +4887,7 @@ export default function App() {
                             )}
                             <span className="truncate">{fp.title}</span>
                           </div>
-                          <span className="font-mono-num text-[11px] text-[#4b586e] shrink-0">
+                          <span className="font-mono-num text-[11px] text-[#4b586e] dark:text-slate-400 shrink-0">
                             {fp.count}
                           </span>
                         </div>
@@ -4122,18 +4909,18 @@ export default function App() {
           className="w-2.5 cursor-col-resize flex items-center justify-center group shrink-0"
           title="Drag to resize panes"
         >
-          <div className="w-px h-10 bg-[#cbd5e1] group-hover:bg-[#0891b2] transition-colors" />
+          <div className="w-px h-10 bg-[#cbd5e1] dark:bg-slate-700 group-hover:bg-[#0891b2] dark:group-hover:bg-cyan-400 transition-colors" />
         </div>
 
         {/* Right: Tracks */}
         <div className="flex-1 min-w-0 flex flex-col h-full overflow-hidden">
           <div className="flex items-center justify-between pb-1 gap-2">
-            <span className="text-[11px] font-semibold tracking-wider text-[#4b586e] truncate">
+            <span className="text-[11px] font-semibold tracking-wider text-[#4b586e] dark:text-slate-400 truncate">
               {tracksHeader}
             </span>
             <div className="flex items-center gap-2 shrink-0">
               {selectedTrackKey !== null && (
-                <span className="text-[11px] text-[#64748b] hidden sm:inline whitespace-nowrap">
+                <span className="text-[11px] text-[#64748b] dark:text-slate-400 hidden sm:inline whitespace-nowrap">
                   Camelot matches ({keyName(selectedTrackKey)})
                 </span>
               )}
@@ -4144,7 +4931,7 @@ export default function App() {
                 className={`px-2 py-0.5 rounded text-[11px] border flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
                   showRadarDrawer
                     ? 'bg-[#0891b2] border-[#0891b2] text-white font-medium'
-                    : 'bg-[#ffffff] hover:bg-[#e0f2fe] border-[#cbd5e1] text-[#141b26]'
+                    : 'bg-[#ffffff] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200'
                 }`}
               >
                 <Compass size={11} />
@@ -4173,8 +4960,8 @@ export default function App() {
                   title="Lock selected track as Reference Deck A for Phrase Sync comparison"
                   className={`px-2 py-0.5 rounded text-[11px] border flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
                     phraseSyncDeckId !== null
-                      ? 'bg-[#e0f2fe] border-[#7dd3fc] text-[#0c4a6e] font-medium'
-                      : 'bg-[#ffffff] hover:bg-[#eef2f7] border-[#cbd5e1] text-[#141b26]'
+                      ? 'bg-[#e0f2fe] dark:bg-cyan-950/70 border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-300 font-medium'
+                      : 'bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200'
                   }`}
                 >
                   {phraseSyncDeckId !== null ? <Unlock size={11} /> : <Lock size={11} />}
@@ -4192,15 +4979,6 @@ export default function App() {
               if (e.key === ' ') {
                 e.preventDefault();
                 togglePlay();
-              } else if (e.key >= '1' && e.key <= '8') {
-                const padIdx = parseInt(e.key, 10) - 1;
-                if (padIdx < selectedTrackCuePreview.cues.length) {
-                  e.preventDefault();
-                  const firstId = Array.from(selectedTracks)[0];
-                  const track = rows.find((r) => r.id === firstId);
-                  const [, secs] = selectedTrackCuePreview.cues[padIdx];
-                  if (track) playTrackAt(track, secs);
-                }
               } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
                 if (!visibleTracks.length) return;
                 e.preventDefault();
@@ -4213,16 +4991,17 @@ export default function App() {
                 const nextTrack = visibleTracks[nextIdx];
                 if (nextTrack) {
                   setSelectedTracks(new Set([nextTrack.id]));
+                  cueTrackVirtualizer.scrollToIndex(nextIdx, { align: 'auto' });
                   if (playingTrackId !== null) {
                     playTrackAt(nextTrack);
                   }
                 }
               }
             }}
-            className="flex-1 min-h-0 bg-[#ffffff] border border-[#d6deea] rounded-md flex flex-col overflow-hidden focus:outline-none focus:border-[#0891b2] shadow-2xs"
+            className="flex-1 min-h-0 bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 rounded-md flex flex-col overflow-hidden focus:outline-none focus:border-[#0891b2] dark:focus:border-cyan-400 shadow-2xs"
           >
             {/* Headings */}
-            <div className="grid grid-cols-[46px_1.4fr_1fr_64px_52px_50px_180px] bg-[#eef2f7] text-[#4b586e] text-[12px] font-semibold border-b border-[#d6deea] px-2 py-1.5 shrink-0">
+            <div className="grid grid-cols-[46px_1.4fr_1fr_64px_52px_50px_180px] bg-[#eef2f7] dark:bg-slate-950 text-[#4b586e] dark:text-slate-400 text-[12px] font-semibold border-b border-[#d6deea] dark:border-slate-800 px-2 py-1.5 shrink-0">
               <div>ID</div>
               <div>Title</div>
               <div>Artist</div>
@@ -4232,87 +5011,206 @@ export default function App() {
               <div>Status</div>
             </div>
 
-            {/* Rows */}
-            <div className="flex-1 overflow-y-auto divide-y divide-[#e2e8f0]">
+            {/* Virtualized Rows */}
+            <div
+              ref={cueTableScrollRef}
+              onDragOver={(e) => {
+                if (hasExternalFiles(e)) {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'copy';
+                  if (dndCueOver?.kind !== 'track-box') {
+                    setDndCueOver({ kind: 'track-box' });
+                  }
+                }
+              }}
+              onDragLeave={(e) => {
+                if (e.currentTarget === e.target && dndCueOver?.kind === 'track-box') {
+                  setDndCueOver(null);
+                }
+              }}
+              onDrop={(e) => {
+                setDndCueOver(null);
+                if (hasExternalFiles(e)) {
+                  e.preventDefault();
+                  void handleImportFiles(e.dataTransfer.files);
+                }
+              }}
+              className={`flex-1 overflow-y-auto transition-colors ${
+                dndCueOver?.kind === 'track-box'
+                  ? 'bg-[#e0f2fe]/40 dark:bg-cyan-950/40 ring-2 ring-inset ring-[#0891b2] dark:ring-cyan-400'
+                  : ''
+              }`}
+            >
               {visibleTracks.length === 0 ? (
-                <div className="p-6 text-[13px] text-[#4b586e]">
+                <div className="p-6 text-[13px] text-[#4b586e] dark:text-slate-400">
                   {!lib
                     ? 'Connect your synced Engine DJ library to view its playlist tracks.'
                     : visibleIds.size === 0
-                    ? 'Pick a playlist on the left to list its tracks.'
+                    ? 'Pick a playlist on the left to list its tracks (or drop audio files here to import).'
                     : 'No tracks match the filter.'}
                 </div>
               ) : (
-                visibleTracks.map((t, idx) => {
-                  const isSelected = selectedTracks.has(t.id);
-                  const view = trackViewMap.get(t.id);
-                  const dbCueCnt = lib ? existingCueCount(lib.performanceData(t.id)) : 0;
-                  const cueCol = view?.cueCount ?? (dbCueCnt > 0 ? dbCueCnt : '');
-                  const statusCol = view?.status || '';
-                  const bpmVal = t.bpmAnalyzed ? Math.round(t.bpmAnalyzed * 10) / 10 : '';
-                  const keyLabel = keyName(t.key);
-                  const rel =
-                    !isSelected && selectedTrackKey !== null
-                      ? camelotRelation(selectedTrackKey, t.key)
-                      : null;
-                  const keyColorClass = isSelected
-                    ? 'text-[#0c4a6e] font-semibold'
-                    : rel === 'exact'
-                    ? 'text-[#059669] font-bold'
-                    : rel === 'harmonic'
-                    ? 'text-[#0891b2] font-semibold'
-                    : rel === 'relative'
-                    ? 'text-[#7c3aed] font-semibold'
-                    : 'text-[#4b586e]';
-                  const statusColorClass = statusCol.startsWith('queued')
-                    ? 'text-[#059669]'
-                    : statusCol.startsWith('skipped')
-                    ? 'text-[#b45309]'
-                    : statusCol
-                    ? 'text-[#dc2626]'
-                    : 'text-[#4b586e]';
+                <div
+                  className="relative w-full"
+                  style={{ height: `${cueTrackVirtualizer.getTotalSize()}px` }}
+                >
+                  {cueTrackVirtualizer.getVirtualItems().map((vRow) => {
+                    const idx = vRow.index;
+                    const t = visibleTracks[idx];
+                    if (!t) return null;
+                    const isSelected = selectedTracks.has(t.id);
+                    const view = trackViewMap.get(t.id);
+                    const dbCueCnt = lib ? existingCueCount(lib.performanceData(t.id)) : 0;
+                    const cueCol = view?.cueCount ?? (dbCueCnt > 0 ? dbCueCnt : '');
+                    const statusCol = view?.status || '';
+                    const bpmVal = t.bpmAnalyzed ? Math.round(t.bpmAnalyzed * 10) / 10 : '';
+                    const keyLabel = keyName(t.key);
+                    const rel =
+                      !isSelected && selectedTrackKey !== null
+                        ? camelotRelation(selectedTrackKey, t.key)
+                        : null;
+                    const keyColorClass = isSelected
+                      ? 'text-[#0c4a6e] dark:text-cyan-200 font-semibold'
+                      : rel === 'exact'
+                      ? 'text-[#059669] dark:text-emerald-400 font-bold'
+                      : rel === 'harmonic'
+                      ? 'text-[#0891b2] dark:text-cyan-400 font-semibold'
+                      : rel === 'relative'
+                      ? 'text-[#7c3aed] dark:text-violet-400 font-semibold'
+                      : 'text-[#4b586e] dark:text-slate-400';
+                    const statusColorClass = statusCol.startsWith('queued')
+                      ? 'text-[#059669] dark:text-emerald-400'
+                      : statusCol.startsWith('skipped')
+                      ? 'text-[#b45309] dark:text-amber-400'
+                      : statusCol
+                      ? 'text-[#dc2626] dark:text-red-400'
+                      : 'text-[#4b586e] dark:text-slate-400';
+                    const isTrackDrop =
+                      dndCueOver?.kind === 'track' && dndCueOver.id === t.id;
 
-                  return (
-                    <div
-                      key={t.id}
-                      onClick={(e) => handleRowClick(t.id, idx, e)}
-                      onDoubleClick={() => playTrackAt(t)}
-                      className={`grid grid-cols-[46px_1.4fr_1fr_64px_52px_50px_180px] items-center px-2 py-1 text-[13px] cursor-pointer transition-colors ${
-                        isSelected
-                          ? 'bg-[#e0f2fe] text-[#0c2432] font-medium'
-                          : idx % 2 === 1
-                          ? 'bg-[#f8fafc] hover:bg-[#f1f5f9] text-[#141b26]'
-                          : 'hover:bg-[#f1f5f9] text-[#141b26]'
-                      }`}
-                      style={{ fontSize: listFontSize }}
-                    >
-                      <div className="font-mono-num text-[#64748b] text-[12px]">{t.id}</div>
-                      <div className="truncate pr-2 font-medium">{t.title}</div>
-                      <div className="truncate pr-2 text-[#4b586e]">{t.artist}</div>
-                      <div className="text-right pr-2 font-mono-num">{bpmVal}</div>
+                    return (
                       <div
-                        className={`text-center font-mono-num ${keyColorClass}`}
-                        title={
-                          rel && keyLabel
-                            ? `Camelot ${rel} match with ${keyName(selectedTrackKey)}`
-                            : undefined
-                        }
-                      >
-                        {keyLabel}
-                      </div>
-                      <div
-                        className={`text-center font-mono-num ${
-                          Number(cueCol) > 0 ? 'text-[#059669] font-semibold' : 'text-[#64748b]'
+                        key={t.id}
+                        draggable
+                        onDragStart={(e) => {
+                          const dragIds =
+                            selectedTracks.has(t.id) && selectedTracks.size > 1
+                              ? Array.from(selectedTracks)
+                              : [t.id];
+                          startRcgDrag(
+                            e,
+                            {
+                              kind: 'tracks',
+                              trackIds: dragIds,
+                              sourcePlaylistId: currentList,
+                              source: 'cue_gen',
+                            },
+                            dragIds.length > 1
+                              ? `${dragIds.length} tracks`
+                              : t.title || t.filename
+                          );
+                        }}
+                        onDragEnd={() => {
+                          endRcgDrag();
+                          setDndCueOver(null);
+                        }}
+                        onDragOver={(e) => {
+                          const peek = peekRcgDrag(e);
+                          if (peek?.kind === 'tracks' && currentList !== null) {
+                            e.preventDefault();
+                            e.dataTransfer.dropEffect = 'move';
+                            if (dndCueOver?.kind !== 'track' || dndCueOver.id !== t.id) {
+                              setDndCueOver({ kind: 'track', id: t.id });
+                            }
+                          }
+                        }}
+                        onDragLeave={() => {
+                          if (dndCueOver?.kind === 'track' && dndCueOver.id === t.id) {
+                            setDndCueOver(null);
+                          }
+                        }}
+                        onDrop={async (e) => {
+                          setDndCueOver(null);
+                          if (hasExternalFiles(e)) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            void handleImportFiles(e.dataTransfer.files);
+                            return;
+                          }
+                          const payload = readRcgDrop(e);
+                          if (!payload || payload.kind !== 'tracks' || currentList === null || !lib) {
+                            return;
+                          }
+                          e.preventDefault();
+                          e.stopPropagation();
+                          const currentOrder = visibleTracks.map((tr) => tr.id);
+                          const nextOrder = moveIdsInOrder(currentOrder, payload.trackIds, t.id);
+                          if (!nextOrder) return;
+                          const { backup } = lib.reorderPlaylistTracks(currentList, nextOrder);
+                          refreshLibraryState(lib, currentList);
+                          setVisibleIds(new Set(lib.playlistTracks(currentList)));
+                          await persistDbChanges(backup, {
+                            quiet: true,
+                            downloadFallbackOnReadonly: false,
+                          });
+                          setStatus('Reordered track position in Engine DJ playlist.');
+                        }}
+                        onClick={(e) => handleRowClick(t.id, idx, e)}
+                        onDoubleClick={() => playTrackAt(t)}
+                        className={`absolute top-0 left-0 w-full grid grid-cols-[46px_1.4fr_1fr_64px_52px_50px_180px] items-center px-2 text-[13px] border-b border-[#e2e8f0] dark:border-slate-800 cursor-pointer transition-colors ${
+                          isTrackDrop ? 'border-t-2 border-t-[#0891b2] dark:border-t-cyan-400' : ''
+                        } ${
+                          isSelected
+                            ? 'bg-[#e0f2fe] dark:bg-cyan-950/70 text-[#0c2432] dark:text-cyan-100 font-medium'
+                            : idx % 2 === 1
+                            ? 'bg-[#f8fafc] dark:bg-slate-900/50 hover:bg-[#f1f5f9] dark:hover:bg-slate-800 text-[#141b26] dark:text-slate-200'
+                            : 'bg-[#ffffff] dark:bg-slate-900 hover:bg-[#f1f5f9] dark:hover:bg-slate-800 text-[#141b26] dark:text-slate-200'
                         }`}
+                        style={{
+                          fontSize: listFontSize,
+                          height: `${vRow.size}px`,
+                          transform: `translateY(${vRow.start}px)`,
+                        }}
                       >
-                        {cueCol}
+                        <div className="font-mono-num text-[#64748b] dark:text-slate-400 text-[12px]">
+                          {t.id}
+                        </div>
+                        <div className="truncate pr-2 font-medium flex items-center gap-1">
+                          {t.isBeatGridLocked && (
+                            <span title="Beatgrid locked in Engine DJ">
+                              <Lock size={10} className="text-[#0891b2] dark:text-cyan-400 shrink-0" />
+                            </span>
+                          )}
+                          <span className="truncate">{t.title}</span>
+                        </div>
+                        <div className="truncate pr-2 text-[#4b586e] dark:text-slate-400">{t.artist}</div>
+                        <div className="text-right pr-2 font-mono-num">{bpmVal}</div>
+                        <div
+                          className={`text-center font-mono-num ${keyColorClass}`}
+                          title={
+                            rel && keyLabel
+                              ? `Camelot ${rel} match with ${keyName(selectedTrackKey)}`
+                              : undefined
+                          }
+                        >
+                          {keyLabel}
+                        </div>
+                        <div
+                          className={`text-center font-mono-num ${
+                            Number(cueCol) > 0
+                              ? 'text-[#059669] dark:text-emerald-400 font-semibold'
+                              : 'text-[#64748b] dark:text-slate-500'
+                          }`}
+                        >
+                          {cueCol}
+                        </div>
+                        <div className={`truncate text-[12px] ${statusColorClass}`}>
+                          {statusCol}
+                        </div>
                       </div>
-                      <div className={`truncate text-[12px] ${statusColorClass}`}>
-                        {statusCol}
-                      </div>
-                    </div>
-                  );
-                })
+                    );
+                  })}
+                </div>
               )}
             </div>
           </div>
@@ -4320,16 +5218,16 @@ export default function App() {
 
         {/* Optional Collection Radar + Show in Playlists Side Panel */}
         {showRadarDrawer && (
-          <aside className="ml-2.5 w-[285px] shrink-0 bg-[#ffffff] border border-[#d6deea] rounded-md flex flex-col h-full overflow-hidden shadow-2xs">
-            <div className="px-2.5 py-1.5 bg-[#eef2f7] border-b border-[#d6deea] flex items-center justify-between shrink-0">
-              <span className="text-[11px] font-semibold tracking-wider text-[#0891b2] uppercase flex items-center gap-1">
+          <aside className="ml-2.5 w-[285px] shrink-0 bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 rounded-md flex flex-col h-full overflow-hidden shadow-2xs">
+            <div className="px-2.5 py-1.5 bg-[#eef2f7] dark:bg-slate-950 border-b border-[#d6deea] dark:border-slate-800 flex items-center justify-between shrink-0">
+              <span className="text-[11px] font-semibold tracking-wider text-[#0891b2] dark:text-cyan-400 uppercase flex items-center gap-1">
                 <Compass size={12} />
                 Collection Radar
               </span>
               <button
                 type="button"
                 onClick={() => setShowRadarDrawer(false)}
-                className="p-0.5 text-[#4b586e] hover:text-[#141b26] cursor-pointer"
+                className="p-0.5 text-[#4b586e] dark:text-slate-400 hover:text-[#141b26] dark:hover:text-slate-100 cursor-pointer"
                 title="Close Collection Radar"
               >
                 <X size={13} />
@@ -4337,16 +5235,16 @@ export default function App() {
             </div>
             <div className="flex-1 overflow-y-auto p-2.5 space-y-2.5 text-[12px]">
               {!primarySelectedTrack ? (
-                <div className="py-8 text-center text-[#4b586e]">
+                <div className="py-8 text-center text-[#4b586e] dark:text-slate-400">
                   Select any track to find harmonically &amp; tempo-compatible tracks across your Engine DJ library.
                 </div>
               ) : (
                 <>
-                  <div className="p-2 rounded bg-[#f8fafc] border border-[#e2e8f0]">
-                    <div className="font-semibold text-[#141b26] truncate">
+                  <div className="p-2 rounded bg-[#f8fafc] dark:bg-slate-800/70 border border-[#e2e8f0] dark:border-slate-700">
+                    <div className="font-semibold text-[#141b26] dark:text-slate-100 truncate">
                       {primarySelectedTrack.title || primarySelectedTrack.filename}
                     </div>
-                    <div className="font-mono-num text-[11px] text-[#4b586e]">
+                    <div className="font-mono-num text-[11px] text-[#4b586e] dark:text-slate-400">
                       {primarySelectedTrack.bpmAnalyzed
                         ? `${primarySelectedTrack.bpmAnalyzed.toFixed(1)} BPM`
                         : 'No BPM'}
@@ -4358,14 +5256,14 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => handleStageDualDeck('A', primarySelectedTrack)}
-                        className="px-2 py-0.5 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] border border-[#7dd3fc] text-[#0c4a6e] text-[10.5px] font-semibold cursor-pointer"
+                        className="px-2 py-0.5 rounded bg-[#e0f2fe] dark:bg-cyan-950/70 hover:bg-[#bae6fd] dark:hover:bg-cyan-900 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-300 text-[10.5px] font-semibold cursor-pointer"
                       >
                         Load Deck A
                       </button>
                       <button
                         type="button"
                         onClick={() => handleStageDualDeck('B', primarySelectedTrack)}
-                        className="px-2 py-0.5 rounded bg-[#d1fae5] hover:bg-[#a7f3d0] border border-[#6ee7b7] text-[#065f46] text-[10.5px] font-semibold cursor-pointer"
+                        className="px-2 py-0.5 rounded bg-[#d1fae5] dark:bg-emerald-950/70 hover:bg-[#a7f3d0] dark:hover:bg-emerald-900 border border-[#6ee7b7] dark:border-emerald-700 text-[#065f46] dark:text-emerald-300 text-[10.5px] font-semibold cursor-pointer"
                       >
                         Load Deck B
                       </button>
@@ -4374,11 +5272,11 @@ export default function App() {
 
                   {/* Serato Show in Playlists */}
                   <div className="space-y-1">
-                    <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[#4b586e]">
+                    <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[#4b586e] dark:text-slate-400">
                       Show in Playlists ({(trackPlaylistsIndex.get(primarySelectedTrack.id) || []).length})
                     </div>
                     {(trackPlaylistsIndex.get(primarySelectedTrack.id) || []).length === 0 ? (
-                      <div className="text-[11px] text-[#64748b]">Not in any playlist.</div>
+                      <div className="text-[11px] text-[#64748b] dark:text-slate-500">Not in any playlist.</div>
                     ) : (
                       <div className="flex flex-col gap-1 max-h-24 overflow-y-auto">
                         {(trackPlaylistsIndex.get(primarySelectedTrack.id) || []).map((pl) => (
@@ -4389,10 +5287,10 @@ export default function App() {
                               selectPlaylistNode(`pl${pl.id}`);
                               setSelectedTracks(new Set([primarySelectedTrack.id]));
                             }}
-                            className="text-left px-2 py-0.5 rounded bg-[#f8fafc] hover:bg-[#e0f2fe] border border-[#cbd5e1] text-[11px] text-[#141b26] flex items-center justify-between gap-2 cursor-pointer"
+                            className="text-left px-2 py-0.5 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 border border-[#cbd5e1] dark:border-slate-700 text-[11px] text-[#141b26] dark:text-slate-200 flex items-center justify-between gap-2 cursor-pointer"
                           >
                             <span className="truncate">{pl.title}</span>
-                            <span className="font-mono-num text-[10px] text-[#64748b] shrink-0">
+                            <span className="font-mono-num text-[10px] text-[#64748b] dark:text-slate-400 shrink-0">
                               Open
                             </span>
                           </button>
@@ -4402,58 +5300,62 @@ export default function App() {
                   </div>
 
                   {/* Related Tracks */}
-                  <div className="space-y-1.5 border-t border-[#e2e8f0] pt-2">
-                    <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[#0891b2]">
+                  <div className="space-y-1.5 border-t border-[#e2e8f0] dark:border-slate-800 pt-2">
+                    <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[#0891b2] dark:text-cyan-400">
                       Related Tracks ({cueGenRadarMatches.length})
                     </div>
                     {cueGenRadarMatches.length === 0 ? (
-                      <div className="text-[11px] text-[#64748b]">
+                      <div className="text-[11px] text-[#64748b] dark:text-slate-500">
                         No close key/BPM matches found across library.
                       </div>
                     ) : (
                       cueGenRadarMatches.map((m) => (
                         <div
                           key={m.track.id}
-                          className="p-1.5 rounded bg-[#f8fafc] border border-[#e2e8f0] space-y-1"
+                          className="p-1.5 rounded bg-[#f8fafc] dark:bg-slate-800/80 border border-[#e2e8f0] dark:border-slate-700 space-y-1"
                         >
                           <div className="flex items-start justify-between gap-1.5">
                             <div className="min-w-0">
-                              <div className="font-semibold text-[11.5px] text-[#141b26] truncate">
+                              <div className="font-semibold text-[11.5px] text-[#141b26] dark:text-slate-100 truncate">
                                 {m.track.title || m.track.filename}
                               </div>
-                              <div className="text-[10.5px] text-[#4b586e] truncate">
+                              <div className="text-[10.5px] text-[#4b586e] dark:text-slate-400 truncate">
                                 {m.track.artist}
                               </div>
                             </div>
                             <span
                               className={`font-mono-num text-[11px] font-bold shrink-0 ${
-                                m.score >= 80 ? 'text-[#059669]' : 'text-[#0891b2]'
+                                m.score >= 80
+                                  ? 'text-[#059669] dark:text-emerald-400'
+                                  : 'text-[#0891b2] dark:text-cyan-400'
                               }`}
                             >
                               {m.score}%
                             </span>
                           </div>
-                          <div className="font-mono-num text-[10px] text-[#4b586e] flex flex-wrap gap-x-1.5">
+                          <div className="font-mono-num text-[10px] text-[#4b586e] dark:text-slate-400 flex flex-wrap gap-x-1.5">
                             <span>{m.track.bpmAnalyzed ? m.track.bpmAnalyzed.toFixed(1) : '—'} BPM</span>
                             {keyName(m.track.key) && (
-                              <span className="text-[#0891b2] font-semibold">
+                              <span className="text-[#0891b2] dark:text-cyan-400 font-semibold">
                                 {keyName(m.track.key)}
                               </span>
                             )}
-                            {m.keyMatchLabel && <span className="text-[#059669]">{m.keyMatchLabel}</span>}
+                            {m.keyMatchLabel && (
+                              <span className="text-[#059669] dark:text-emerald-400">{m.keyMatchLabel}</span>
+                            )}
                           </div>
                           <div className="flex items-center gap-1">
                             <button
                               type="button"
                               onClick={() => void playTrackAt(m.track)}
-                              className="px-1.5 py-0.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[10px] cursor-pointer"
+                              className="px-1.5 py-0.5 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[10px] text-[#141b26] dark:text-slate-200 cursor-pointer"
                             >
                               Play
                             </button>
                             <button
                               type="button"
                               onClick={() => handleStageDualDeck('B', m.track)}
-                              className="px-1.5 py-0.5 rounded bg-[#d1fae5] hover:bg-[#a7f3d0] border border-[#6ee7b7] text-[#065f46] text-[10px] font-semibold cursor-pointer"
+                              className="px-1.5 py-0.5 rounded bg-[#d1fae5] dark:bg-emerald-950/70 hover:bg-[#a7f3d0] dark:hover:bg-emerald-900 border border-[#6ee7b7] dark:border-emerald-700 text-[#065f46] dark:text-emerald-300 text-[10px] font-semibold cursor-pointer"
                             >
                               Deck B
                             </button>
@@ -4474,7 +5376,7 @@ export default function App() {
                                       : `"${m.track.title}" is already in this playlist.`
                                   );
                                 }}
-                                className="ml-auto px-1.5 py-0.5 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] text-[#0c4a6e] text-[10px] font-medium cursor-pointer"
+                                className="ml-auto px-1.5 py-0.5 rounded bg-[#e0f2fe] dark:bg-cyan-950/70 hover:bg-[#bae6fd] dark:hover:bg-cyan-900 text-[#0c4a6e] dark:text-cyan-300 text-[10px] font-medium cursor-pointer"
                               >
                                 + Playlist
                               </button>
@@ -4497,44 +5399,44 @@ export default function App() {
           <button
             type="button"
             onClick={selectAll}
-            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer whitespace-nowrap shrink-0"
+            className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer whitespace-nowrap shrink-0"
           >
             Select all
           </button>
           <button
             type="button"
             onClick={selectNone}
-            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer whitespace-nowrap shrink-0"
+            className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer whitespace-nowrap shrink-0"
           >
             Select none
           </button>
           <button
             type="button"
             onClick={selectWithoutCues}
-            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer whitespace-nowrap shrink-0"
+            className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer whitespace-nowrap shrink-0"
           >
             Without cues
           </button>
           <button
             type="button"
             onClick={selectWholePlaylist}
-            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer whitespace-nowrap shrink-0"
+            className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer whitespace-nowrap shrink-0"
           >
             Whole playlist
           </button>
           <button
             type="button"
             onClick={() => addFilesInputRef.current?.click()}
-            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer ml-1 whitespace-nowrap shrink-0"
+            className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer ml-1 whitespace-nowrap shrink-0"
           >
             Add files...
           </button>
           <button
             type="button"
             onClick={() => addFolderInputRef.current?.click()}
-            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+            className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
           >
-            <FolderOpen size={13} className="text-[#0891b2]" />
+            <FolderOpen size={13} className="text-[#0891b2] dark:text-cyan-400" />
             Add folder...
           </button>
         </div>
@@ -4543,14 +5445,14 @@ export default function App() {
           <button
             type="button"
             onClick={() => handleDeletePlaylists()}
-            className="px-2.5 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer whitespace-nowrap shrink-0"
+            className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer whitespace-nowrap shrink-0"
           >
             Remove playlists...
           </button>
           <button
             type="button"
             onClick={() => void handleDeleteTracks()}
-            className="px-2.5 py-1 rounded bg-[#fee2e2] hover:bg-[#fecaca] border border-[#fca5a5] text-[#b91c1c] flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+            className="px-2.5 py-1 rounded bg-[#fee2e2] dark:bg-red-950/60 hover:bg-[#fecaca] dark:hover:bg-red-900/70 border border-[#fca5a5] dark:border-red-700 text-[#b91c1c] dark:text-red-300 flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
           >
             <Trash2 size={13} />
             Delete selected...
@@ -4560,9 +5462,9 @@ export default function App() {
             disabled={busy}
             onClick={handleAnalyzeFluidBeatgrid}
             title="Track tempo shifts across selected tracks and save multi-anchor Fluid Beatgrids into m.db"
-            className="px-3 py-1 rounded bg-[#ffffff] hover:bg-[#e0f2fe] border border-[#7dd3fc] text-[#0c4a6e] font-medium flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+            className="px-3 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-300 font-medium flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
           >
-            <Waves size={13} className="text-[#0891b2]" />
+            <Waves size={13} className="text-[#0891b2] dark:text-cyan-400" />
             Fluid Beatgrid
           </button>
           <button
@@ -4572,11 +5474,11 @@ export default function App() {
             title="Apply automatic hot cues to all unique tracks across all ticked playlists on the left"
             className={`px-3 py-1 rounded border font-medium flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
               plTicks.size > 0
-                ? 'bg-[#e0f2fe] hover:bg-[#bae6fd] border-[#7dd3fc] text-[#0c4a6e]'
-                : 'bg-[#ffffff] hover:bg-[#eef2f7] border-[#cbd5e1] text-[#141b26]'
+                ? 'bg-[#e0f2fe] dark:bg-cyan-950/70 hover:bg-[#bae6fd] dark:hover:bg-cyan-900 border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-300'
+                : 'bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200'
             }`}
           >
-            <ListMusic size={13} className="text-[#0891b2]" />
+            <ListMusic size={13} className="text-[#0891b2] dark:text-cyan-400" />
             {plTicks.size > 0
               ? `Cue ${plTicks.size} Ticked (${tickedPlaylistSummary.tracks.length})`
               : 'Cue Ticked Playlists'}
@@ -4585,7 +5487,7 @@ export default function App() {
             type="button"
             disabled={busy}
             onClick={handleGenerate}
-            className="px-4 py-1.5 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:bg-[#cbd5e1] disabled:text-[#64748b] text-white font-semibold flex items-center gap-1.5 cursor-pointer shadow-xs transition-colors whitespace-nowrap shrink-0"
+            className="px-4 py-1.5 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:bg-[#cbd5e1] dark:disabled:bg-slate-700 disabled:text-[#64748b] dark:disabled:text-slate-500 text-white font-semibold flex items-center gap-1.5 cursor-pointer shadow-xs transition-colors whitespace-nowrap shrink-0"
           >
             <Sparkles size={14} />
             Generate cues
@@ -4607,9 +5509,38 @@ export default function App() {
           resolveAudioForTrack={resolveAudioForTrack}
           onStatus={setStatus}
           onClose={() => setShowDualDeck(false)}
+          keyboardDisabled={Boolean(
+            previewModal || showSettings || dialog || libraryPickerModal || pendingReconnect || showShortcutsModal
+          )}
         />
       ) : (
-        <div className="mx-4 px-3 py-1.5 rounded-md bg-[#ffffff] border border-[#d6deea] flex items-center gap-2.5 shrink-0 text-[13px] shadow-2xs">
+        <div
+          onDragOver={(e) => {
+            const peek = peekRcgDrag(e);
+            if (peek?.kind === 'tracks') {
+              e.preventDefault();
+              if (dndCueOver?.kind !== 'preview') setDndCueOver({ kind: 'preview' });
+            }
+          }}
+          onDragLeave={() => {
+            if (dndCueOver?.kind === 'preview') setDndCueOver(null);
+          }}
+          onDrop={(e) => {
+            setDndCueOver(null);
+            const payload = readRcgDrop(e);
+            if (!payload || payload.kind !== 'tracks' || !payload.trackIds.length) return;
+            const tr = rows.find((r) => r.id === payload.trackIds[0]);
+            if (tr) {
+              e.preventDefault();
+              void playTrackAt(tr);
+            }
+          }}
+          className={`mx-4 px-3 py-1.5 rounded-md bg-[#ffffff] dark:bg-slate-900 border flex items-center gap-2.5 shrink-0 text-[13px] shadow-2xs transition-colors ${
+            dndCueOver?.kind === 'preview'
+              ? 'border-[#0891b2] dark:border-cyan-400 ring-2 ring-[#0891b2]/30 bg-[#f0f9ff] dark:bg-cyan-950/40'
+              : 'border-[#d6deea] dark:border-slate-700'
+          }`}
+        >
           <button
             type="button"
             onClick={togglePlay}
@@ -4625,7 +5556,7 @@ export default function App() {
           <button
             type="button"
             onClick={stopPlay}
-            className="px-3 py-1 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] flex items-center gap-1.5 cursor-pointer shrink-0"
+            className="px-3 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 flex items-center gap-1.5 cursor-pointer shrink-0"
           >
             <Square size={12} />
             Stop
@@ -4655,22 +5586,54 @@ export default function App() {
             className="rcg-slider flex-1"
           />
 
-          <span className="font-mono-num text-[12px] text-[#4b586e] w-[96px] text-center shrink-0">
+          <span className="font-mono-num text-[12px] text-[#4b586e] dark:text-slate-400 w-[96px] text-center shrink-0">
             {fmtTime(playPosMs)} / {fmtTime(playLenMs)}
           </span>
-          <span className="text-[12px] text-[#4b586e] truncate max-w-[260px]">
+          <span className="text-[12px] text-[#4b586e] dark:text-slate-400 truncate max-w-[260px]">
             {nowPlayingText}
           </span>
           <button
             type="button"
+            onDragOver={(e) => {
+              const peek = peekRcgDrag(e);
+              if (peek?.kind === 'tracks') {
+                e.preventDefault();
+                e.stopPropagation();
+                if (dndCueOver?.kind !== 'dual-btn') setDndCueOver({ kind: 'dual-btn' });
+              }
+            }}
+            onDragLeave={() => {
+              if (dndCueOver?.kind === 'dual-btn') setDndCueOver(null);
+            }}
+            onDrop={(e) => {
+              setDndCueOver(null);
+              const payload = readRcgDrop(e);
+              if (!payload || payload.kind !== 'tracks' || !payload.trackIds.length) return;
+              const trA = rows.find((r) => r.id === payload.trackIds[0]);
+              const trB =
+                payload.trackIds.length > 1
+                  ? rows.find((r) => r.id === payload.trackIds[1])
+                  : undefined;
+              if (trA) {
+                e.preventDefault();
+                e.stopPropagation();
+                setDeckATrackId(trA.id);
+                if (trB) setDeckBTrackId(trB.id);
+                setShowDualDeck(true);
+              }
+            }}
             onClick={() => {
               if (!deckATrack && primarySelectedTrack) {
                 setDeckATrackId(primarySelectedTrack.id);
               }
               setShowDualDeck(true);
             }}
-            title="Open Rekordbox-style Dual Deck A/B crossfader audition"
-            className="px-2.5 py-1 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] border border-[#7dd3fc] text-[#0c4a6e] text-[12px] font-medium flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+            title="Open Rekordbox-style Dual Deck A/B crossfader audition (or drop track(s) here)"
+            className={`px-2.5 py-1 rounded border text-[#0c4a6e] dark:text-cyan-300 text-[12px] font-medium flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+              dndCueOver?.kind === 'dual-btn'
+                ? 'bg-[#bae6fd] dark:bg-cyan-900 border-[#0891b2] dark:border-cyan-400 ring-2 ring-[#0891b2]'
+                : 'bg-[#e0f2fe] dark:bg-cyan-950/70 hover:bg-[#bae6fd] dark:hover:bg-cyan-900 border-[#7dd3fc] dark:border-cyan-700'
+            }`}
           >
             <Disc3 size={12} />
             Dual Deck A/B
@@ -4678,42 +5641,46 @@ export default function App() {
         </div>
       )}
 
-      {/* Cue Points Strip */}
-      <div className="px-4 py-1.5 shrink-0">
-        <CueCanvas
-          cues={selectedTrackCuePreview.cues}
-          total={selectedTrackCuePreview.total}
-          bars={selectedTrackCuePreview.bars}
-          bands={selectedTrackCuePreview.bands}
-          energyRating={selectedTrackCuePreview.energyRating}
-          sections={selectedTrackCuePreview.sections}
-          fluidInfo={selectedTrackCuePreview.fluidInfo}
-          trackSense={selectedTrackCuePreview.trackSense}
-          phraseSyncMatch={selectedTrackCuePreview.phraseSyncMatch}
-          message={selectedTrackCuePreview.message}
-          fontSize={cfg.cue_font_size}
-          playheadSec={
-            playingTrackId !== null && selectedTracks.has(playingTrackId)
-              ? playPosMs / 1000
-              : null
-          }
-          onCueClick={(secs) => {
-            const firstId = Array.from(selectedTracks)[0];
-            const track = rows.find((r) => r.id === firstId);
-            if (track) playTrackAt(track, secs);
-          }}
-          onSeek={(secs) => {
-            const firstId = Array.from(selectedTracks)[0];
-            const track = rows.find((r) => r.id === firstId);
-            if (track) playTrackAt(track, secs);
-          }}
-        />
-      </div>
+      {/* Cue Points Strip (hidden in Beatgrid Audit which has its own Before/After CueCanvas inspector) */}
+      {workspaceMode !== 'beatgrid_audit' && (
+        <div className="px-4 py-1.5 shrink-0">
+          <CueCanvas
+            cues={selectedTrackCuePreview.cues}
+            total={selectedTrackCuePreview.total}
+            bars={selectedTrackCuePreview.bars}
+            beat={selectedTrackCuePreview.beat}
+            bands={selectedTrackCuePreview.bands}
+            energyRating={selectedTrackCuePreview.energyRating}
+            sections={selectedTrackCuePreview.sections}
+            fluidInfo={selectedTrackCuePreview.fluidInfo}
+            trackSense={selectedTrackCuePreview.trackSense}
+            phraseSyncMatch={selectedTrackCuePreview.phraseSyncMatch}
+            message={selectedTrackCuePreview.message}
+            bgClass="bg-[#ffffff] dark:bg-[#0d1522]"
+            fontSize={cfg.cue_font_size}
+            activeCueIdx={activeCueIdx}
+            waveformTheme={cfg.waveform_theme}
+            showCueBars={cfg.show_cue_bars !== false}
+            gridLocked={Boolean(primarySelectedTrack?.isBeatGridLocked)}
+            playheadSec={
+              playingTrackId !== null && activePreviewTrackId === playingTrackId
+                ? playPosMs / 1000
+                : null
+            }
+            onCueClick={(_secs, idx) => {
+              triggerCuePreviewPad(idx);
+            }}
+            onSeek={(secs) => {
+              if (primarySelectedTrack) playTrackAt(primarySelectedTrack, secs);
+            }}
+          />
+        </div>
+      )}
 
       {/* Progress Row */}
       {progressState.active && (
         <div className="px-4 py-1 flex items-center gap-3 shrink-0">
-          <div className="flex-1 h-2.5 bg-[#e2e8f0] rounded overflow-hidden border border-[#cbd5e1]">
+          <div className="flex-1 h-2.5 bg-[#e2e8f0] dark:bg-slate-800 rounded overflow-hidden border border-[#cbd5e1] dark:border-slate-700">
             <div
               className="h-full bg-[#0891b2] transition-all duration-75"
               style={{
@@ -4724,7 +5691,7 @@ export default function App() {
               }}
             />
           </div>
-          <span className="text-[12px] font-mono-num text-[#4b586e] shrink-0">
+          <span className="text-[12px] font-mono-num text-[#4b586e] dark:text-slate-400 shrink-0">
             {progressState.label} {progressState.done}/{progressState.total}
             {progressState.detail ? ` - ${progressState.detail}` : ''}
           </span>
@@ -4734,7 +5701,7 @@ export default function App() {
               cancelFlagRef.current = true;
               setStatus('Cancelling ...');
             }}
-            className="px-3 py-1 rounded bg-[#fee2e2] hover:bg-[#fecaca] border border-[#fca5a5] text-[#b91c1c] text-[12px] cursor-pointer shrink-0"
+            className="px-3 py-1 rounded bg-[#fee2e2] dark:bg-red-950/60 hover:bg-[#fecaca] dark:hover:bg-red-900/70 border border-[#fca5a5] dark:border-red-700 text-[#b91c1c] dark:text-red-300 text-[12px] cursor-pointer shrink-0"
           >
             Cancel
           </button>
@@ -4742,7 +5709,7 @@ export default function App() {
       )}
 
       {/* Status Bar */}
-      <footer className="px-4 pb-2 pt-0.5 text-[12px] text-[#4b586e] truncate shrink-0">
+      <footer className="px-4 pb-2 pt-0.5 text-[12px] text-[#4b586e] dark:text-slate-400 truncate shrink-0">
         {status}
       </footer>
 
@@ -4751,7 +5718,7 @@ export default function App() {
         <div
           onClick={(e) => e.stopPropagation()}
           style={{ left: plContextMenu.x, top: plContextMenu.y }}
-          className="fixed z-50 w-64 bg-[#ffffff] border border-[#d6deea] text-[#141b26] rounded shadow-lg py-1 text-[13px]"
+          className="fixed z-50 w-64 bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 text-[#141b26] dark:text-slate-100 rounded shadow-lg py-1 text-[13px]"
         >
           <button
             type="button"
@@ -4760,7 +5727,7 @@ export default function App() {
               setPlContextMenu(null);
               void handleGenerateTickedPlaylists([lid]);
             }}
-            className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] hover:text-[#0c4a6e] font-medium cursor-pointer"
+            className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 hover:text-[#0c4a6e] dark:hover:text-cyan-300 font-medium cursor-pointer"
           >
             Generate hot cues for this playlist...
           </button>
@@ -4771,12 +5738,12 @@ export default function App() {
                 setPlContextMenu(null);
                 void handleGenerateTickedPlaylists(Array.from(plTicks));
               }}
-              className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] hover:text-[#0c4a6e] font-medium text-[#0c4a6e] cursor-pointer"
+              className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 hover:text-[#0c4a6e] dark:hover:text-cyan-300 font-medium text-[#0c4a6e] dark:text-cyan-300 cursor-pointer"
             >
               Generate hot cues for {plTicks.size} ticked playlist(s) ({tickedPlaylistSummary.tracks.length} tracks)...
             </button>
           )}
-          <div className="my-1 h-px bg-[#e2e8f0]" />
+          <div className="my-1 h-px bg-[#e2e8f0] dark:bg-slate-800" />
           <button
             type="button"
             onClick={() => {
@@ -4784,18 +5751,18 @@ export default function App() {
               setPlContextMenu(null);
               handleFindDuplicates([lid]);
             }}
-            className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] hover:text-[#0c4a6e] cursor-pointer"
+            className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 hover:text-[#0c4a6e] dark:hover:text-cyan-300 cursor-pointer"
           >
             Remove duplicates in this playlist...
           </button>
-          <div className="my-1 h-px bg-[#e2e8f0]" />
+          <div className="my-1 h-px bg-[#e2e8f0] dark:bg-slate-800" />
           <button
             type="button"
             onClick={() => {
               togglePlTick(plContextMenu.lid);
               setPlContextMenu(null);
             }}
-            className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] hover:text-[#0c4a6e] cursor-pointer"
+            className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 hover:text-[#0c4a6e] dark:hover:text-cyan-300 cursor-pointer"
           >
             {plTicks.has(plContextMenu.lid) ? 'Untick this playlist' : 'Tick this playlist'}
           </button>
@@ -4805,14 +5772,14 @@ export default function App() {
               toggleFavoritePlaylist(plContextMenu.lid);
               setPlContextMenu(null);
             }}
-            className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] hover:text-[#0c4a6e] cursor-pointer"
+            className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 hover:text-[#0c4a6e] dark:hover:text-cyan-300 cursor-pointer"
           >
             {favPlaylistSet.has(plContextMenu.lid)
               ? 'Unpin from Favorites'
               : 'Pin to Favorites'}
           </button>
           <div className="px-3 py-1.5 flex items-center justify-between gap-2">
-            <span className="text-[11.5px] text-[#4b586e]">Color:</span>
+            <span className="text-[11.5px] text-[#4b586e] dark:text-slate-400">Color:</span>
             <div className="flex items-center gap-1">
               {PLAYLIST_COLOR_SWATCHES.map((sw) => (
                 <button
@@ -4827,13 +5794,13 @@ export default function App() {
                     );
                     setPlContextMenu(null);
                   }}
-                  className="w-3.5 h-3.5 rounded-full border border-black/15 cursor-pointer hover:scale-110 transition-transform"
+                  className="w-3.5 h-3.5 rounded-full border border-black/15 dark:border-white/25 cursor-pointer hover:scale-110 transition-transform"
                   style={{ backgroundColor: sw.hex }}
                 />
               ))}
             </div>
           </div>
-          <div className="my-1 h-px bg-[#e2e8f0]" />
+          <div className="my-1 h-px bg-[#e2e8f0] dark:bg-slate-800" />
           <button
             type="button"
             onClick={() => {
@@ -4841,7 +5808,7 @@ export default function App() {
               setPlContextMenu(null);
               handleDeletePlaylists([lid]);
             }}
-            className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] hover:text-[#0c4a6e] cursor-pointer"
+            className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 hover:text-[#0c4a6e] dark:hover:text-cyan-300 cursor-pointer"
           >
             Remove this playlist...
           </button>
@@ -4852,7 +5819,7 @@ export default function App() {
                 setPlContextMenu(null);
                 handleDeletePlaylists(Array.from(plTicks));
               }}
-              className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] hover:text-[#0c4a6e] cursor-pointer"
+              className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 hover:text-[#0c4a6e] dark:hover:text-cyan-300 cursor-pointer"
             >
               Remove the {plTicks.size} ticked playlist(s)...
             </button>
@@ -4867,6 +5834,8 @@ export default function App() {
           previews={previewModal.previews}
           skipped={previewModal.skipped}
           isPlayingTrackId={playingTrackId}
+          waveformTheme={cfg.waveform_theme}
+          showCueBars={cfg.show_cue_bars !== false}
           onPlayCue={async (tid, secs) => {
             const t = rows.find((r) => r.id === tid);
             if (!t) return false;
@@ -4910,17 +5879,17 @@ export default function App() {
       )}
 
       {libraryPickerModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 backdrop-blur-[1px] p-4">
-          <div className="w-full max-w-lg rounded-md bg-[#ffffff] border border-[#d6deea] shadow-xl overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-[#e2e8f0]">
-              <h2 className="text-[15px] font-semibold text-[#141b26]">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 dark:bg-slate-950/75 backdrop-blur-[1px] p-4">
+          <div className="w-full max-w-lg rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 shadow-xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-[#e2e8f0] dark:border-slate-800">
+              <h2 className="text-[15px] font-semibold text-[#141b26] dark:text-slate-100">
                 {libraryPickerModal.title}
               </h2>
-              <p className="text-[12px] text-[#4b586e] mt-0.5">
+              <p className="text-[12px] text-[#4b586e] dark:text-slate-400 mt-0.5">
                 {libraryPickerModal.subtitle}
               </p>
             </div>
-            <div className="max-h-[320px] overflow-y-auto divide-y divide-[#e2e8f0]">
+            <div className="max-h-[320px] overflow-y-auto divide-y divide-[#e2e8f0] dark:divide-slate-800">
               {libraryPickerModal.items.map((item) => (
                 <button
                   key={item.label}
@@ -4930,22 +5899,22 @@ export default function App() {
                     setLibraryPickerModal(null);
                     await pick();
                   }}
-                  className="w-full text-left px-5 py-2.5 hover:bg-[#e0f2fe] flex items-center justify-between gap-3 cursor-pointer"
+                  className="w-full text-left px-5 py-2.5 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 flex items-center justify-between gap-3 cursor-pointer"
                 >
-                  <span className="text-[13px] text-[#141b26] truncate font-mono-num">
+                  <span className="text-[13px] text-[#141b26] dark:text-slate-100 truncate font-mono-num">
                     {item.label}
                   </span>
-                  <span className="text-[11px] text-[#4b586e] shrink-0 font-mono-num">
+                  <span className="text-[11px] text-[#4b586e] dark:text-slate-400 shrink-0 font-mono-num">
                     {item.detail}
                   </span>
                 </button>
               ))}
             </div>
-            <div className="px-5 py-3 bg-[#f4f6fa] border-t border-[#e2e8f0] flex justify-end">
+            <div className="px-5 py-3 bg-[#f4f6fa] dark:bg-slate-950 border-t border-[#e2e8f0] dark:border-slate-800 flex justify-end">
               <button
                 type="button"
                 onClick={() => setLibraryPickerModal(null)}
-                className="px-4 py-1.5 rounded text-[13px] font-medium bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
+                className="px-4 py-1.5 rounded text-[13px] font-medium bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer"
               >
                 Cancel
               </button>
@@ -4955,10 +5924,10 @@ export default function App() {
       )}
 
       {pendingReconnect && (
-        <div className="fixed bottom-9 left-4 z-40 flex items-center gap-3 rounded border border-[#0891b2]/50 bg-[#ffffff] px-3.5 py-2 text-[12px] shadow-md">
-          <span className="text-[#141b26]">
+        <div className="fixed bottom-9 left-4 z-40 flex items-center gap-3 rounded border border-[#0891b2]/50 dark:border-cyan-700 bg-[#ffffff] dark:bg-slate-900 px-3.5 py-2 text-[12px] shadow-md">
+          <span className="text-[#141b26] dark:text-slate-200">
             Saved library ready:{' '}
-            <strong className="font-mono-num text-[#0891b2]">
+            <strong className="font-mono-num text-[#0891b2] dark:text-cyan-400">
               {pendingReconnect.displayPath}
             </strong>
           </span>
@@ -4972,7 +5941,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => setPendingReconnect(null)}
-            className="text-[#4b586e] hover:text-[#141b26] cursor-pointer"
+            className="text-[#4b586e] dark:text-slate-400 hover:text-[#141b26] dark:hover:text-slate-200 cursor-pointer"
           >
             Dismiss
           </button>
@@ -4980,38 +5949,38 @@ export default function App() {
       )}
 
       {showFolderUpdateModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 backdrop-blur-[1px] p-4">
-          <div className="w-full max-w-lg rounded-lg bg-[#ffffff] border border-[#d6deea] shadow-xl overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-[#e2e8f0] flex items-center justify-between">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 dark:bg-slate-950/75 backdrop-blur-[1px] p-4">
+          <div className="w-full max-w-lg rounded-lg bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 shadow-xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-[#e2e8f0] dark:border-slate-800 flex items-center justify-between">
               <div>
-                <h2 className="text-[15px] font-semibold text-[#141b26]">
+                <h2 className="text-[15px] font-semibold text-[#141b26] dark:text-slate-100">
                   Update from folder or file
                 </h2>
-                <p className="text-[12px] text-[#4b586e] mt-0.5">
+                <p className="text-[12px] text-[#4b586e] dark:text-slate-400 mt-0.5">
                   Install from an update folder, USB stick, or an update file (.exe, .msi, .zip, or update.json).
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setShowFolderUpdateModal(false)}
-                className="text-[#4b586e] hover:text-[#141b26] text-sm px-2 py-1 cursor-pointer"
+                className="text-[#4b586e] dark:text-slate-400 hover:text-[#141b26] dark:hover:text-slate-200 text-sm px-2 py-1 cursor-pointer"
               >
                 ✕
               </button>
             </div>
 
-            <div className="px-5 py-4 space-y-3 text-[13px] text-[#141b26]">
-              <div className="rounded bg-[#f8fafc] border border-[#d6deea] px-3 py-2 text-[12px] text-[#4b586e]">
+            <div className="px-5 py-4 space-y-3 text-[13px] text-[#141b26] dark:text-slate-200">
+              <div className="rounded bg-[#f8fafc] dark:bg-slate-800/80 border border-[#d6deea] dark:border-slate-700 px-3 py-2 text-[12px] text-[#4b586e] dark:text-slate-400">
                 <div>
                   Configured path:{' '}
-                  <span className="font-mono-num text-[#141b26] font-medium">
+                  <span className="font-mono-num text-[#141b26] dark:text-slate-200 font-medium">
                     {cfg.update_folder || DEFAULTS.update_folder}
                   </span>
                 </div>
                 {!isDesktopApp() && savedBrowserUpdateName && (
                   <div className="mt-1">
                     Saved browser folder:{' '}
-                    <span className="font-mono-num text-[#0891b2] font-medium">
+                    <span className="font-mono-num text-[#0891b2] dark:text-cyan-400 font-medium">
                       {savedBrowserUpdateName}
                     </span>
                   </div>
@@ -5026,7 +5995,7 @@ export default function App() {
                       setShowFolderUpdateModal(false);
                       await handleScanSavedBrowserFolder();
                     }}
-                    className="w-full text-left px-3.5 py-2.5 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] border border-[#7dd3fc] text-[#0c4a6e] font-semibold cursor-pointer transition-colors"
+                    className="w-full text-left px-3.5 py-2.5 rounded bg-[#e0f2fe] dark:bg-cyan-950/70 hover:bg-[#bae6fd] dark:hover:bg-cyan-900 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-300 font-semibold cursor-pointer transition-colors"
                   >
                     Scan saved folder ({savedBrowserUpdateName})
                   </button>
@@ -5057,7 +6026,7 @@ export default function App() {
                       usbUpdateInputRef.current?.click();
                     }
                   }}
-                  className="w-full text-left px-3.5 py-2.5 rounded bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] font-medium cursor-pointer transition-colors"
+                  className="w-full text-left px-3.5 py-2.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 font-medium cursor-pointer transition-colors"
                 >
                   Select update file in folder (.exe, .msi, .zip, update.json)...
                 </button>
@@ -5068,20 +6037,79 @@ export default function App() {
                     setShowFolderUpdateModal(false);
                     void handleSaveUpdateFilesToFolder();
                   }}
-                  className="w-full text-left px-3.5 py-2.5 rounded bg-[#f8fafc] hover:bg-[#e0f2fe] border border-[#cbd5e1] text-[#0c4a6e] font-medium cursor-pointer transition-colors"
+                  className="w-full text-left px-3.5 py-2.5 rounded bg-[#f8fafc] dark:bg-slate-800/80 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 border border-[#cbd5e1] dark:border-slate-700 text-[#0c4a6e] dark:text-cyan-300 font-medium cursor-pointer transition-colors"
                 >
                   Download / put v{APP_VERSION} update files into update folder...
                 </button>
               </div>
             </div>
 
-            <div className="px-5 py-3 bg-[#f4f6fa] border-t border-[#e2e8f0] flex justify-end">
+            <div className="px-5 py-3 bg-[#f4f6fa] dark:bg-slate-950 border-t border-[#e2e8f0] dark:border-slate-800 flex justify-end">
               <button
                 type="button"
                 onClick={() => setShowFolderUpdateModal(false)}
-                className="px-4 py-1.5 rounded text-[13px] font-medium bg-[#ffffff] hover:bg-[#eef2f7] border border-[#cbd5e1] text-[#141b26] cursor-pointer"
+                className="px-4 py-1.5 rounded text-[13px] font-medium bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer"
               >
                 Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showShortcutsModal && (
+        <div
+          onClick={() => setShowShortcutsModal(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 dark:bg-slate-950/75 backdrop-blur-[1px] p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 shadow-xl overflow-hidden"
+          >
+            <div className="px-5 py-3.5 border-b border-[#e2e8f0] dark:border-slate-800 flex items-center justify-between">
+              <h2 className="text-[15px] font-semibold text-[#141b26] dark:text-slate-100 flex items-center gap-2">
+                <HelpCircle size={16} className="text-[#0891b2] dark:text-cyan-400" />
+                DJ Deck &amp; Cue Keyboard Shortcuts
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowShortcutsModal(false)}
+                className="text-[#4b586e] dark:text-slate-400 hover:text-[#141b26] dark:hover:text-slate-200 px-1.5 py-0.5 cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="p-5 space-y-2.5 text-[12.5px] text-[#141b26] dark:text-slate-200">
+              {[
+                ['1 – 8', 'Trigger & preview Hot Cue pad 1–8'],
+                ['Space / K', 'Play / Pause active track'],
+                ['J / L', 'Seek backward / forward 10 seconds'],
+                ['Left / Right', 'Seek backward / forward 5 seconds'],
+                ['[  /  ]', 'Jump backward / forward 8 bars (1 phrase)'],
+                ['Shift + Left / Right', 'Jump backward / forward 4 bars'],
+                ['M', 'Audition Mix-In cue (or open Dual Deck A/B)'],
+                ['Up / Down', 'Select previous / next track in list'],
+                ['F11', 'Toggle full screen window (keeps top bar)'],
+                ['?', 'Open or close this shortcuts guide'],
+              ].map(([keys, desc]) => (
+                <div
+                  key={keys}
+                  className="flex items-center justify-between gap-3 py-1 border-b border-[#eef2f7] dark:border-slate-800 last:border-b-0"
+                >
+                  <span className="text-[#4b586e] dark:text-slate-400">{desc}</span>
+                  <kbd className="px-2 py-0.5 rounded bg-[#f8fafc] dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 font-mono-num text-[11px] font-semibold text-[#0c4a6e] dark:text-cyan-300 shrink-0">
+                    {keys}
+                  </kbd>
+                </div>
+              ))}
+            </div>
+            <div className="px-5 py-3 bg-[#f4f6fa] dark:bg-slate-950 border-t border-[#e2e8f0] dark:border-slate-800 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setShowShortcutsModal(false)}
+                className="px-4 py-1.5 rounded text-[13px] font-medium bg-[#0891b2] hover:bg-[#0e7490] text-white cursor-pointer"
+              >
+                Done
               </button>
             </div>
           </div>

@@ -13,6 +13,7 @@ import {
 } from './libraryLocator';
 
 export const CUE_COUNT = 8;
+export const LOOP_COUNT = 8;
 
 // Standard Engine DJ hot-cue colours (RGBA), pad 1..8 (stored A, R, G, B).
 export const DEFAULT_COLOURS: [number, number, number, number][] = [
@@ -35,6 +36,16 @@ export interface QuickCueSlot {
   group?: string;
 }
 
+export interface LoopSlot {
+  label: string;
+  startPos: number; // samples, -1 = unset
+  endPos: number; // samples, -1 = unset
+  isStartSet: boolean;
+  isEndSet: boolean;
+  isActiveOnLoad: boolean;
+  colour: Uint8Array; // 4 bytes: A, R, G, B
+}
+
 export interface BeatMarker {
   pos: number;
   beat: number;
@@ -44,6 +55,8 @@ export interface BeatData {
   sample_rate: number;
   length: number;
   grid: BeatMarker[];
+  /** Engine DJ's auto-analyzed default grid when an adjusted grid is also present. */
+  defaultGrid?: BeatMarker[];
 }
 
 export interface TrackRow {
@@ -58,6 +71,7 @@ export interface TrackRow {
   remixer?: string;
   year?: number | null;
   rating?: number; // 0..5 normalized stars
+  playOrder?: number | null;
   bitrate?: number;
   fileBytes?: number;
   dateAdded?: number | null;
@@ -88,6 +102,17 @@ export interface PerformanceRow {
   trackData: Uint8Array | null;
   beatData: Uint8Array | null;
   quickCues: Uint8Array | null;
+  overviewWaveFormData?: Uint8Array | null;
+  loops?: Uint8Array | null;
+  activeOnLoadLoops?: number;
+}
+
+export interface DecodedOverviewWaveform {
+  entries: number;
+  samplesPerEntry: number;
+  low: number[];
+  mid: number[];
+  high: number[];
 }
 
 export interface BackupEntry {
@@ -280,7 +305,202 @@ export function encodeQuickCues(
   return qCompress(combined);
 }
 
+// ---------------------------------------------------------------- loops
+
+export function emptyLoops(): LoopSlot[] {
+  return Array.from({ length: LOOP_COUNT }, (_, i) => ({
+    label: '',
+    startPos: -1.0,
+    endPos: -1.0,
+    isStartSet: false,
+    isEndSet: false,
+    isActiveOnLoad: false,
+    colour: new Uint8Array(DEFAULT_COLOURS[i % DEFAULT_COLOURS.length]),
+  }));
+}
+
+export function decodeLoops(
+  blob: Uint8Array | null | undefined,
+  activeOnLoadMask = 0
+): LoopSlot[] {
+  if (!blob || blob.length < 8) return emptyLoops();
+  // Engine DJ stores loops uncompressed in newer builds and qCompressed in some schemas
+  let d = qUncompress(blob);
+  if (!d || d.length < 8) {
+    d = blob;
+  }
+  const dv = new DataView(d.buffer, d.byteOffset, d.byteLength);
+  const decoder = new TextDecoder('utf-8');
+  let o = 8; // uint64 BE loop count
+  const loops: LoopSlot[] = [];
+  for (let i = 0; i < LOOP_COUNT; i++) {
+    if (o >= d.length) {
+      loops.push({
+        label: '',
+        startPos: -1.0,
+        endPos: -1.0,
+        isStartSet: false,
+        isEndSet: false,
+        isActiveOnLoad: Boolean((activeOnLoadMask >> i) & 1),
+        colour: new Uint8Array(DEFAULT_COLOURS[i % DEFAULT_COLOURS.length]),
+      });
+      continue;
+    }
+    const len = d[o];
+    o += 1;
+    if (o + len + 22 > d.length) {
+      loops.push({
+        label: '',
+        startPos: -1.0,
+        endPos: -1.0,
+        isStartSet: false,
+        isEndSet: false,
+        isActiveOnLoad: Boolean((activeOnLoadMask >> i) & 1),
+        colour: new Uint8Array(DEFAULT_COLOURS[i % DEFAULT_COLOURS.length]),
+      });
+      break;
+    }
+    const label = decoder.decode(d.subarray(o, o + len));
+    o += len;
+    const isStartSet = d[o] !== 0;
+    const isEndSet = d[o + 1] !== 0;
+    o += 2;
+    const startPos = dv.getFloat64(o, false);
+    const endPos = dv.getFloat64(o + 8, false);
+    o += 16;
+    const colour = new Uint8Array(d.subarray(o, o + 4));
+    o += 4;
+    loops.push({
+      label,
+      startPos: Number.isFinite(startPos) ? startPos : -1.0,
+      endPos: Number.isFinite(endPos) ? endPos : -1.0,
+      isStartSet: isStartSet && startPos >= 0,
+      isEndSet: isEndSet && endPos >= 0,
+      isActiveOnLoad: Boolean((activeOnLoadMask >> i) & 1),
+      colour,
+    });
+  }
+  while (loops.length < LOOP_COUNT) {
+    const i = loops.length;
+    loops.push({
+      label: '',
+      startPos: -1.0,
+      endPos: -1.0,
+      isStartSet: false,
+      isEndSet: false,
+      isActiveOnLoad: Boolean((activeOnLoadMask >> i) & 1),
+      colour: new Uint8Array(DEFAULT_COLOURS[i % DEFAULT_COLOURS.length]),
+    });
+  }
+  return loops;
+}
+
+export function encodeLoops(loops: LoopSlot[]): {
+  blob: Uint8Array;
+  activeOnLoadMask: number;
+} {
+  const encoder = new TextEncoder();
+  const chunks: Uint8Array[] = [];
+
+  const header = new Uint8Array(8);
+  new DataView(header.buffer).setBigUint64(0, BigInt(LOOP_COUNT), false);
+  chunks.push(header);
+
+  let activeOnLoadMask = 0;
+  for (let i = 0; i < LOOP_COUNT; i++) {
+    const l = i < loops.length ? loops[i] : null;
+    const valid =
+      l &&
+      l.isStartSet &&
+      l.isEndSet &&
+      Number.isFinite(l.startPos) &&
+      Number.isFinite(l.endPos) &&
+      l.startPos >= 0 &&
+      l.endPos > l.startPos;
+
+    if (!valid) {
+      const empty = new Uint8Array(23);
+      empty[0] = 0;
+      empty[1] = 0;
+      empty[2] = 0;
+      const dv = new DataView(empty.buffer);
+      dv.setFloat64(3, -1.0, false);
+      dv.setFloat64(11, -1.0, false);
+      chunks.push(empty);
+      continue;
+    }
+
+    if (l.isActiveOnLoad) {
+      activeOnLoadMask |= 1 << i;
+    }
+    const labelBytes = encoder.encode(l.label || `Loop ${i + 1}`).subarray(0, 255);
+    const colour =
+      l.colour && l.colour.length === 4
+        ? l.colour
+        : new Uint8Array(DEFAULT_COLOURS[i % DEFAULT_COLOURS.length]);
+    const slot = new Uint8Array(1 + labelBytes.length + 2 + 16 + 4);
+    slot[0] = labelBytes.length;
+    slot.set(labelBytes, 1);
+    const flagOff = 1 + labelBytes.length;
+    slot[flagOff] = 1;
+    slot[flagOff + 1] = 1;
+    const dv = new DataView(slot.buffer);
+    dv.setFloat64(flagOff + 2, Number(l.startPos), false);
+    dv.setFloat64(flagOff + 10, Number(l.endPos), false);
+    slot.set(colour, flagOff + 18);
+    chunks.push(slot);
+  }
+
+  const totalLen = chunks.reduce((acc, a) => acc + a.length, 0);
+  const combined = new Uint8Array(totalLen);
+  let offset = 0;
+  for (const ch of chunks) {
+    combined.set(ch, offset);
+    offset += ch.length;
+  }
+  return {
+    blob: combined,
+    activeOnLoadMask,
+  };
+}
+
 // ---------------------------------------------------------------- beatData
+
+function readBeatGridSection(
+  d: Uint8Array,
+  dv: DataView,
+  offset: number
+): { grid: BeatMarker[]; nextOffset: number } {
+  if (offset + 8 > d.length) return { grid: [], nextOffset: d.length };
+  const rawCount = Number(dv.getBigUint64(offset, false));
+  const o0 = offset + 8;
+  if (!Number.isFinite(rawCount) || rawCount < 0 || rawCount > 200000) {
+    return { grid: [], nextOffset: o0 };
+  }
+  const n = Math.min(rawCount, Math.floor((d.length - o0) / 24));
+  const grid: BeatMarker[] = [];
+  let o = o0;
+  for (let i = 0; i < n && o + 24 <= d.length; i++) {
+    const pos = dv.getFloat64(o, true); // little-endian
+    const beat = Number(dv.getBigInt64(o + 8, true)); // little-endian
+    o += 24;
+    if (Number.isFinite(pos) && Number.isFinite(beat)) {
+      grid.push({ pos, beat });
+    }
+  }
+  grid.sort((a, b) => a.beat - b.beat || a.pos - b.pos);
+  return { grid, nextOffset: o0 + n * 24 };
+}
+
+function isUsableGrid(grid: BeatMarker[]): boolean {
+  if (grid.length < 2) return false;
+  for (let i = 0; i < grid.length - 1; i++) {
+    if (grid[i + 1].beat > grid[i].beat && grid[i + 1].pos > grid[i].pos) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export function decodeBeatData(blob: Uint8Array | null | undefined): BeatData {
   const d = qUncompress(blob);
@@ -288,19 +508,110 @@ export function decodeBeatData(blob: Uint8Array | null | undefined): BeatData {
     return { sample_rate: 44100.0, length: 0.0, grid: [] };
   }
   const dv = new DataView(d.buffer, d.byteOffset, d.byteLength);
-  const sr = dv.getFloat64(0, false);
-  const length = dv.getFloat64(8, false);
-  let o = 17;
-  const n = Number(dv.getBigUint64(o, false));
-  o += 8;
-  const grid: BeatMarker[] = [];
-  for (let i = 0; i < n && o + 24 <= d.length; i++) {
-    const pos = dv.getFloat64(o, true); // little-endian
-    const beat = Number(dv.getBigInt64(o + 8, true)); // little-endian
-    o += 24;
-    grid.push({ pos, beat });
+  const rawSr = dv.getFloat64(0, false);
+  const sr = Number.isFinite(rawSr) && rawSr > 0 ? rawSr : 44100.0;
+  const rawLen = dv.getFloat64(8, false);
+  const length = Number.isFinite(rawLen) && rawLen >= 0 ? rawLen : 0.0;
+
+  // Engine DJ stores two consecutive grids: [defaultBeatGrid][adjustedBeatGrid].
+  // Always prefer adjustedBeatGrid when valid so manual/Engine edits stay exact.
+  const def = readBeatGridSection(d, dv, 17);
+  let adjGrid: BeatMarker[] = [];
+  if (def.nextOffset + 8 <= d.length) {
+    const adj = readBeatGridSection(d, dv, def.nextOffset);
+    if (isUsableGrid(adj.grid)) {
+      adjGrid = adj.grid;
+    }
   }
-  return { sample_rate: sr, length, grid };
+
+  const activeGrid = isUsableGrid(adjGrid) ? adjGrid : def.grid;
+  return {
+    sample_rate: sr,
+    length,
+    grid: activeGrid,
+    defaultGrid: def.grid.length >= 2 ? def.grid : undefined,
+  };
+}
+
+export function decodeOverviewWaveformData(
+  blob: Uint8Array | null | undefined
+): DecodedOverviewWaveform | null {
+  const d = qUncompress(blob);
+  if (!d || d.length < 19) return null;
+  const dv = new DataView(d.buffer, d.byteOffset, d.byteLength);
+  // Check standard 16-byte header (2 x 64-bit BE numbers) followed by 3-byte [low, mid, high] entries
+  if ((d.length - 16) % 3 === 0) {
+    const expectedEntries = (d.length - 16) / 3;
+    const h0u = Number(dv.getBigUint64(0, false));
+    const h1u = Number(dv.getBigUint64(8, false));
+    const h0f = dv.getFloat64(0, false);
+    const h1f = dv.getFloat64(8, false);
+    let samplesPerEntry = 0;
+    if (h1u === expectedEntries) {
+      if (h0u > 0 && h0u <= 1_000_000) samplesPerEntry = h0u;
+      else if (Number.isFinite(h0f) && h0f > 0 && h0f <= 1_000_000) samplesPerEntry = h0f;
+    } else if (h0u === expectedEntries) {
+      if (h1u > 0 && h1u <= 1_000_000) samplesPerEntry = h1u;
+      else if (Number.isFinite(h1f) && h1f > 0 && h1f <= 1_000_000) samplesPerEntry = h1f;
+    }
+    if (samplesPerEntry > 0 && expectedEntries > 0) {
+      const low: number[] = new Array(expectedEntries);
+      const mid: number[] = new Array(expectedEntries);
+      const high: number[] = new Array(expectedEntries);
+      for (let i = 0; i < expectedEntries; i++) {
+        const off = 16 + i * 3;
+        low[i] = d[off] / 255;
+        mid[i] = d[off + 1] / 255;
+        high[i] = d[off + 2] / 255;
+      }
+      return { entries: expectedEntries, samplesPerEntry, low, mid, high };
+    }
+  }
+  return null;
+}
+
+export function encodeOverviewWaveformData(
+  lowArr: ArrayLike<number>,
+  midArr: ArrayLike<number>,
+  highArr: ArrayLike<number>,
+  totalSamples: number,
+  targetEntries = 1024
+): Uint8Array {
+  const srcLen = Math.min(lowArr.length, midArr.length, highArr.length);
+  const entries = Math.max(64, Math.min(2048, targetEntries));
+  const samplesPerEntry = Math.max(1, Math.round(Math.max(entries, totalSamples) / entries));
+
+  let maxVal = 1e-6;
+  for (let i = 0; i < srcLen; i++) {
+    const v = Math.max(lowArr[i] || 0, midArr[i] || 0, highArr[i] || 0);
+    if (v > maxVal) maxVal = v;
+  }
+
+  const raw = new Uint8Array(16 + entries * 3);
+  const dv = new DataView(raw.buffer);
+  dv.setBigUint64(0, BigInt(samplesPerEntry), false);
+  dv.setBigUint64(8, BigInt(entries), false);
+
+  if (srcLen > 0) {
+    for (let i = 0; i < entries; i++) {
+      const i0 = Math.floor((i / entries) * srcLen);
+      const i1 = Math.max(i0 + 1, Math.floor(((i + 1) / entries) * srcLen));
+      let pl = 0;
+      let pm = 0;
+      let ph = 0;
+      for (let j = i0; j < i1 && j < srcLen; j++) {
+        if ((lowArr[j] || 0) > pl) pl = lowArr[j] || 0;
+        if ((midArr[j] || 0) > pm) pm = midArr[j] || 0;
+        if ((highArr[j] || 0) > ph) ph = highArr[j] || 0;
+      }
+      const off = 16 + i * 3;
+      raw[off] = Math.min(255, Math.max(0, Math.round((pl / maxVal) * 255)));
+      raw[off + 1] = Math.min(255, Math.max(0, Math.round((pm / maxVal) * 255)));
+      raw[off + 2] = Math.min(255, Math.max(0, Math.round((ph / maxVal) * 255)));
+    }
+  }
+
+  return qCompress(raw);
 }
 
 export function decodeTrackData(blob: Uint8Array | null | undefined): {
@@ -333,13 +644,16 @@ export function buildTrackData(sampleRate: number, lengthSamples: number): Uint8
 export function buildBeatData(
   sampleRate: number,
   lengthSamples: number,
-  bpm: number
+  bpm: number,
+  originSamples = 0.0
 ): Uint8Array {
-  const safeBpm = Number(bpm) || 128.0;
-  const spb = (sampleRate * 60.0) / safeBpm;
-  const nBeats = Math.floor(lengthSamples / spb) || 1;
-  const firstPos = -4.0 * spb;
-  const lastPos = nBeats * spb;
+  const safeSr = Number(sampleRate) > 0 ? Number(sampleRate) : 44100.0;
+  const safeBpm = Number(bpm) > 20 ? Number(bpm) : 128.0;
+  const spb = (safeSr * 60.0) / safeBpm;
+  const origin = Number.isFinite(originSamples) ? originSamples : 0.0;
+  const nBeats = Math.max(1, Math.floor((lengthSamples - origin) / spb));
+  const firstPos = origin - 4.0 * spb;
+  const lastPos = origin + nBeats * spb;
 
   const makeMarker = (pos: number, beat: number, until: number): Uint8Array => {
     const m = new Uint8Array(24);
@@ -361,7 +675,7 @@ export function buildBeatData(
 
   const d = new Uint8Array(138);
   const dv = new DataView(d.buffer);
-  dv.setFloat64(0, sampleRate, false);
+  dv.setFloat64(0, safeSr, false);
   dv.setFloat64(8, lengthSamples, false);
   d[16] = 1;
   const g1 = makeGrid();
@@ -375,25 +689,29 @@ export function buildBeatData(
  * Encodes an Engine DJ beatData blob supporting arbitrary multi-anchor Fluid Beatgrid markers.
  */
 export function encodeBeatData(beat: BeatData): Uint8Array {
-  const sr = Number(beat.sample_rate) || 44100.0;
+  const sr = Number(beat.sample_rate) > 0 ? Number(beat.sample_rate) : 44100.0;
   const lengthSamples = Math.max(0, Number(beat.length) || 0);
-  const markers = (beat.grid || [])
-    .filter((m) => Number.isFinite(m.pos) && Number.isFinite(m.beat))
-    .slice()
-    .sort((a, b) => a.beat - b.beat || a.pos - b.pos);
+  const cleanMarkers = (list: BeatMarker[] | undefined) =>
+    (list || [])
+      .filter((m) => Number.isFinite(m.pos) && Number.isFinite(m.beat))
+      .slice()
+      .sort((a, b) => a.beat - b.beat || a.pos - b.pos);
 
+  const markers = cleanMarkers(beat.grid);
   if (markers.length < 2) {
     return buildBeatData(sr, lengthSamples, 128.0);
   }
 
-  const gridLen = 8 + markers.length * 24;
-  const encodeGrid = (): Uint8Array => {
-    const g = new Uint8Array(gridLen);
+  const defMarkers = cleanMarkers(beat.defaultGrid);
+  const g1Markers = isUsableGrid(defMarkers) ? defMarkers : markers;
+
+  const encodeGrid = (gridList: BeatMarker[]): Uint8Array => {
+    const g = new Uint8Array(8 + gridList.length * 24);
     const gdv = new DataView(g.buffer);
-    gdv.setBigUint64(0, BigInt(markers.length), false);
-    for (let i = 0; i < markers.length; i++) {
-      const m = markers[i];
-      const next = i + 1 < markers.length ? markers[i + 1] : null;
+    gdv.setBigUint64(0, BigInt(gridList.length), false);
+    for (let i = 0; i < gridList.length; i++) {
+      const m = gridList[i];
+      const next = i + 1 < gridList.length ? gridList[i + 1] : null;
       const until = next ? Math.max(0, Math.round(next.beat - m.beat)) : 0;
       const off = 8 + i * 24;
       gdv.setFloat64(off, m.pos, true);
@@ -404,16 +722,16 @@ export function encodeBeatData(beat: BeatData): Uint8Array {
     return g;
   };
 
-  // Both edited + default beat grids stored in Engine DJ PerformanceData format
-  const d = new Uint8Array(17 + gridLen * 2 + 9);
+  // [header 17] + [defaultBeatGrid] + [adjustedBeatGrid] + [9-byte Engine DJ footer]
+  const g1 = encodeGrid(g1Markers);
+  const g2 = encodeGrid(markers);
+  const d = new Uint8Array(17 + g1.length + g2.length + 9);
   const dv = new DataView(d.buffer);
   dv.setFloat64(0, sr, false);
   dv.setFloat64(8, lengthSamples, false);
   d[16] = 1;
-  const g1 = encodeGrid();
-  const g2 = encodeGrid();
   d.set(g1, 17);
-  d.set(g2, 17 + gridLen);
+  d.set(g2, 17 + g1.length);
   return qCompress(d);
 }
 
@@ -502,6 +820,7 @@ export class EngineLibrary {
       ['remixer', 'remixer'],
       ['year', 'year'],
       ['rating', 'rating'],
+      ['playorder', 'playOrder'],
       ['bitrate', 'bitrate'],
       ['filebytes', 'fileBytes'],
       ['dateadded', 'dateAdded'],
@@ -550,6 +869,10 @@ export class EngineLibrary {
         remixer: r.remixer ? String(r.remixer) : '',
         year: r.year !== null && r.year !== undefined && Number(r.year) > 0 ? Number(r.year) : null,
         rating: normalizedRating,
+        playOrder:
+          r.playOrder !== null && r.playOrder !== undefined && Number(r.playOrder) > 0
+            ? Number(r.playOrder)
+            : null,
         bitrate: r.bitrate ? Number(r.bitrate) : 0,
         fileBytes: r.fileBytes ? Number(r.fileBytes) : 0,
         dateAdded: r.dateAdded ? Number(r.dateAdded) : null,
@@ -639,13 +962,24 @@ export class EngineLibrary {
       list.push(it);
       byParent.set(it.parent, list);
     }
-    for (const group of byParent.values()) {
-      group.sort((a, b) => {
-        const aLast = a.next === 0 || a.next === null ? 1 : 0;
-        const bLast = b.next === 0 || b.next === null ? 1 : 0;
-        if (aLast !== bLast) return aLast - bLast;
-        return (a.next || 0) - (b.next || 0);
-      });
+    for (const [parentKey, group] of byParent.entries()) {
+      if (group.length <= 1) continue;
+      const byId = new Map(group.map((g) => [g.id, g]));
+      const pointedTo = new Set(group.map((g) => g.next).filter((n): n is number => n !== null && n > 0));
+      const head = group.find((g) => !pointedTo.has(g.id)) || group[0];
+      const chain: PlaylistRow[] = [];
+      const chainSeen = new Set<number>();
+      let cur: number | null = head.id;
+      while (cur !== null && cur !== 0 && byId.has(cur) && !chainSeen.has(cur)) {
+        chainSeen.add(cur);
+        const node: PlaylistRow = byId.get(cur)!;
+        chain.push(node);
+        cur = node.next ?? null;
+      }
+      for (const g of group) {
+        if (!chainSeen.has(g.id)) chain.push(g);
+      }
+      byParent.set(parentKey, chain);
     }
 
     const ordered: PlaylistRow[] = [];
@@ -705,8 +1039,17 @@ export class EngineLibrary {
   }
 
   performanceData(trackId: number): PerformanceRow | null {
+    const pdCols = this.tableColumns('PerformanceData');
+    const hasOverview = pdCols.has('overviewwaveformdata');
+    const hasLoops = pdCols.has('loops');
+    const hasActiveLoops = pdCols.has('activeonloadloops');
+    const cols = ['trackData', 'beatData', 'quickCues'];
+    if (hasOverview) cols.push('overviewWaveFormData');
+    if (hasLoops) cols.push('loops');
+    if (hasActiveLoops) cols.push('activeOnLoadLoops');
+
     const r = this.queryOne(
-      `SELECT trackData, beatData, quickCues FROM PerformanceData WHERE trackId=?`,
+      `SELECT ${cols.join(', ')} FROM PerformanceData WHERE trackId=?`,
       [trackId]
     );
     if (!r) return null;
@@ -714,6 +1057,15 @@ export class EngineLibrary {
       trackData: r.trackData instanceof Uint8Array ? r.trackData : null,
       beatData: r.beatData instanceof Uint8Array ? r.beatData : null,
       quickCues: r.quickCues instanceof Uint8Array ? r.quickCues : null,
+      overviewWaveFormData:
+        hasOverview && r.overviewWaveFormData instanceof Uint8Array
+          ? r.overviewWaveFormData
+          : null,
+      loops: hasLoops && r.loops instanceof Uint8Array ? r.loops : null,
+      activeOnLoadLoops:
+        hasActiveLoops && r.activeOnLoadLoops !== null && r.activeOnLoadLoops !== undefined
+          ? Number(r.activeOnLoadLoops)
+          : 0,
     };
   }
 
@@ -733,6 +1085,18 @@ export class EngineLibrary {
       this.backups.length = 10;
     }
     return filename;
+  }
+
+  async restoreBackupBytes(bytes: Uint8Array): Promise<void> {
+    const SQL = await getSqlJs();
+    const restoredDb = new SQL.Database(bytes);
+    try {
+      this.db.close();
+    } catch {
+      // ignore
+    }
+    this.db = restoredDb;
+    this.dirty = true;
   }
 
   exportBytes(): Uint8Array {
@@ -762,6 +1126,11 @@ export class EngineLibrary {
           this.dirty = false;
           return { saved: true, mode: 'desktop', backupPath: res.backupPath };
         }
+        return {
+          saved: false,
+          mode: 'desktop',
+          error: (res as { error?: string }).error || 'Failed to write Engine DJ m.db on disk.',
+        };
       } catch (e) {
         return {
           saved: false,
@@ -1302,6 +1671,264 @@ export class EngineLibrary {
     }
   }
 
+  writeLoops(
+    updates: Map<number, { loops: Uint8Array; activeOnLoadMask?: number }>
+  ): number {
+    if (updates.size === 0) return 0;
+    const pdCols = this.tableColumns('PerformanceData');
+    const loopsCol = pdCols.get('loops');
+    if (!loopsCol) return 0;
+    const activeCol = pdCols.get('activeonloadloops');
+    let done = 0;
+    this.db.run('BEGIN');
+    try {
+      for (const [trackId, payload] of updates.entries()) {
+        if (activeCol) {
+          this.db.run(
+            `UPDATE PerformanceData SET ${loopsCol}=?, ${activeCol}=? WHERE trackId=?`,
+            [payload.loops, payload.activeOnLoadMask ?? 0, trackId]
+          );
+        } else {
+          this.db.run(
+            `UPDATE PerformanceData SET ${loopsCol}=? WHERE trackId=?`,
+            [payload.loops, trackId]
+          );
+        }
+        done += 1;
+      }
+      this.db.run('COMMIT');
+      if (done > 0) this.dirty = true;
+      return done;
+    } catch (e) {
+      try {
+        this.db.run('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw e;
+    }
+  }
+
+  setTrackBeatGridLocked(
+    trackIds: number[],
+    locked: boolean
+  ): { updated: number; backup: string | null } {
+    const cleanIds = Array.from(
+      new Set(trackIds.map((id) => Math.trunc(id)).filter((id) => Number.isFinite(id) && id > 0))
+    );
+    if (!cleanIds.length) return { updated: 0, backup: null };
+    const tCols = this.tableColumns('Track');
+    const lockCol = tCols.get('isbeatgridlocked');
+    if (!lockCol) return { updated: 0, backup: null };
+
+    const editCol = tCols.get('lastedittime');
+    const nowSec = Math.floor(Date.now() / 1000);
+    const val = locked ? 1 : 0;
+    const bak = this.backup();
+    let updated = 0;
+
+    this.db.run('BEGIN');
+    try {
+      for (const tid of cleanIds) {
+        if (editCol) {
+          this.db.run(`UPDATE Track SET ${lockCol}=?, ${editCol}=? WHERE id=?`, [
+            val,
+            nowSec,
+            tid,
+          ]);
+        } else {
+          this.db.run(`UPDATE Track SET ${lockCol}=? WHERE id=?`, [val, tid]);
+        }
+        updated += 1;
+      }
+      this.db.run('COMMIT');
+      if (updated > 0) this.dirty = true;
+      return { updated, backup: bak };
+    } catch (e) {
+      try {
+        this.db.run('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw e;
+    }
+  }
+
+  applyBeatgridWaveformFixes(
+    updates: Map<
+      number,
+      {
+        beatData?: Uint8Array | null;
+        overviewWaveFormData?: Uint8Array | null;
+        trackData?: Uint8Array | null;
+        quickCues?: Uint8Array | null;
+        bpm?: number | null;
+        lengthSec?: number | null;
+      }
+    >
+  ): {
+    updatedTracks: number;
+    beatGridsFixed: number;
+    waveformsFixed: number;
+    lengthsSynced: number;
+    cuesRealigned: number;
+  } {
+    if (updates.size === 0) {
+      return {
+        updatedTracks: 0,
+        beatGridsFixed: 0,
+        waveformsFixed: 0,
+        lengthsSynced: 0,
+        cuesRealigned: 0,
+      };
+    }
+
+    const pdCols = this.tableColumns('PerformanceData');
+    const tCols = this.tableColumns('Track');
+    const hasOverviewCol = pdCols.has('overviewwaveformdata');
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    let updatedTracks = 0;
+    let beatGridsFixed = 0;
+    let waveformsFixed = 0;
+    let lengthsSynced = 0;
+    let cuesRealigned = 0;
+
+    this.db.run('BEGIN');
+    try {
+      for (const [trackId, payload] of updates.entries()) {
+        const existingPd = this.queryOne(
+          `SELECT trackId FROM PerformanceData WHERE trackId=?`,
+          [trackId]
+        );
+        if (!existingPd && pdCols.size > 0) {
+          const insertMap: [string, string | number | Uint8Array | null][] = [
+            ['trackId', trackId],
+          ];
+          if (pdCols.has('trackdata')) {
+            insertMap.push(['trackData', payload.trackData ?? buildTrackData(44100, 0)]);
+          }
+          if (pdCols.has('beatdata')) {
+            insertMap.push(['beatData', payload.beatData ?? buildBeatData(44100, 0, payload.bpm || 128)]);
+          }
+          if (pdCols.has('quickcues')) {
+            insertMap.push(['quickCues', payload.quickCues ?? encodeQuickCues(emptyCues(), -1.0, 0)]);
+          }
+          if (hasOverviewCol) {
+            insertMap.push(['overviewWaveFormData', payload.overviewWaveFormData ?? null]);
+          }
+          if (pdCols.has('loops')) {
+            insertMap.push(['loops', new Uint8Array(0)]);
+          }
+          if (pdCols.has('activeonloadloops')) {
+            insertMap.push(['activeOnLoadLoops', 0]);
+          }
+          this.db.run(
+            `INSERT INTO PerformanceData (${insertMap.map(([k]) => k).join(',')}) VALUES (${insertMap.map(() => '?').join(',')})`,
+            insertMap.map(([, v]) => v)
+          );
+        }
+
+        const pdSets: string[] = [];
+        const pdParams: (Uint8Array | number | null)[] = [];
+
+        if (payload.beatData && pdCols.has('beatdata')) {
+          pdSets.push('beatData=?');
+          pdParams.push(payload.beatData);
+          beatGridsFixed += 1;
+        }
+        if (payload.overviewWaveFormData && hasOverviewCol) {
+          pdSets.push('overviewWaveFormData=?');
+          pdParams.push(payload.overviewWaveFormData);
+          waveformsFixed += 1;
+        }
+        if (payload.trackData && pdCols.has('trackdata')) {
+          pdSets.push('trackData=?');
+          pdParams.push(payload.trackData);
+          lengthsSynced += 1;
+        }
+        if (payload.quickCues && pdCols.has('quickcues')) {
+          pdSets.push('quickCues=?');
+          pdParams.push(payload.quickCues);
+          cuesRealigned += 1;
+        }
+
+        if (pdSets.length > 0 && existingPd) {
+          pdParams.push(trackId);
+          this.db.run(
+            `UPDATE PerformanceData SET ${pdSets.join(', ')} WHERE trackId=?`,
+            pdParams
+          );
+        } else if (!existingPd) {
+          if (payload.beatData) beatGridsFixed += 1;
+          if (payload.overviewWaveFormData && hasOverviewCol) waveformsFixed += 1;
+          if (payload.trackData) lengthsSynced += 1;
+          if (payload.quickCues) cuesRealigned += 1;
+        }
+
+        const tSets: string[] = [];
+        const tParams: (number | null)[] = [];
+        if (payload.bpm && payload.bpm > 30 && payload.bpm < 300) {
+          const rounded = Math.round(payload.bpm * 100) / 100;
+          const bpmAnCol = tCols.get('bpmanalyzed');
+          const bpmCol = tCols.get('bpm');
+          if (bpmAnCol) {
+            tSets.push(`${bpmAnCol}=?`);
+            tParams.push(rounded);
+          }
+          if (bpmCol) {
+            tSets.push(`${bpmCol}=?`);
+            tParams.push(Math.round(rounded));
+          }
+        }
+        if (payload.lengthSec && payload.lengthSec > 0) {
+          const lenCol = tCols.get('length');
+          if (lenCol) {
+            tSets.push(`${lenCol}=?`);
+            tParams.push(Math.round(payload.lengthSec));
+          }
+        }
+        const isAnaCol = tCols.get('isanalyzed');
+        if (isAnaCol) {
+          tSets.push(`${isAnaCol}=1`);
+        }
+        const editCol = tCols.get('lastedittime');
+        if (editCol) {
+          tSets.push(`${editCol}=?`);
+          tParams.push(nowSec);
+        }
+        const perfFlagCol = tCols.get('isperfomancedataofpackedtrackchanged');
+        if (perfFlagCol) {
+          tSets.push(`${perfFlagCol}=1`);
+        }
+        if (tSets.length > 0) {
+          tParams.push(trackId);
+          this.db.run(`UPDATE Track SET ${tSets.join(', ')} WHERE id=?`, tParams);
+        }
+
+        if (pdSets.length > 0 || !existingPd || tSets.length > 0) {
+          updatedTracks += 1;
+        }
+      }
+      this.db.run('COMMIT');
+      if (updatedTracks > 0) this.dirty = true;
+      return {
+        updatedTracks,
+        beatGridsFixed,
+        waveformsFixed,
+        lengthsSynced,
+        cuesRealigned,
+      };
+    } catch (e) {
+      try {
+        this.db.run('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw e;
+    }
+  }
+
   /**
    * Dexicon-grade Read/Write Engine DJ Track Metadata Update.
    * Dynamically writes only columns supported by this m.db schema.
@@ -1433,6 +2060,12 @@ export class EngineLibrary {
                 beat: m.beat,
                 pos: m.pos + deltaSamples,
               })),
+              defaultGrid: beat.defaultGrid
+                ? beat.defaultGrid.map((m) => ({
+                    beat: m.beat,
+                    pos: m.pos + deltaSamples,
+                  }))
+                : undefined,
             };
             const bBlob = encodeBeatData(nextBeat);
             this.db.run(`UPDATE PerformanceData SET beatData=? WHERE trackId=?`, [bBlob, tid]);
@@ -1457,16 +2090,43 @@ export class EngineLibrary {
   }
 
   /**
-   * Create a synced Engine DJ playlist or folder playlist cleanly linked via nextListId.
+   * Create a synced Engine DJ playlist cleanly linked via nextListId and schema-safe root parentListId.
    */
   createPlaylist(
     title: string,
     parentListId: number | null = null
   ): { id: number; backup: string } {
     const cleanTitle = (title || 'Untitled Playlist').trim() || 'Untitled Playlist';
-    const pCols = this.tableColumns('Playlist');
+    const colInfo = this.queryAll(`PRAGMA table_info(Playlist)`);
+    const pCols = new Map<string, string>();
+    const pMeta = new Map<string, { type: string; notnull: boolean; dflt: unknown }>();
+    for (const c of colInfo) {
+      const name = String(c.name || '');
+      pCols.set(name.toLowerCase(), name);
+      pMeta.set(name.toLowerCase(), {
+        type: String(c.type || '').toUpperCase(),
+        notnull: Number(c.notnull ?? 0) === 1,
+        dflt: c.dflt_value,
+      });
+    }
+
     const bak = this.backup();
     const nowSec = Math.floor(Date.now() / 1000);
+    const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 19);
+
+    // Real Engine DJ m.db uses parentListId = 0 NOT NULL for top-level playlists; minimal schemas allow NULL
+    let rootParentVal: number | null = null;
+    if (parentListId === null) {
+      const parentMeta = pMeta.get('parentlistid');
+      const zeroRow = this.queryOne(
+        `SELECT COUNT(*) AS cnt FROM Playlist WHERE parentListId=0`
+      );
+      const usesZero =
+        Boolean(parentMeta?.notnull) ||
+        String(parentMeta?.dflt ?? '') === '0' ||
+        Number(zeroRow?.cnt ?? 0) > 0;
+      rootParentVal = usesZero ? 0 : null;
+    }
 
     this.db.run('BEGIN');
     try {
@@ -1484,7 +2144,7 @@ export class EngineLibrary {
       const cols: string[] = ['title', 'parentListId', 'nextListId'];
       const vals: (string | number | null)[] = [
         cleanTitle,
-        parentListId !== null ? parentListId : null,
+        parentListId !== null ? parentListId : rootParentVal,
         0,
       ];
       if (pCols.has('ispersisted')) {
@@ -1496,8 +2156,13 @@ export class EngineLibrary {
         vals.push(1);
       }
       if (pCols.has('lastedittime')) {
+        const editMeta = pMeta.get('lastedittime');
+        const isText =
+          editMeta?.type.includes('TEXT') ||
+          editMeta?.type.includes('CHAR') ||
+          editMeta?.type.includes('DATE');
         cols.push(pCols.get('lastedittime')!);
-        vals.push(nowSec);
+        vals.push(isText ? nowIso : nowSec);
       }
 
       this.db.run(
@@ -1727,6 +2392,320 @@ export class EngineLibrary {
       this.db.run('COMMIT');
       this.dirty = true;
       return { reordered: true, backup: bak };
+    } catch (e) {
+      try {
+        this.db.run('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw e;
+    }
+  }
+
+  /**
+   * Move a playlist or folder to a new parent folder (or root=null) and/or before a target sibling playlist.
+   */
+  movePlaylist(
+    listId: number,
+    newParentId: number | null,
+    insertBeforeId: number | null = null
+  ): { moved: boolean; backup: string | null } {
+    if (newParentId === listId) return { moved: false, backup: null };
+
+    const allPl = this.queryAll(
+      `SELECT id, parentListId, nextListId FROM Playlist`
+    ).map((r) => ({
+      id: Number(r.id),
+      parentListId: r.parentListId ? Number(r.parentListId) : null,
+      nextListId: r.nextListId !== null && r.nextListId !== undefined ? Number(r.nextListId) : 0,
+    }));
+
+    const selfRow = allPl.find((p) => p.id === listId);
+    if (!selfRow) return { moved: false, backup: null };
+
+    // Prevent circular folder nesting (newParentId cannot be inside listId's subtree)
+    if (newParentId !== null) {
+      const parentById = new Map(allPl.map((p) => [p.id, p.parentListId]));
+      let cur: number | null = newParentId;
+      const visited = new Set<number>();
+      while (cur !== null && !visited.has(cur)) {
+        if (cur === listId) return { moved: false, backup: null };
+        visited.add(cur);
+        cur = parentById.get(cur) ?? null;
+      }
+    }
+
+    const colInfo = this.queryAll(`PRAGMA table_info(Playlist)`);
+    let usesZeroRoot = false;
+    for (const c of colInfo) {
+      if (String(c.name || '').toLowerCase() === 'parentlistid') {
+        if (Number(c.notnull ?? 0) === 1 || String(c.dflt_value ?? '') === '0') {
+          usesZeroRoot = true;
+        }
+      }
+    }
+    if (!usesZeroRoot) {
+      const zeroRow = this.queryOne(`SELECT COUNT(*) AS cnt FROM Playlist WHERE parentListId=0`);
+      if (Number(zeroRow?.cnt ?? 0) > 0) usesZeroRoot = true;
+    }
+
+    const orderedChainIds = (siblings: typeof allPl): number[] => {
+      if (siblings.length <= 1) return siblings.map((s) => s.id);
+      const byId = new Map(siblings.map((s) => [s.id, s]));
+      const nextTargets = new Set(siblings.map((s) => s.nextListId));
+      const head = siblings.find((s) => !nextTargets.has(s.id)) || siblings[0];
+      const out: number[] = [];
+      const seen = new Set<number>();
+      let cur = head.id;
+      while (byId.has(cur) && !seen.has(cur)) {
+        seen.add(cur);
+        out.push(cur);
+        cur = byId.get(cur)!.nextListId;
+      }
+      for (const s of siblings) {
+        if (!seen.has(s.id)) out.push(s.id);
+      }
+      return out;
+    };
+
+    const bak = this.backup();
+    this.db.run('BEGIN');
+    try {
+      const oldParent = selfRow.parentListId;
+      const oldSiblingsWithSelf = allPl.filter((p) => p.parentListId === oldParent);
+      const oldChain = orderedChainIds(oldSiblingsWithSelf).filter(
+        (id) => id !== listId
+      );
+      for (let i = 0; i < oldChain.length; i++) {
+        const nxt = i + 1 < oldChain.length ? oldChain[i + 1] : 0;
+        this.db.run(`UPDATE Playlist SET nextListId=? WHERE id=?`, [nxt, oldChain[i]]);
+      }
+
+      const dbParentVal =
+        newParentId !== null ? newParentId : usesZeroRoot ? 0 : null;
+      this.db.run(`UPDATE Playlist SET parentListId=? WHERE id=?`, [dbParentVal, listId]);
+
+      const destChain =
+        oldParent === newParentId
+          ? oldChain.slice()
+          : orderedChainIds(
+              allPl.filter((p) => p.parentListId === newParentId && p.id !== listId)
+            );
+      if (insertBeforeId !== null && destChain.includes(insertBeforeId)) {
+        const idx = destChain.indexOf(insertBeforeId);
+        destChain.splice(idx, 0, listId);
+      } else {
+        destChain.push(listId);
+      }
+      for (let i = 0; i < destChain.length; i++) {
+        const nxt = i + 1 < destChain.length ? destChain[i + 1] : 0;
+        this.db.run(`UPDATE Playlist SET nextListId=? WHERE id=?`, [nxt, destChain[i]]);
+      }
+
+      this.db.run('COMMIT');
+      this.dirty = true;
+      return { moved: true, backup: bak };
+    } catch (e) {
+      try {
+        this.db.run('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw e;
+    }
+  }
+
+  /**
+   * Replace an existing Engine DJ playlist's tracks with an exact ordered sequence.
+   */
+  replacePlaylistTracks(
+    listId: number,
+    orderedTrackIds: number[]
+  ): { count: number; backup: string } {
+    const cleanIds = orderedTrackIds.map((t) => Math.trunc(t)).filter((t) => t > 0);
+    const peCols = this.tableColumns('PlaylistEntity');
+    const pCols = this.tableColumns('Playlist');
+    const uuid = this.databaseUuid();
+    const bak = this.backup();
+
+    this.db.run('BEGIN');
+    try {
+      this.db.run(`DELETE FROM PlaylistEntity WHERE listId=?`, [listId]);
+      let prevEntityId = 0;
+      for (const tid of cleanIds) {
+        const cols: string[] = ['listId', 'trackId', 'nextEntityId'];
+        const vals: (string | number)[] = [listId, tid, 0];
+        if (peCols.has('databaseuuid')) {
+          cols.push(peCols.get('databaseuuid')!);
+          vals.push(uuid);
+        }
+        if (peCols.has('membershipreference')) {
+          cols.push(peCols.get('membershipreference')!);
+          vals.push(0);
+        }
+        this.db.run(
+          `INSERT INTO PlaylistEntity (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`,
+          vals
+        );
+        const inserted = this.queryOne(`SELECT last_insert_rowid() AS id`);
+        const newEid = Number(inserted?.id ?? 0);
+        if (prevEntityId > 0 && newEid > 0) {
+          this.db.run(`UPDATE PlaylistEntity SET nextEntityId=? WHERE id=?`, [
+            newEid,
+            prevEntityId,
+          ]);
+        }
+        prevEntityId = newEid;
+      }
+
+      if (pCols.has('isexplicitlyexported')) {
+        this.db.run(
+          `UPDATE Playlist SET ${pCols.get('isexplicitlyexported')}=1 WHERE id=?`,
+          [listId]
+        );
+      }
+      this.db.run('COMMIT');
+      this.dirty = true;
+      return { count: cleanIds.length, backup: bak };
+    } catch (e) {
+      try {
+        this.db.run('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw e;
+    }
+  }
+
+  /**
+   * Mark Playlist Creator track order directly in Engine DJ Track metadata
+   * (zero-padded `[Mix #01 · Label]` prefix in `comment` + 1-based `playOrder`)
+   * without disturbing any existing playlist's `PlaylistEntity` linked-list order.
+   */
+  markTrackMixOrder(
+    orderedTrackIds: number[],
+    mixLabel?: string
+  ): { marked: number; backup: string | null } {
+    const cleanIds = orderedTrackIds.map((id) => Math.trunc(id)).filter((id) => id > 0);
+    if (!cleanIds.length) return { marked: 0, backup: null };
+
+    const tCols = this.tableColumns('Track');
+    const playOrderCol = tCols.get('playorder');
+    const commentCol = tCols.get('comment');
+    const lastEditCol = tCols.get('lastedittime');
+    if (!playOrderCol && !commentCol) {
+      return { marked: 0, backup: null };
+    }
+
+    const digits = Math.max(2, String(cleanIds.length).length);
+    const cleanLabel = (mixLabel || '').replace(/[\[\]]/g, '').trim();
+    const stripExistingMixTag = (txt: string) =>
+      txt.replace(/^(?:\[Mix #\d+(?:\s*·[^\]]*)?\]\s*)+/i, '').trim();
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const bak = this.backup();
+    let marked = 0;
+
+    this.db.run('BEGIN');
+    try {
+      for (let i = 0; i < cleanIds.length; i++) {
+        const trackId = cleanIds[i];
+        const pos = i + 1;
+        const sets: string[] = [];
+        const params: (string | number)[] = [];
+
+        if (playOrderCol) {
+          sets.push(`${playOrderCol}=?`);
+          params.push(pos);
+        }
+
+        if (commentCol) {
+          const row = this.queryOne(`SELECT ${commentCol} AS comment FROM Track WHERE id=?`, [
+            trackId,
+          ]);
+          const existing = stripExistingMixTag(String(row?.comment ?? ''));
+          const padPos = String(pos).padStart(digits, '0');
+          const tag = cleanLabel ? `[Mix #${padPos} · ${cleanLabel}]` : `[Mix #${padPos}]`;
+          const nextComment = existing ? `${tag} ${existing}` : tag;
+          sets.push(`${commentCol}=?`);
+          params.push(nextComment);
+        }
+
+        if (lastEditCol && sets.length > 0) {
+          sets.push(`${lastEditCol}=?`);
+          params.push(nowSec);
+        }
+
+        if (sets.length > 0) {
+          params.push(trackId);
+          this.db.run(`UPDATE Track SET ${sets.join(', ')} WHERE id=?`, params);
+          marked += 1;
+        }
+      }
+      this.db.run('COMMIT');
+      if (marked > 0) this.dirty = true;
+      return { marked, backup: bak };
+    } catch (e) {
+      try {
+        this.db.run('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw e;
+    }
+  }
+
+  /**
+   * Remove Playlist Creator `[Mix #...]` tags (and reset `playOrder`) from given tracks.
+   */
+  clearTrackMixOrderMarks(trackIds: number[]): { cleared: number; backup: string | null } {
+    const cleanIds = trackIds.map((id) => Math.trunc(id)).filter((id) => id > 0);
+    if (!cleanIds.length) return { cleared: 0, backup: null };
+
+    const tCols = this.tableColumns('Track');
+    const playOrderCol = tCols.get('playorder');
+    const commentCol = tCols.get('comment');
+    const lastEditCol = tCols.get('lastedittime');
+    if (!playOrderCol && !commentCol) return { cleared: 0, backup: null };
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const bak = this.backup();
+    let cleared = 0;
+
+    this.db.run('BEGIN');
+    try {
+      for (const trackId of cleanIds) {
+        const sets: string[] = [];
+        const params: (string | number | null)[] = [];
+
+        if (playOrderCol) {
+          sets.push(`${playOrderCol}=?`);
+          params.push(0);
+        }
+        if (commentCol) {
+          const row = this.queryOne(`SELECT ${commentCol} AS comment FROM Track WHERE id=?`, [
+            trackId,
+          ]);
+          const orig = String(row?.comment ?? '');
+          const cleaned = orig.replace(/^(?:\[Mix #\d+(?:\s*·[^\]]*)?\]\s*)+/i, '').trim();
+          if (cleaned !== orig) {
+            sets.push(`${commentCol}=?`);
+            params.push(cleaned);
+          }
+        }
+        if (sets.length > 0) {
+          if (lastEditCol) {
+            sets.push(`${lastEditCol}=?`);
+            params.push(nowSec);
+          }
+          params.push(trackId);
+          this.db.run(`UPDATE Track SET ${sets.join(', ')} WHERE id=?`, params);
+          cleared += 1;
+        }
+      }
+      this.db.run('COMMIT');
+      if (cleared > 0) this.dirty = true;
+      return { cleared, backup: bak };
     } catch (e) {
       try {
         this.db.run('ROLLBACK');

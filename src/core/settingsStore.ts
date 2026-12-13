@@ -6,7 +6,7 @@
 
 export const APP_NAME = 'Rollin Cue Generator';
 export const APP_VERSION =
-  typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.8.7';
+  typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '2.0.0';
 export const SETTINGS_KEY = 'AutoCueEngineDJ_settings_v1';
 
 export interface TemplateItem {
@@ -61,6 +61,29 @@ export interface SmartlistDefinition {
   isDefault?: boolean;
 }
 
+export interface PlaylistCreatorSettings {
+  curve: 'warm_peak_cool' | 'ramp_up' | 'harmonic_flow' | 'peak_first';
+  harmonicRule: 'strict' | 'energy_boost' | 'flexible';
+  maxBpmJumpPct: number;
+  maxEnergyStep: number;
+  allowHalfDoubleTime: boolean;
+  writeCuesWithPlaylist: boolean;
+  markMixOrderInDb: boolean;
+}
+
+export const DEFAULT_PLAYLIST_CREATOR_SETTINGS: PlaylistCreatorSettings = {
+  curve: 'warm_peak_cool',
+  harmonicRule: 'energy_boost',
+  maxBpmJumpPct: 5,
+  maxEnergyStep: 2,
+  allowHalfDoubleTime: true,
+  writeCuesWithPlaylist: true,
+  markMixOrderInDb: true,
+};
+
+export type AppTheme = 'light' | 'dark';
+export type WaveformTheme = 'club_rgb' | 'rekordbox_blue' | 'serato_rgb' | 'monochrome';
+
 export interface AppSettings {
   db_path: string;
   mode: string;
@@ -83,9 +106,16 @@ export interface AppSettings {
   fluid_beatgrid: boolean;
   phrase_sync: boolean;
   tracksense_auto: boolean;
+  theme: AppTheme;
+  waveform_theme: WaveformTheme;
+  show_cue_bars: boolean;
+  respect_beatgrid_lock: boolean;
+  auto_loops: boolean;
+  watch_folder: string;
   favorite_playlists: number[];
   playlist_colors: Record<string, string>;
   smartlists: SmartlistDefinition[];
+  playlist_creator: PlaylistCreatorSettings;
   update_url: string;
   update_folder: string;
   check_updates: boolean;
@@ -151,9 +181,16 @@ export const DEFAULTS: AppSettings = {
   fluid_beatgrid: true,
   phrase_sync: true,
   tracksense_auto: true,
+  theme: 'light',
+  waveform_theme: 'club_rgb',
+  show_cue_bars: true,
+  respect_beatgrid_lock: true,
+  auto_loops: true,
+  watch_folder: '',
   favorite_playlists: [],
   playlist_colors: {},
   smartlists: DEFAULT_SMARTLISTS,
+  playlist_creator: { ...DEFAULT_PLAYLIST_CREATOR_SETTINGS },
   update_url: DEFAULT_UPDATE_URL,
   update_folder: 'Rollin Cue Generator Updates',
   check_updates: true,
@@ -178,6 +215,13 @@ const KNOWN_MODES = new Set([
   'thirds',
   'intro_outro',
   'custom',
+]);
+
+const KNOWN_WAVEFORM_THEMES = new Set<WaveformTheme>([
+  'club_rgb',
+  'rekordbox_blue',
+  'serato_rgb',
+  'monochrome',
 ]);
 
 export function loadSettings(): AppSettings {
@@ -213,9 +257,23 @@ export function loadSettings(): AppSettings {
   if (!KNOWN_MODES.has(data.preset)) {
     data.preset = DEFAULTS.preset;
   }
+  if (data.theme !== 'light' && data.theme !== 'dark') {
+    data.theme = 'light';
+  }
+  if (!KNOWN_WAVEFORM_THEMES.has(data.waveform_theme)) {
+    data.waveform_theme = 'club_rgb';
+  }
+  data.show_cue_bars = data.show_cue_bars !== false;
+  data.respect_beatgrid_lock = data.respect_beatgrid_lock !== false;
+  data.auto_loops = data.auto_loops !== false;
+  data.watch_folder = typeof data.watch_folder === 'string' ? data.watch_folder : '';
   if (!data.learned_style || !Array.isArray(data.learned_style.pads) || !data.learned_style.pads.length) {
     data.use_style = false;
   }
+  data.playlist_creator = {
+    ...DEFAULT_PLAYLIST_CREATOR_SETTINGS,
+    ...(data.playlist_creator || {}),
+  };
   return data;
 }
 

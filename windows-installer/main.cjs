@@ -583,7 +583,7 @@ function registerEngineIpc() {
   }
 
   function readAppVersionString() {
-    let appVersion = '1.8.7';
+    let appVersion = '2.0.0';
     try {
       const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
       if (pkg && pkg.version) appVersion = String(pkg.version);
@@ -1262,6 +1262,220 @@ function registerEngineIpc() {
       };
     }
   });
+  ipcMain.handle('window:isFullScreen', () => {
+    return Boolean(
+      mainWindow &&
+        !mainWindow.isDestroyed() &&
+        (mainWindow.isMaximized() || mainWindow.isFullScreen())
+    );
+  });
+
+  ipcMain.handle('window:setFullScreen', (_event, next) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return false;
+    const flag = Boolean(next);
+    if (mainWindow.isFullScreen()) mainWindow.setFullScreen(false);
+    if (flag) {
+      if (!mainWindow.isMaximized()) mainWindow.maximize();
+    } else if (mainWindow.isMaximized()) {
+      mainWindow.unmaximize();
+    }
+    return mainWindow.isMaximized();
+  });
+
+  ipcMain.handle('window:toggleFullScreen', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return false;
+    if (mainWindow.isFullScreen()) mainWindow.setFullScreen(false);
+    if (mainWindow.isMaximized()) {
+      mainWindow.unmaximize();
+    } else {
+      mainWindow.maximize();
+    }
+    return mainWindow.isMaximized();
+  });
+
+  // Persistent desktop BandCurves cache stored inside userData/band-cache
+  function resolveBandCacheFile(cacheKey) {
+    const dir = path.join(app.getPath('userData'), 'band-cache');
+    fs.mkdirSync(dir, { recursive: true });
+    const hex = crypto.createHash('sha1').update(String(cacheKey || '')).digest('hex');
+    return path.join(dir, `${hex}.json`);
+  }
+
+  ipcMain.handle('cache:readBands', async (_event, cacheKey) => {
+    try {
+      const file = resolveBandCacheFile(cacheKey);
+      if (!fs.existsSync(file)) return null;
+      const raw = await fs.promises.readFile(file, 'utf8');
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  });
+
+  ipcMain.handle('cache:writeBands', async (_event, payload) => {
+    try {
+      const { key, data } = payload || {};
+      if (!key || !data) return false;
+      const file = resolveBandCacheFile(key);
+      await fs.promises.writeFile(file, JSON.stringify(data), 'utf8');
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
+  // Smart Folder Watch for auto-detecting newly added audio tracks
+  ipcMain.handle('library:startWatch', async (_event, folderPath) => {
+    stopActiveFolderWatch();
+    const raw = typeof folderPath === 'string' ? folderPath.trim() : '';
+    if (!raw) return { watching: false, folderPath: '' };
+    const abs = path.resolve(raw);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
+      return { watching: false, folderPath: abs, error: 'Folder does not exist.' };
+    }
+    try {
+      startActiveFolderWatch(abs);
+      return { watching: true, folderPath: abs };
+    } catch (err) {
+      return {
+        watching: false,
+        folderPath: abs,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  });
+
+  ipcMain.handle('library:stopWatch', async () => {
+    stopActiveFolderWatch();
+    return { watching: false };
+  });
+
+  ipcMain.handle('library:readWatchedFiles', async (_event, filePaths) => {
+    const out = [];
+    const list = Array.isArray(filePaths) ? filePaths : [];
+    const watchRoot = activeWatchDir ? path.resolve(activeWatchDir).toLowerCase() : '';
+    for (const rawPath of list.slice(0, 64)) {
+      try {
+        const abs = path.resolve(String(rawPath || ''));
+        const ext = path.extname(abs).toLowerCase();
+        if (!WATCH_AUDIO_EXTS.has(ext)) continue;
+        if (watchRoot) {
+          const absLow = abs.toLowerCase();
+          if (absLow !== watchRoot && !absLow.startsWith(`${watchRoot}${path.sep}`)) {
+            continue;
+          }
+        }
+        if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+        const buf = await fs.promises.readFile(abs);
+        out.push({
+          path: abs,
+          filename: path.basename(abs),
+          mimeType: MIME_TYPES[ext] || 'application/octet-stream',
+          bytes: new Uint8Array(buf),
+        });
+      } catch {
+        // skip unreadable file
+      }
+    }
+    return out;
+  });
+}
+
+const WATCH_AUDIO_EXTS = new Set([
+  '.mp3',
+  '.flac',
+  '.wav',
+  '.m4a',
+  '.aac',
+  '.aiff',
+  '.aif',
+  '.ogg',
+  '.opus',
+]);
+let activeWatchHandle = null;
+let activeWatchDir = '';
+let activeWatchDebounce = null;
+let activeWatchPendingFiles = new Set();
+let activeWatchKnownFiles = new Set();
+
+function scanAudioFilesInWatchDir(dir, depth = 0, out = new Set()) {
+  if (depth > 4) return out;
+  try {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const low = ent.name.toLowerCase();
+      if (low.startsWith('.') || ENGINE_SKIP_DIRS.has(low) || low === 'database2') continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        scanAudioFilesInWatchDir(full, depth + 1, out);
+      } else if (ent.isFile()) {
+        const ext = path.extname(ent.name).toLowerCase();
+        if (WATCH_AUDIO_EXTS.has(ext)) {
+          out.add(path.resolve(full));
+        }
+      }
+    }
+  } catch {
+    // ignore unreadable directory
+  }
+  return out;
+}
+
+function stopActiveFolderWatch() {
+  if (activeWatchDebounce) {
+    clearTimeout(activeWatchDebounce);
+    activeWatchDebounce = null;
+  }
+  if (activeWatchHandle) {
+    try {
+      activeWatchHandle.close();
+    } catch {
+      // ignore
+    }
+    activeWatchHandle = null;
+  }
+  activeWatchDir = '';
+  activeWatchPendingFiles.clear();
+  activeWatchKnownFiles.clear();
+}
+
+function startActiveFolderWatch(folderPath) {
+  activeWatchDir = folderPath;
+  activeWatchKnownFiles = scanAudioFilesInWatchDir(folderPath);
+  const recursive = process.platform === 'win32' || process.platform === 'darwin';
+  activeWatchHandle = fs.watch(folderPath, { recursive }, (_eventType, filename) => {
+    if (!filename) return;
+    const strName = String(filename);
+    const ext = path.extname(strName).toLowerCase();
+    if (!WATCH_AUDIO_EXTS.has(ext)) return;
+    const candidate = path.resolve(folderPath, strName);
+    if (!activeWatchKnownFiles.has(candidate)) {
+      activeWatchPendingFiles.add(candidate);
+    }
+    if (activeWatchDebounce) clearTimeout(activeWatchDebounce);
+    activeWatchDebounce = setTimeout(() => {
+      const batch = [];
+      for (const f of activeWatchPendingFiles) {
+        try {
+          if (fs.existsSync(f) && fs.statSync(f).isFile() && !activeWatchKnownFiles.has(f)) {
+            activeWatchKnownFiles.add(f);
+            batch.push({
+              path: f,
+              filename: path.basename(f),
+            });
+          }
+        } catch {
+          // ignore transient lock or deletion
+        }
+      }
+      activeWatchPendingFiles.clear();
+      if (batch.length > 0 && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('library:newFilesDetected', {
+          folderPath: activeWatchDir,
+          files: batch,
+        });
+      }
+    }, 650);
+  });
 }
 
 let mainWindow = null;
@@ -1273,6 +1487,8 @@ function createWindow() {
     height: 860,
     minWidth: 1024,
     minHeight: 680,
+    show: false,
+    frame: true,
     title: 'Rollin Cue Generator',
     backgroundColor: '#f4f6fa',
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
@@ -1292,9 +1508,27 @@ function createWindow() {
     return { action: 'deny' };
   });
 
+  const emitWindowFillState = () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send(
+        'window:fullscreenChanged',
+        mainWindow.isMaximized() || mainWindow.isFullScreen()
+      );
+    }
+  };
+
+  mainWindow.on('maximize', emitWindowFillState);
+  mainWindow.on('unmaximize', emitWindowFillState);
+  mainWindow.on('enter-full-screen', emitWindowFillState);
+  mainWindow.on('leave-full-screen', emitWindowFillState);
+
+  mainWindow.maximize();
+  mainWindow.show();
+
   mainWindow.loadURL('app://rollin-cue/index.html');
 
   mainWindow.on('closed', () => {
+    stopActiveFolderWatch();
     mainWindow = null;
   });
 }
@@ -1320,6 +1554,10 @@ if (!gotLock) {
         createWindow();
       }
     });
+  });
+
+  app.on('will-quit', () => {
+    stopActiveFolderWatch();
   });
 
   app.on('window-all-closed', () => {

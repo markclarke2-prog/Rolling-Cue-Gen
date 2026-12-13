@@ -9,8 +9,10 @@ import {
   PerformanceRow,
   TrackRow,
   decodeBeatData,
+  decodeLoops,
   decodeQuickCues,
   encodeBeatData,
+  encodeLoops,
   encodeQuickCues,
 } from './engineLib';
 import * as autocue from './autocue';
@@ -205,6 +207,46 @@ export function trackCuePreview(
   }
 }
 
+export interface LoopPreviewItem {
+  label: string;
+  startSec: number;
+  endSec: number;
+  active: boolean;
+  colorHex: string;
+}
+
+export function trackLoopPreview(
+  lib: EngineLibrary | null,
+  track: TrackRow | null
+): LoopPreviewItem[] {
+  if (!lib || !track) return [];
+  const pd = lib.performanceData(track.id);
+  if (!pd || !pd.loops) return [];
+  let sr = track.sample_rate || 44100.0;
+  if (pd.beatData) {
+    try {
+      const b = decodeBeatData(pd.beatData);
+      if (b.sample_rate > 0) sr = b.sample_rate;
+    } catch {
+      // ignore
+    }
+  }
+  const slots = decodeLoops(pd.loops, pd.activeOnLoadLoops ?? 0);
+  const out: LoopPreviewItem[] = [];
+  for (let i = 0; i < slots.length; i++) {
+    const l = slots[i];
+    if (!l.isStartSet || !l.isEndSet || l.startPos < 0 || l.endPos <= l.startPos) continue;
+    out.push({
+      label: l.label || `Loop ${i + 1}`,
+      startSec: l.startPos / sr,
+      endSec: l.endPos / sr,
+      active: l.isActiveOnLoad,
+      colorHex: autocue.argbHex(l.colour),
+    });
+  }
+  return out;
+}
+
 export interface PreviewPlanItem {
   bars: (number | null)[];
   title: string;
@@ -213,6 +255,9 @@ export interface PreviewPlanItem {
   cover: number;
   audio: string;
   cues: CuePreviewTuple[];
+  loops?: LoopPreviewItem[];
+  beat?: BeatData | null;
+  bands?: energy.BandCurves | null;
 }
 
 export interface PlanReportRow {
@@ -247,11 +292,13 @@ export async function buildPlan(
 ): Promise<{
   updates: Map<number, Uint8Array>;
   beatUpdates: Map<number, { beatData: Uint8Array; bpm?: number }>;
+  loopUpdates: Map<number, { loops: Uint8Array; activeOnLoadMask: number }>;
   report: PlanReportRow[];
   previews: Map<number, PreviewPlanItem>;
 }> {
   const updates = new Map<number, Uint8Array>();
   const beatUpdates = new Map<number, { beatData: Uint8Array; bpm?: number }>();
+  const loopUpdates = new Map<number, { loops: Uint8Array; activeOnLoadMask: number }>();
   const report: PlanReportRow[] = [];
   const previews = new Map<number, PreviewPlanItem>();
   const total = tracks.length;
@@ -335,22 +382,28 @@ export async function buildPlan(
 
     let activeBeat: BeatData = beat;
     let fluidNote = '';
-    if (cfg.fluid_beatgrid && bands?.tempoEnv && bands.tempoFps) {
+    const gridProtected = Boolean(cfg.respect_beatgrid_lock !== false && t.isBeatGridLocked);
+    if (gridProtected) {
+      fluidNote = ' · Grid Locked (kept)';
+    } else if (cfg.fluid_beatgrid && bands?.tempoEnv && bands.tempoFps) {
       const existingInfo = inspectBeatgrid(beat);
       if (!existingInfo.isFluid) {
         const res = analyzeFluidBeatgridFromEnvelope(
           bands.tempoFps,
           bands.tempoEnv,
           beat,
-          t.bpmAnalyzed || existingInfo.avgBpm || 128
+          t.bpmAnalyzed || existingInfo.avgBpm || 128,
+          bands.tempoLowEnv
         );
-        if (res.changed && res.info.isFluid) {
+        if (res.changed) {
           activeBeat = res.beatData;
           beatUpdates.set(tid, {
             beatData: encodeBeatData(res.beatData),
             bpm: res.info.avgBpm,
           });
-          fluidNote = ` · Fluid ${res.info.minBpm.toFixed(1)}–${res.info.maxBpm.toFixed(1)} BPM`;
+          fluidNote = res.info.isFluid
+            ? ` · Fluid ${res.info.minBpm.toFixed(1)}–${res.info.maxBpm.toFixed(1)} BPM`
+            : ` · Grid locked ${res.info.avgBpm.toFixed(1)} BPM`;
         }
       }
     }
@@ -404,6 +457,34 @@ export async function buildPlan(
     const blob = encodeQuickCues(cues, mc, overridden);
     updates.set(tid, blob);
 
+    let generatedLoopItems: LoopPreviewItem[] = [];
+    if (cfg.auto_loops !== false) {
+      const lengthSamplesForLoops = activeBeat.length || Math.round(lengthS * sr);
+      const phraseLoops = autocue.buildPhraseLoops(
+        activeCues,
+        activeBeat,
+        sr,
+        lengthSamplesForLoops
+      );
+      const encodedLoops = encodeLoops(phraseLoops);
+      const validLoops = phraseLoops.filter(
+        (l) => l.isStartSet && l.isEndSet && l.startPos >= 0 && l.endPos > l.startPos
+      );
+      if (validLoops.length > 0) {
+        loopUpdates.set(tid, {
+          loops: encodedLoops.blob,
+          activeOnLoadMask: encodedLoops.activeOnLoadMask,
+        });
+        generatedLoopItems = validLoops.map((l, li) => ({
+          label: l.label || `Loop ${li + 1}`,
+          startSec: l.startPos / sr,
+          endSec: l.endPos / sr,
+          active: l.isActiveOnLoad,
+          colorHex: autocue.argbHex(l.colour),
+        }));
+      }
+    }
+
     const bars = activeCues.map((c) => autocue.barNumberForPos(activeBeat, c.pos));
 
     previews.set(tid, {
@@ -421,12 +502,15 @@ export async function buildPlan(
           : [0xff, 0xea, 0xc5, 0x32],
         c.energy || 0,
       ]),
+      loops: generatedLoopItems,
+      beat: activeBeat,
+      bands: bands || null,
     });
 
     report.push({
       trackId: tid,
       title,
-      status: `queued ${activeCues.length} cues - ${audioNote}${fluidNote}`,
+      status: `queued ${activeCues.length} cues${generatedLoopItems.length ? ` + ${generatedLoopItems.length} loops` : ''} - ${audioNote}${fluidNote}`,
       cueCount: activeCues.length,
       existingCount: existingN,
     });
@@ -435,5 +519,5 @@ export async function buildPlan(
     await new Promise((r) => setTimeout(r, 0));
   }
 
-  return { updates, beatUpdates, report, previews };
+  return { updates, beatUpdates, loopUpdates, report, previews };
 }

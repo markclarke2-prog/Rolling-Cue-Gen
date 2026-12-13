@@ -106,6 +106,20 @@ export interface ElectronEngineAPI {
     sha256Match?: boolean;
     error?: string;
   }>;
+  isFullScreen?: () => Promise<boolean>;
+  setFullScreen?: (flag: boolean) => Promise<boolean>;
+  toggleFullScreen?: () => Promise<boolean>;
+  onFullScreenChange?: (cb: (isFullScreen: boolean) => void) => () => void;
+  readBandsCache?: (key: string) => Promise<unknown | null>;
+  writeBandsCache?: (key: string, data: unknown) => Promise<boolean>;
+  startWatchFolder?: (folderPath: string) => Promise<{ watching: boolean; folderPath: string; error?: string }>;
+  stopWatchFolder?: () => Promise<{ watching: boolean }>;
+  readWatchedFiles?: (
+    paths: string[]
+  ) => Promise<{ path: string; filename: string; mimeType: string; bytes: Uint8Array }[]>;
+  onWatchFilesDetected?: (
+    cb: (payload: { folderPath: string; files: { path: string; filename: string }[] }) => void
+  ) => () => void;
 }
 
 declare global {
@@ -116,6 +130,66 @@ declare global {
 
 export function isDesktopApp(): boolean {
   return Boolean(typeof window !== 'undefined' && window.electronAPI?.isDesktop);
+}
+
+export async function getDesktopFullScreen(): Promise<boolean> {
+  if (!window.electronAPI?.isFullScreen) return false;
+  return window.electronAPI.isFullScreen();
+}
+
+export async function setDesktopFullScreen(flag: boolean): Promise<boolean> {
+  if (!window.electronAPI?.setFullScreen) return false;
+  return window.electronAPI.setFullScreen(flag);
+}
+
+export async function toggleDesktopFullScreen(): Promise<boolean> {
+  if (!window.electronAPI?.toggleFullScreen) return false;
+  return window.electronAPI.toggleFullScreen();
+}
+
+export function subscribeDesktopFullScreen(
+  cb: (isFullScreen: boolean) => void
+): () => void {
+  if (!window.electronAPI?.onFullScreenChange) return () => {};
+  return window.electronAPI.onFullScreenChange(cb);
+}
+
+export async function readDesktopBandsCache(key: string): Promise<unknown | null> {
+  if (!window.electronAPI?.readBandsCache) return null;
+  return window.electronAPI.readBandsCache(key);
+}
+
+export async function writeDesktopBandsCache(key: string, data: unknown): Promise<boolean> {
+  if (!window.electronAPI?.writeBandsCache) return false;
+  return window.electronAPI.writeBandsCache(key, data);
+}
+
+export async function startDesktopWatchFolder(
+  folderPath: string
+): Promise<{ watching: boolean; folderPath: string; error?: string }> {
+  if (!window.electronAPI?.startWatchFolder) {
+    return { watching: false, folderPath };
+  }
+  return window.electronAPI.startWatchFolder(folderPath);
+}
+
+export async function stopDesktopWatchFolder(): Promise<void> {
+  if (!window.electronAPI?.stopWatchFolder) return;
+  await window.electronAPI.stopWatchFolder();
+}
+
+export async function readDesktopWatchedFiles(
+  paths: string[]
+): Promise<{ path: string; filename: string; mimeType: string; bytes: Uint8Array }[]> {
+  if (!window.electronAPI?.readWatchedFiles || !paths.length) return [];
+  return window.electronAPI.readWatchedFiles(paths);
+}
+
+export function subscribeDesktopWatchFiles(
+  cb: (payload: { folderPath: string; files: { path: string; filename: string }[] }) => void
+): () => void {
+  if (!window.electronAPI?.onWatchFilesDetected) return () => {};
+  return window.electronAPI.onWatchFilesDetected(cb);
 }
 
 export async function findDesktopLibraries(): Promise<FoundDesktopLibrary[]> {

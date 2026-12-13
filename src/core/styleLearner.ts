@@ -209,10 +209,10 @@ export function styleCues(
     // Snap to nearest phrase boundary from beat grid origin
     let phraseIdx = Math.round((rawTarget - origin) / phraseSamples);
     let snapped = origin + phraseIdx * phraseSamples;
-    snapped = snapPos(Math.max(0, snapped), step, snap, origin);
+    snapped = snapPos(Math.max(0, snapped), step, snap, origin, beat);
 
     if (snapped > maxPos) {
-      snapped = snapPos(maxPos, step, snap, origin);
+      snapped = snapPos(maxPos, step, snap, origin, beat);
     }
     if (snapped < 0) snapped = 0;
 
@@ -220,11 +220,11 @@ export function styleCues(
     if (lastPlacedPos >= 0 && Math.abs(snapped - lastPlacedPos) < barSamples * 0.5) {
       const bumped = Math.round(lastPlacedPos + phraseSamples);
       if (bumped <= maxPos) {
-        snapped = snapPos(bumped, step, snap, origin);
+        snapped = snapPos(bumped, step, snap, origin, beat);
       } else {
         const bumpedBar = Math.round(lastPlacedPos + barSamples);
         if (bumpedBar <= maxPos) {
-          snapped = snapPos(bumpedBar, step, snap, origin);
+          snapped = snapPos(bumpedBar, step, snap, origin, beat);
         }
       }
     }
