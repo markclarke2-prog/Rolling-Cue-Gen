@@ -26,6 +26,8 @@ import {
   triggerOnlinePackageDownload,
 } from '../core/updater';
 import { isDesktopApp, pickDesktopFolder } from '../core/libraryLocator';
+import { infoTip } from './InfoTooltip';
+import { WorkspaceProgressBar } from './WorkspaceProgressBar';
 
 export const AUDIO_TYPES: [string, string][] = [
   ['MP3', '.mp3'],
@@ -231,6 +233,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         : AUDIO_TYPES.map(([, ext]) => ext);
     return new Set(allowed);
   });
+  const [modalProgress, setModalProgress] = useState<{
+    label: string;
+    done: number;
+    total: number;
+    detail: string;
+    tone?: 'cyan' | 'emerald';
+  } | null>(null);
 
   const prefixNote = (() => {
     const p = cuePrefix.trim();
@@ -316,10 +325,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const handleLearnStyleClick = async () => {
-    const profile = await onLearnStyle();
-    if (profile) {
-      setLearnedStyle(profile);
-      setUseStyle(true);
+    setModalProgress({
+      label: 'Learning Cue Style',
+      done: 1,
+      total: 3,
+      detail: 'Scanning your hand-cued Engine DJ tracks...',
+      tone: 'cyan',
+    });
+    await new Promise((r) => setTimeout(r, 12));
+    try {
+      const profile = await onLearnStyle();
+      if (profile) {
+        setModalProgress({
+          label: 'Learning Cue Style',
+          done: 3,
+          total: 3,
+          detail: `Learned ${profile.pads.length} pad position(s) from ${profile.tracksUsed} track(s)`,
+          tone: 'emerald',
+        });
+        setLearnedStyle(profile);
+        setUseStyle(true);
+      }
+    } finally {
+      setModalProgress(null);
     }
   };
 
@@ -328,44 +356,76 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onNotify('Updates', 'Put the update.json address in first, or click "Use GitHub URL".', 'info');
       return;
     }
-    const res = await checkUpdatesOnline(updateUrl);
-    if (!res.ok) {
-      onNotify('Updates', res.error || 'Update check failed.', 'warning');
-      return;
-    }
-    const dlUrl = resolveOnlineDownloadUrl(res, updateUrl);
-    const activeFolder = savedBrowserUpdateName || updateFolder.trim() || DEFAULTS.update_folder;
-    if (!res.newer) {
-      onNotify(
-        'Updates',
-        `You have the latest version (v${APP_VERSION}).\n\nGitHub version: v${res.version}\nUpdate folder: ${activeFolder}${dlUrl ? `\nGitHub package: ${dlUrl}` : ''}`,
-        'info'
-      );
-      return;
-    }
-
-    if (dlUrl && isDesktopApp()) {
-      const saved = await downloadDesktopUpdateToFolder(dlUrl, updateFolder.trim(), res.sha256);
-      if (saved?.ok && saved.filePath) {
+    try {
+      setModalProgress({
+        label: 'Checking Updates',
+        done: 1,
+        total: 3,
+        detail: 'Contacting update manifest URL...',
+        tone: 'cyan',
+      });
+      const res = await checkUpdatesOnline(updateUrl);
+      if (!res.ok) {
+        onNotify('Updates', res.error || 'Update check failed.', 'warning');
+        return;
+      }
+      const dlUrl = resolveOnlineDownloadUrl(res, updateUrl);
+      const activeFolder = savedBrowserUpdateName || updateFolder.trim() || DEFAULTS.update_folder;
+      if (!res.newer) {
+        setModalProgress({
+          label: 'Up to Date',
+          done: 3,
+          total: 3,
+          detail: `Running latest v${APP_VERSION}`,
+          tone: 'emerald',
+        });
         onNotify(
           'Updates',
-          `Downloaded v${res.version} to your update folder:\n${saved.filePath}\n\nClick "Update from folder..." to install or open it.`,
+          `You have the latest version (v${APP_VERSION}).\n\nGitHub version: v${res.version}\nUpdate folder: ${activeFolder}${dlUrl ? `\nGitHub package: ${dlUrl}` : ''}`,
           'info'
         );
         return;
       }
-    }
 
-    if (dlUrl) {
-      await triggerOnlinePackageDownload(dlUrl);
+      if (dlUrl && isDesktopApp()) {
+        setModalProgress({
+          label: 'Downloading Update',
+          done: 2,
+          total: 3,
+          detail: `Downloading v${res.version} package to update folder...`,
+          tone: 'emerald',
+        });
+        const saved = await downloadDesktopUpdateToFolder(dlUrl, updateFolder.trim(), res.sha256);
+        if (saved?.ok && saved.filePath) {
+          onNotify(
+            'Updates',
+            `Downloaded v${res.version} to your update folder:\n${saved.filePath}\n\nClick "Update from folder..." to install or open it.`,
+            'info'
+          );
+          return;
+        }
+      }
+
+      if (dlUrl) {
+        setModalProgress({
+          label: 'Downloading Update',
+          done: 2,
+          total: 3,
+          detail: `Downloading v${res.version} update package...`,
+          tone: 'emerald',
+        });
+        await triggerOnlinePackageDownload(dlUrl);
+      }
+      onNotify(
+        'Updates',
+        `A newer version is available: v${res.version}\n\n${res.notes || ''}${
+          dlUrl ? `\n\nDownloaded from: ${dlUrl}\nUpdate folder: ${activeFolder}` : ''
+        }`,
+        'info'
+      );
+    } finally {
+      setModalProgress(null);
     }
-    onNotify(
-      'Updates',
-      `A newer version is available: v${res.version}\n\n${res.notes || ''}${
-        dlUrl ? `\n\nDownloaded from: ${dlUrl}\nUpdate folder: ${activeFolder}` : ''
-      }`,
-      'info'
-    );
   };
 
   const handleSave = () => {
@@ -492,6 +552,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   type="text"
                   value={cuePrefix}
                   onChange={(e) => setCuePrefix(e.target.value)}
+                  {...infoTip('Cue Naming Prefix', 'Prefix text used when auto-naming generated cues without custom pad labels.')}
                   className={`w-36 ${inputCls}`}
                 />
                 <span className="text-[12px] text-[#4b586e] dark:text-slate-400">{prefixNote}</span>
@@ -504,7 +565,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     key={i}
                     className="relative w-8 h-6 rounded-[3px] flex items-center justify-center text-[11px] font-bold cursor-pointer border border-slate-900/25 shadow-2xs hover:scale-105 transition-transform"
                     style={{ backgroundColor: hex, color: padTextInk(hex) }}
-                    title={`Colour for pad ${i + 1}`}
+                    {...infoTip(`Hot Cue Pad ${i + 1} Colour`, `Pick custom hardware LED pad colour written to Engine DJ for Hot Cue ${i + 1}.`)}
                   >
                     {i + 1}
                     <input
@@ -521,6 +582,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 ))}
                 <button
                   type="button"
+                  {...infoTip('Reset Engine Colours', 'Restores the 8 standard Engine DJ hot-cue hardware LED colours.')}
                   onClick={() => setCueColours([...defaultHexes])}
                   className="ml-2 px-2.5 py-1 text-[12px] rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 cursor-pointer"
                 >
@@ -534,6 +596,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   type="text"
                   value={cueLabels}
                   onChange={(e) => setCueLabels(e.target.value)}
+                  {...infoTip('Custom Pad Labels (1–8)', 'Comma-separated labels assigned to Hot Cues 1 through 8. Blank entries use the mode defaults.')}
                   placeholder="Optional: Intro, Build, Drop, Break, Outro..."
                   className={`w-full max-w-[460px] ${inputCls}`}
                 />
@@ -550,6 +613,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   max={18}
                   value={cueFontSize}
                   onChange={(e) => setCueFontSize(parseInt(e.target.value || '0', 10))}
+                  {...infoTip('Cue Strip Label Size', 'Overrides font size for hot-cue flags drawn along waveforms (0 = automatic sizing).')}
                   className={`w-16 font-mono-num ${inputCls}`}
                 />
                 <span className="text-[12px] text-[#4b586e] dark:text-slate-400">
@@ -558,6 +622,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <button
                   type="button"
                   onClick={resetCustom}
+                  {...infoTip('Reset Custom Cue Styling', 'Resets cue prefix, pad labels, colours, and text size to factory defaults.')}
                   className="ml-auto px-2.5 py-1 text-[12px] rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 cursor-pointer"
                 >
                   Back to the default cues
@@ -579,6 +644,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <select
                 value={theme}
                 onChange={(e) => setTheme(e.target.value === 'dark' ? 'dark' : 'light')}
+                {...infoTip('Booth Display Theme', 'Switches all workspaces between Studio Light daylight mode and Booth Dark low-glare club mode.')}
                 className={`w-64 ${inputCls}`}
               >
                 <option value="light">Studio Light (Daylight)</option>
@@ -589,6 +655,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <select
                 value={waveformTheme}
                 onChange={(e) => setWaveformTheme(e.target.value as WaveformTheme)}
+                {...infoTip('Waveform Palette', 'Selects the frequency-band colouring rendered across cue canvases, Dual Deck A/B, and Audit previews.')}
                 className={`w-64 ${inputCls}`}
               >
                 <option value="club_rgb">Club RGB (Red Bass / Cyan Mid / White High)</option>
@@ -597,7 +664,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <option value="monochrome">Monochrome Slate</option>
               </select>
             </div>
-            <label className="flex items-center gap-2 cursor-pointer pt-0.5">
+            <label
+              {...infoTip('Phrase & Bar Guides on Waveform', 'Overlays downbeat bar markers and phrase spans behind hot-cue pins on waveforms.')}
+              className="flex items-center gap-2 cursor-pointer pt-0.5"
+            >
               <input
                 type="checkbox"
                 checked={showCueBars}
@@ -606,7 +676,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               />
               <span>Show bar offsets &amp; phrase span highlights on waveform cue pins</span>
             </label>
-            <label className="flex items-center gap-2 cursor-pointer">
+            <label
+              {...infoTip('Protect Locked Beatgrids', 'Skips locked tracks during Fluid Beatgrid & Beatgrid Audit fixes until you explicitly unlock them.')}
+              className="flex items-center gap-2 cursor-pointer"
+            >
               <input
                 type="checkbox"
                 checked={respectBeatgridLock}
@@ -615,7 +688,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               />
               <span>Protect locked beatgrids during Fluid Beatgrid &amp; Waveform Audit (recommended)</span>
             </label>
-            <label className="flex items-center gap-2 cursor-pointer">
+            <label
+              {...infoTip('Auto-Generate Saved Loops', 'Writes 8-bar Mix-In/Mix-Out and 16-bar Drop/Break saved loops into Engine DJ along with hot cues.')}
+              className="flex items-center gap-2 cursor-pointer"
+            >
               <input
                 type="checkbox"
                 checked={autoLoops}
@@ -632,11 +708,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     type="text"
                     value={watchFolder}
                     onChange={(e) => setWatchFolder(e.target.value)}
+                    {...infoTip('Smart Watch Folder Path', 'Optional desktop directory watched automatically for newly dropped audio files.')}
                     placeholder="Optional folder path (e.g. Music\\DJ Drops)"
                     className={`flex-1 ${inputCls}`}
                   />
                   <button
                     type="button"
+                    {...infoTip('Pick Watch Folder', 'Opens your OS folder browser to choose a watch directory for incoming DJ downloads.')}
                     onClick={async () => {
                       const picked = await pickDesktopFolder(watchFolder);
                       if (picked) setWatchFolder(picked);
@@ -648,6 +726,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   {watchFolder && (
                     <button
                       type="button"
+                      {...infoTip('Clear Watch Folder', 'Stops automatic scanning of the configured watch directory.')}
                       onClick={() => setWatchFolder('')}
                       className={secBtnCls}
                     >
@@ -667,13 +746,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 type="text"
                 value={dbPath}
                 onChange={(e) => setDbPath(e.target.value)}
+                {...infoTip('Engine DJ Database Path', 'Location of your Engine Library m.db database loaded on startup or via desktop bridge.')}
                 className={`flex-1 ${inputCls}`}
               />
-              <button type="button" onClick={onBrowseDb} className={secBtnCls}>
+              <button
+                type="button"
+                {...infoTip('Browse Engine DJ Database', 'Locate and open an Engine DJ m.db SQLite file from disk or USB drive.')}
+                onClick={onBrowseDb}
+                className={secBtnCls}
+              >
                 Browse...
               </button>
             </div>
-            <label className="flex items-center gap-2 cursor-pointer pt-1">
+            <label
+              {...infoTip('Auto-Open Last Database', 'Remembers the chosen m.db path and reopens it automatically when Rollin Cue Generator launches.')}
+              className="flex items-center gap-2 cursor-pointer pt-1"
+            >
               <input
                 type="checkbox"
                 checked={rememberDb}
@@ -694,6 +782,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <select
                 value={mode}
                 onChange={(e) => setMode(e.target.value)}
+                {...infoTip('Default Cue Generation Mode', 'Sets which cue layout algorithm or DJ preset is used by default when generating hot cues.')}
                 className={inputCls}
               >
                 {SETTINGS_MODES.map(([val, lbl]) => (
@@ -710,11 +799,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 max={64}
                 value={phraseBars}
                 onChange={(e) => setPhraseBars(parseInt(e.target.value || '8', 10))}
+                {...infoTip('Phrase Length (Bars)', 'Number of bars per musical phrase block (usually 8 or 16 in 4/4 dance music).')}
                 className={`w-20 font-mono-num ${inputCls}`}
               />
             </div>
 
-            <label className="flex items-center gap-2 cursor-pointer pt-1">
+            <label
+              {...infoTip('Overwrite Existing Cues', 'When unchecked, tracks that already contain hot cues are skipped untouched.')}
+              className="flex items-center gap-2 cursor-pointer pt-1"
+            >
               <input
                 type="checkbox"
                 checked={overwrite}
@@ -733,11 +826,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <button
                   type="button"
                   onClick={handleLearnStyleClick}
+                  {...infoTip('Learn My Style', 'Scans your hand-cued Engine DJ tracks (ignoring * auto-cues) to learn where you personally drop hot cues.')}
                   className="px-3 py-1 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] border border-[#7dd3fc] text-[#0c4a6e] font-semibold cursor-pointer transition-colors"
                 >
                   Learn my style...
                 </button>
-                <label className="flex items-center gap-2 cursor-pointer">
+                <label
+                  {...infoTip('Use My Learned Style', 'Places cues using your learned personal pad positions instead of generic preset offsets.')}
+                  className="flex items-center gap-2 cursor-pointer"
+                >
                   <input
                     type="checkbox"
                     checked={useStyle}
@@ -766,7 +863,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <legend className="px-1.5 text-[13px] font-semibold text-[#0891b2] dark:text-cyan-400">
               djay Pro 6 Engine (TrackSense, Fluid Beatgrid, Phrase Sync)
             </legend>
-            <label className="flex items-center gap-2 cursor-pointer">
+            <label
+              {...infoTip('Fluid Beatgrid Engine', 'Detects live-drummer or elastic tempo drift and writes multi-anchor Engine DJ beatgrids into PerformanceData.')}
+              className="flex items-center gap-2 cursor-pointer"
+            >
               <input
                 type="checkbox"
                 checked={fluidBeatgrid}
@@ -777,7 +877,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 Fluid Beatgrid — track elastic tempo shifts and write multi-anchor Engine DJ beatgrids
               </span>
             </label>
-            <label className="flex items-center gap-2 cursor-pointer">
+            <label
+              {...infoTip('TrackSense & Song Structure', 'Analyzes intro/verse/drop/breakdown spans and spectral balance to guide Mix-In and Mix-Out cue selection.')}
+              className="flex items-center gap-2 cursor-pointer"
+            >
               <input
                 type="checkbox"
                 checked={tracksenseAuto}
@@ -788,7 +891,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 TrackSense & Song Structure — show colored section ribbon, spectral balance, and mix-out tips
               </span>
             </label>
-            <label className="flex items-center gap-2 cursor-pointer">
+            <label
+              {...infoTip('Phrase Sync Alignment', 'Aligns incoming/outgoing phrase cue bars relative to a locked Reference Deck.')}
+              className="flex items-center gap-2 cursor-pointer"
+            >
               <input
                 type="checkbox"
                 checked={phraseSync}
@@ -816,6 +922,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     curve: e.target.value as PlaylistCreatorSettings['curve'],
                   }))
                 }
+                {...infoTip('Default Set Energy Curve', 'Defines how Playlist Creator shapes track energy levels from opener to closer.')}
                 className={inputCls}
               >
                 {MIX_CURVE_OPTIONS.map((o) => (
@@ -834,6 +941,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     harmonicRule: e.target.value as PlaylistCreatorSettings['harmonicRule'],
                   }))
                 }
+                {...infoTip('Default Camelot Harmonic Rule', 'Sets how strictly Playlist Creator scores adjacent Camelot key transitions.')}
                 className={inputCls}
               >
                 {HARMONIC_RULE_OPTIONS.map((o) => (
@@ -852,6 +960,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     maxBpmJumpPct: Number(e.target.value),
                   }))
                 }
+                {...infoTip('Default Max BPM Jump', 'Maximum tempo % step allowed between adjacent tracks before adding a penalty.')}
                 className={`w-48 font-mono-num ${inputCls}`}
               >
                 <option value={2.5}>±2.5% Strict Club Lock</option>
@@ -869,6 +978,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     maxEnergyStep: Number(e.target.value),
                   }))
                 }
+                {...infoTip('Default Max Energy Step', 'Maximum allowed energy jump (1–10 scale) between consecutive mix tracks.')}
                 className={`w-48 font-mono-num ${inputCls}`}
               >
                 <option value={1}>±1 Ultra-Smooth</option>
@@ -877,7 +987,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <option value={5}>±5 Loose</option>
               </select>
             </div>
-            <label className="flex items-center gap-2 cursor-pointer pt-0.5">
+            <label
+              {...infoTip('0.5x / 2x Half/Double-Time Mixing', 'Allows harmonic transitions between e.g. 70 BPM and 140 BPM tracks during auto-sequencing.')}
+              className="flex items-center gap-2 cursor-pointer pt-0.5"
+            >
               <input
                 type="checkbox"
                 checked={mixSettings.allowHalfDoubleTime}
@@ -888,7 +1001,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               />
               <span>Allow 0.5x / 2x half-time &amp; double-time BPM transitions</span>
             </label>
-            <label className="flex items-center gap-2 cursor-pointer">
+            <label
+              {...infoTip('Save Cues When Committing Playlist', 'Automatically writes newly analysed Mix-In/Mix-Out hot cues and Fluid Beatgrids into m.db on playlist commit.')}
+              className="flex items-center gap-2 cursor-pointer"
+            >
               <input
                 type="checkbox"
                 checked={mixSettings.writeCuesWithPlaylist}
@@ -914,6 +1030,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 max={8}
                 value={maxCues}
                 onChange={(e) => setMaxCues(parseInt(e.target.value || '8', 10))}
+                {...infoTip('Cue Points Per Track', 'Maximum number of hot-cue pads (1–8) generated per track in Mixed In Key mode.')}
                 className={`w-16 font-mono-num ${inputCls}`}
               />
               <span className="text-[12px] text-[#4b586e] dark:text-slate-400">(Mixed In Key sets up to 8)</span>
@@ -925,6 +1042,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 max={64}
                 value={mikBars}
                 onChange={(e) => setMikBars(parseInt(e.target.value || '8', 10))}
+                {...infoTip('Candidate Cue Interval', 'Bar spacing used when scanning candidate phrase energy peaks across the track.')}
                 className={`w-16 font-mono-num ${inputCls}`}
               />
               <span />
@@ -936,6 +1054,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 max={64}
                 value={startBar}
                 onChange={(e) => setStartBar(parseInt(e.target.value || '1', 10))}
+                {...infoTip('First Cue Start Bar', 'Earliest bar index considered for the first cue point (bar 1 = beatgrid downbeat).')}
                 className={`w-16 font-mono-num ${inputCls}`}
               />
               <span />
@@ -944,6 +1063,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <select
                 value={snap}
                 onChange={(e) => setSnap(e.target.value as 'bar' | 'beat')}
+                {...infoTip('Quantize Snap Granularity', 'Locks generated hot cues either to whole 4-beat bars or individual quarter-note beats.')}
                 className={`w-24 ${inputCls}`}
               >
                 <option value="bar">bar</option>
@@ -958,6 +1078,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 max={64}
                 value={minGapBars}
                 onChange={(e) => setMinGapBars(parseInt(e.target.value || '4', 10))}
+                {...infoTip('Minimum Bar Separation', 'Prevents two auto-generated cues from clustering closer than this many bars.')}
                 className={`w-16 font-mono-num ${inputCls}`}
               />
               <span />
@@ -966,6 +1087,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <select
                 value={naming}
                 onChange={(e) => setNaming(e.target.value as 'energy' | 'cue')}
+                {...infoTip('MIK Cue Naming Style', 'Choose between energy-numbered labels (Energy 1–8) or generic Cue 1–8 pad labels.')}
                 className={`w-24 ${inputCls}`}
               >
                 <option value="energy">energy</option>
@@ -979,6 +1101,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <select
                 value={colourBy}
                 onChange={(e) => setColourBy(e.target.value)}
+                {...infoTip('MIK Colour Mapping', 'Maps pad LED colours either to each cue\'s energy intensity or sequential pad slot.')}
                 className={`w-24 ${inputCls}`}
               >
                 <option value="energy">energy</option>
@@ -990,6 +1113,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <select
                 value={mainCue}
                 onChange={(e) => setMainCue(e.target.value as 'first' | 'start')}
+                {...infoTip('Engine DJ Main Cue Anchor', 'Places the Engine DJ initial cue load point on the first generated hot cue or track sample 0.')}
                 className={`w-24 ${inputCls}`}
               >
                 <option value="first">first</option>
@@ -1001,7 +1125,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
 
             <div className="pt-2 space-y-1.5">
-              <label className="flex items-center gap-2 cursor-pointer">
+              <label
+                {...infoTip('Energy-Weighted Cue Selection', 'Prioritizes musical energy peaks, drops, and phrasing changes rather than strict uniform spacing.')}
+                className="flex items-center gap-2 cursor-pointer"
+              >
                 <input
                   type="checkbox"
                   checked={energyWeighted}
@@ -1010,7 +1137,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 />
                 <span>Pick cues at the biggest energy rises (intro and outro covered)</span>
               </label>
-              <label className="flex items-center gap-2 cursor-pointer">
+              <label
+                {...infoTip('Full-Track Audio Analysis', 'Uses Web Audio decoding when audio files are attached to pinpoint real bass drops and breakdowns.')}
+                className="flex items-center gap-2 cursor-pointer"
+              >
                 <input
                   type="checkbox"
                   checked={readAudio}
@@ -1021,7 +1151,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   Read each track&apos;s audio from start to finish to find its drops and breakdowns (Web Audio decoder ready)
                 </span>
               </label>
-              <label className="flex items-center gap-2 cursor-pointer">
+              <label
+                {...infoTip('Preview Before Write', 'Opens the visual cue review dialog before committing any hot cues into Engine DJ m.db.')}
+                className="flex items-center gap-2 cursor-pointer"
+              >
                 <input
                   type="checkbox"
                   checked={previewBeforeWrite}
@@ -1034,6 +1167,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             <button
               type="button"
+              {...infoTip('Load Mixed In Key 11 Preset', 'Configures 8 energy-weighted phrase hot cues with MIK naming and colour scheme.')}
               onClick={applyMikPreset}
               className="mt-2 px-3 py-1.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 cursor-pointer"
             >
@@ -1051,6 +1185,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <select
                 value={preset}
                 onChange={(e) => applyPreset(e.target.value)}
+                {...infoTip('DJ Software Preset', 'Loads anchor-relative cue templates modeled after Rekordbox, Serato, Traktor, or Prime workflows.')}
                 className={`w-80 ${inputCls}`}
               >
                 <option value="custom">Custom</option>
@@ -1073,6 +1208,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 max={128}
                 value={brkMinBars}
                 onChange={(e) => setBrkMinBars(parseInt(e.target.value || '16', 10))}
+                {...infoTip('Minimum Breakdown Span', 'Minimum sustained low-energy dip (in bars) required before classifying a quiet bridge as a true Breakdown anchor.')}
                 className={`w-16 font-mono-num ${inputCls}`}
               />
             </div>
@@ -1082,6 +1218,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 rows={6}
                 value={tplText}
                 onChange={(e) => setTplText(e.target.value)}
+                {...infoTip('Anchor Cue Template', 'Custom list of "Label, Anchor, BeatsOffset" lines placed around start, drop, breakdown, drop2, and fade anchors.')}
                 className={`w-full p-2 font-mono-num text-[12px] ${inputCls}`}
               />
               <div className="text-[11px] text-[#4b586e] dark:text-slate-400 mt-1">
@@ -1099,11 +1236,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 type="text"
                 value={updateUrl}
                 onChange={(e) => setUpdateUrl(e.target.value)}
+                {...infoTip('Online Update Manifest URL', 'URL pointing to update.json for checking newer Rollin Cue Generator releases online.')}
                 placeholder={DEFAULT_UPDATE_URL}
                 className={`flex-1 min-w-[240px] ${inputCls}`}
               />
               <button
                 type="button"
+                {...infoTip('Reset to GitHub Release Feed', 'Restores the official Rollin Cue Generator GitHub update.json feed URL.')}
                 onClick={() => setUpdateUrl(DEFAULT_UPDATE_URL)}
                 className={`${secBtnCls} whitespace-nowrap`}
               >
@@ -1117,11 +1256,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 type="text"
                 value={updateFolder}
                 onChange={(e) => setUpdateFolder(e.target.value)}
+                {...infoTip('Offline / USB Update Folder', 'Folder path searched first for offline setup packages (.exe, .msi, .zip) or update.json.')}
                 placeholder="Rollin Cue Generator Updates"
                 className={`flex-1 min-w-[240px] ${inputCls}`}
               />
               <button
                 type="button"
+                {...infoTip('Browse Update Folder', 'Select a USB stick or local folder containing Rollin Cue Generator update packages.')}
                 onClick={async () => {
                   const chosen = await onBrowseUpdateFolder(updateFolder);
                   if (chosen) {
@@ -1134,6 +1275,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </button>
               <button
                 type="button"
+                {...infoTip('Create Update Folder', 'Creates and prepares a ready-to-use update folder on your drive or USB stick.')}
                 onClick={async () => {
                   const created = await onCreateUpdateFolder(updateFolder);
                   if (created) {
@@ -1146,6 +1288,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </button>
               <button
                 type="button"
+                {...infoTip('Open Update Folder', 'Opens or inspects the currently configured local/USB update directory.')}
                 onClick={() => onOpenUpdateFolder(updateFolder)}
                 className={`${secBtnCls} whitespace-nowrap`}
               >
@@ -1169,7 +1312,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               When using &ldquo;Update from a USB stick / folder...&rdquo;, the app checks this path first for a setup file (.exe, .msi, .zip) or update.json.
             </div>
 
-            <label className="flex items-center gap-2 cursor-pointer pt-0.5">
+            <label
+              {...infoTip('Daily Auto Update Check', 'Once per day, fetches update.json on startup and notifies you if a newer version is available.')}
+              className="flex items-center gap-2 cursor-pointer pt-0.5"
+            >
               <input
                 type="checkbox"
                 checked={checkUpdates}
@@ -1196,6 +1342,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 max={250}
                 value={defaultBpm}
                 onChange={(e) => setDefaultBpm(parseFloat(e.target.value || '128'))}
+                {...infoTip('Fallback Import BPM', 'Tempo assigned when importing standalone audio files that lack ID3 BPM tags or m.db metadata.')}
                 className={`w-20 font-mono-num ${inputCls}`}
               />
             </div>
@@ -1203,7 +1350,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <span className="pt-0.5">File types offered:</span>
               <div className="grid grid-cols-3 gap-x-4 gap-y-1.5">
                 {AUDIO_TYPES.map(([name, ext]) => (
-                  <label key={ext} className="flex items-center gap-1.5 cursor-pointer">
+                  <label
+                    key={ext}
+                    {...infoTip(`Include ${name} (${ext})`, `Allows ${ext.toUpperCase()} audio files when browsing or scanning folders for import.`)}
+                    className="flex items-center gap-1.5 cursor-pointer"
+                  >
                     <input
                       type="checkbox"
                       checked={importExts.has(ext)}
@@ -1229,7 +1380,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         {/* Bottom action bar */}
-        <div className="px-5 py-2.5 border-t border-[#e2e8f0] dark:border-slate-700 bg-[#ffffff] dark:bg-[#161f2e] space-y-1.5">
+        <div className="px-5 py-2.5 border-t border-[#e2e8f0] dark:border-slate-700 bg-[#ffffff] dark:bg-[#161f2e] space-y-2">
+          {modalProgress && (
+            <WorkspaceProgressBar
+              compact
+              tone={modalProgress.tone || 'cyan'}
+              label={modalProgress.label}
+              done={modalProgress.done}
+              total={modalProgress.total}
+              detail={modalProgress.detail}
+            />
+          )}
           <div className="text-[11px] text-[#64748b] dark:text-slate-400">
             Saved to browser storage ({SETTINGS_KEY})
           </div>
@@ -1237,6 +1398,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                {...infoTip('Restore Defaults', 'Resets all settings in this window back to the factory v2.0 defaults (save to apply).')}
                 onClick={restoreDefaults}
                 className="px-3 py-1.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 text-[13px] cursor-pointer whitespace-nowrap shrink-0"
               >
@@ -1244,6 +1406,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </button>
               <button
                 type="button"
+                {...infoTip('Check for Updates', 'Queries the configured update.json manifest online and downloads any newer v2.x release.')}
                 onClick={handleCheckNow}
                 className="px-3 py-1.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 text-[13px] cursor-pointer whitespace-nowrap shrink-0"
               >
@@ -1251,6 +1414,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </button>
               <button
                 type="button"
+                {...infoTip('Update from Folder', 'Installs or verifies an update package stored in a local folder or USB drive.')}
                 onClick={() => {
                   const current = loadSettings();
                   current.update_folder = updateFolder.trim() || DEFAULTS.update_folder;
@@ -1273,6 +1437,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </button>
               <button
                 type="button"
+                {...infoTip('Save Settings', 'Saves all updated preferences and applies theme, cue style, and engine options immediately.')}
                 onClick={handleSave}
                 className="px-4 py-1.5 rounded bg-[#0891b2] hover:bg-[#0e7490] text-white font-semibold text-[13px] cursor-pointer whitespace-nowrap shrink-0"
               >

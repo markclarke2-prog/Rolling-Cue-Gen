@@ -6,7 +6,9 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  FileAudio,
   Folder,
+  FolderOpen,
   ListMusic,
   Lock,
   Play,
@@ -20,14 +22,26 @@ import {
 import {
   AuditOptions,
   AuditTrackResult,
-  applyAuthorizedAuditFixes,
+  applyAuthorizedAuditFixesAsync,
   auditPlaylistTracks,
 } from '../core/beatgridWaveformAudit';
+import * as autocue from '../core/autocue';
+import { fluidBeatToSample, inspectBeatgrid } from '../core/djayPro';
 import * as energy from '../core/energy';
-import type { EngineLibrary, PlaylistRow, TrackRow } from '../core/engineLib';
-import { fmtTime, type AudioSourceMap } from '../core/planRunner';
+import {
+  decodeBeatData,
+  decodeOverviewWaveformData,
+  decodeQuickCues,
+  decodeTrackData,
+  type EngineLibrary,
+  type PlaylistRow,
+  type TrackRow,
+} from '../core/engineLib';
+import { fmtTime, type AudioSourceMap, type CuePreviewTuple } from '../core/planRunner';
 import type { AppSettings } from '../core/settingsStore';
 import { CueCanvas } from './CueCanvas';
+import { infoTip } from './InfoTooltip';
+import { WorkspaceProgressBar } from './WorkspaceProgressBar';
 
 interface BeatgridWaveformAuditWorkspaceProps {
   lib: EngineLibrary | null;
@@ -36,10 +50,16 @@ interface BeatgridWaveformAuditWorkspaceProps {
   currentList: number | null;
   cfg?: AppSettings;
   audioSources: AudioSourceMap;
+  audioRevision?: number;
   playingTrackId: number | null;
   playPosMs: number;
   onPlayTrack: (track: TrackRow, seekSec?: number) => void;
   onUnlockTrackGrid?: (trackId: number) => void | Promise<void>;
+  onUnlockTrackGrids?: (trackIds: number[]) => void | Promise<void>;
+  onBindAudioFiles?: (
+    files: File[],
+    targetTrackIds?: number[]
+  ) => { filesLoaded: number; matchedTrackIds: number[] };
   onFixesApplied: (summary: {
     updatedTracks: number;
     beatGridsFixed: number;
@@ -58,6 +78,11 @@ interface BeatgridWaveformAuditWorkspaceProps {
   ) => Promise<boolean>;
 }
 
+function trackApproxDurationSec(t: TrackRow): number {
+  if (!t.length || t.length <= 0) return 0;
+  return t.length > 1e5 ? t.length / 1e7 : t.length;
+}
+
 export const BeatgridWaveformAuditWorkspace: React.FC<
   BeatgridWaveformAuditWorkspaceProps
 > = ({
@@ -67,10 +92,13 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
   currentList,
   cfg,
   audioSources,
+  audioRevision = 0,
   playingTrackId,
   playPosMs,
   onPlayTrack,
   onUnlockTrackGrid,
+  onUnlockTrackGrids,
+  onBindAudioFiles,
   onFixesApplied,
   onStatus,
   onAlert,
@@ -80,12 +108,23 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
     currentList !== null ? currentList : 'all'
   );
   const [playlistFilter, setPlaylistFilter] = useState<string>('');
+  const [trackFilter, setTrackFilter] = useState<string>('');
   const [expandedFolders, setExpandedFolders] = useState<Set<number>>(() => new Set());
   const [opts, setOpts] = useState<AuditOptions>({
     checkBeatgrid: true,
     checkWaveform: true,
     defaultSnapCues: false,
   });
+
+  // Track checkboxes (usable both BEFORE scanning and AFTER scanning for files, checks, unlocks, fixes)
+  const [checkedIds, setCheckedIds] = useState<Set<number>>(() => new Set());
+  const lastCheckAnchorRef = useRef<number | null>(null);
+  const headerCheckboxRef = useRef<HTMLInputElement | null>(null);
+
+  // Audio file / folder attachment refs
+  const fileAttachInputRef = useRef<HTMLInputElement | null>(null);
+  const folderAttachInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingAttachTargetsRef = useRef<number[] | undefined>(undefined);
 
   const [scanning, setScanning] = useState<boolean>(false);
   const [scanProgress, setScanProgress] = useState<{
@@ -97,9 +136,15 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
 
   const [results, setResults] = useState<AuditTrackResult[]>([]);
   const [filterMode, setFilterMode] = useState<'issues' | 'all' | 'ok'>('issues');
+  const [preScanTrackId, setPreScanTrackId] = useState<number | null>(null);
   const [activeTrackId, setActiveTrackId] = useState<number | null>(null);
   const [compareMode, setCompareMode] = useState<'proposed' | 'before'>('proposed');
   const [applying, setApplying] = useState<boolean>(false);
+  const [applyProgress, setApplyProgress] = useState<{
+    done: number;
+    total: number;
+    detail: string;
+  }>({ done: 0, total: 0, detail: '' });
 
   // Sync default playlist selection if user hasn't picked one yet
   useEffect(() => {
@@ -142,6 +187,39 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
     return ids.map((id) => byId.get(id)).filter((t): t is TrackRow => Boolean(t));
   }, [lib, rows, selectedPlaylistId]);
 
+  const rowsById = useMemo(() => {
+    const map = new Map<number, TrackRow>();
+    for (const r of rows) map.set(r.id, r);
+    return map;
+  }, [rows]);
+
+  // Track-level DB info + audio readiness (reactive to audioRevision)
+  const trackReadyMap = useMemo(() => {
+    const map = new Map<number, boolean>();
+    for (const t of targetTracks) {
+      map.set(t.id, Boolean(audioSources.getAudioForTrack(t)));
+    }
+    return map;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [targetTracks, audioSources, audioRevision]);
+
+  const filteredPreScanTracks = useMemo(() => {
+    const q = trackFilter.trim().toLowerCase();
+    if (!q) return targetTracks;
+    return targetTracks.filter((t) => {
+      const hasAud = trackReadyMap.get(t.id) ?? false;
+      if (q === 'db only' || q === 'missing audio' || q === 'no audio') return !hasAud;
+      if (q === 'audio' || q === 'audio ready') return hasAud;
+      if (q === 'locked') return Boolean(t.isBeatGridLocked);
+      return (
+        (t.title || '').toLowerCase().includes(q) ||
+        (t.artist || '').toLowerCase().includes(q) ||
+        (t.filename || '').toLowerCase().includes(q) ||
+        (t.path || '').toLowerCase().includes(q)
+      );
+    });
+  }, [targetTracks, trackFilter, trackReadyMap]);
+
   const stats = useMemo(() => {
     const total = results.length;
     const issuesRows = results.filter((r) => r.status === 'needs_fix').length;
@@ -152,14 +230,69 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
   }, [results]);
 
   const filteredResults = useMemo(() => {
-    if (filterMode === 'issues') return results.filter((r) => r.status === 'needs_fix');
-    if (filterMode === 'ok') return results.filter((r) => r.status === 'ok');
-    return results;
-  }, [results, filterMode]);
+    const base =
+      filterMode === 'issues'
+        ? results.filter((r) => r.status === 'needs_fix')
+        : filterMode === 'ok'
+        ? results.filter((r) => r.status === 'ok')
+        : results;
+
+    const q = trackFilter.trim().toLowerCase();
+    if (!q) return base;
+    return base.filter((r) => {
+      const liveAudio =
+        r.checkedWithAudio || (rowsById.get(r.trackId) ? Boolean(trackReadyMap.get(r.trackId)) : false);
+      if (q === 'db only' || q === 'missing audio' || q === 'no audio') return !liveAudio;
+      if (q === 'audio' || q === 'audio ready') return liveAudio;
+      if (q === 'locked') return r.isBeatGridLocked;
+      return (
+        r.title.toLowerCase().includes(q) ||
+        r.artist.toLowerCase().includes(q) ||
+        r.issues.some((iss) => iss.label.toLowerCase().includes(q))
+      );
+    });
+  }, [results, filterMode, trackFilter, rowsById, trackReadyMap]);
+
+  const visibleRowIds = useMemo(
+    () =>
+      results.length > 0
+        ? filteredResults.map((r) => r.trackId)
+        : filteredPreScanTracks.map((t) => t.id),
+    [results.length, filteredResults, filteredPreScanTracks]
+  );
+
+  const checkedInPlaylistIds = useMemo(() => {
+    const valid = new Set(targetTracks.map((t) => t.id));
+    return Array.from(checkedIds).filter((id) => valid.has(id));
+  }, [checkedIds, targetTracks]);
+
+  const checkedVisibleCount = useMemo(
+    () => visibleRowIds.filter((id) => checkedIds.has(id)).length,
+    [visibleRowIds, checkedIds]
+  );
+
+  const allVisibleChecked =
+    visibleRowIds.length > 0 && checkedVisibleCount === visibleRowIds.length;
+  const someVisibleChecked =
+    checkedVisibleCount > 0 && checkedVisibleCount < visibleRowIds.length;
+
+  useEffect(() => {
+    if (headerCheckboxRef.current) {
+      headerCheckboxRef.current.indeterminate = someVisibleChecked;
+    }
+  }, [someVisibleChecked]);
+
+  const checkedLockedIds = useMemo(() => {
+    return checkedInPlaylistIds.filter((id) => {
+      const tr = rowsById.get(id);
+      const res = results.find((r) => r.trackId === id);
+      return Boolean(res ? res.isBeatGridLocked : tr?.isBeatGridLocked);
+    });
+  }, [checkedInPlaylistIds, rowsById, results]);
 
   const auditListRef = useRef<HTMLDivElement | null>(null);
   const auditVirtualizer = useVirtualizer({
-    count: filteredResults.length,
+    count: results.length > 0 ? filteredResults.length : filteredPreScanTracks.length,
     getScrollElement: () => auditListRef.current,
     estimateSize: () => 48,
     overscan: 10,
@@ -175,7 +308,140 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
     );
   }, [results, filteredResults, activeTrackId]);
 
-  const handleStartScan = async () => {
+  // Pre-scan live DB preview when clicking any track before scanning
+  const preScanInspector = useMemo(() => {
+    if (results.length > 0 || !lib) return null;
+    const t =
+      (preScanTrackId !== null && rowsById.get(preScanTrackId)) ||
+      filteredPreScanTracks[0] ||
+      targetTracks[0] ||
+      null;
+    if (!t) return null;
+
+    const pd = lib.performanceData(t.id);
+    const beat = pd?.beatData?.length ? decodeBeatData(pd.beatData) : null;
+    const usableBeat = Boolean(beat && beat.grid && beat.grid.length >= 2);
+    const info = inspectBeatgrid(beat);
+    const td = pd?.trackData ? decodeTrackData(pd.trackData) : null;
+    const sr =
+      (beat?.sample_rate && beat.sample_rate > 0 ? beat.sample_rate : td?.sample_rate) ||
+      t.sample_rate ||
+      44100;
+    const bdDur = beat && beat.length > 0 ? beat.length / sr : 0;
+    const tdDur = td && td.length > 0 ? td.length / (td.sample_rate || sr) : 0;
+    const dur = bdDur || tdDur || trackApproxDurationSec(t);
+    const originMs = usableBeat && beat ? Math.round((fluidBeatToSample(beat, 0) / sr) * 1000) : 0;
+    const bpm = info.avgBpm > 0 ? info.avgBpm : t.bpmAnalyzed || 0;
+
+    const cacheKey = `track_${t.id}_${t.path}`;
+    const audioBands = energy.bandsForTrack(cacheKey) || null;
+    const decodedOverview = pd?.overviewWaveFormData
+      ? decodeOverviewWaveformData(pd.overviewWaveFormData)
+      : null;
+    const dbBands = decodedOverview ? energy.bandsFromOverviewWaveform(decodedOverview, sr, dur) : null;
+
+    const cues: CuePreviewTuple[] = [];
+    const bars: (number | null)[] = [];
+    if (pd?.quickCues) {
+      try {
+        const decodedCues = decodeQuickCues(pd.quickCues);
+        const items: { tuple: CuePreviewTuple; bar: number | null }[] = [];
+        for (const c of decodedCues.cues) {
+          if (c.pos === undefined || c.pos === null || c.pos < 0) continue;
+          const rgba: [number, number, number, number] =
+            c.colour && c.colour.length === 4
+              ? [c.colour[0], c.colour[1], c.colour[2], c.colour[3]]
+              : [0xff, 0xea, 0xc5, 0x32];
+          const bar = beat && beat.grid.length >= 2 ? autocue.barNumberForPos(beat, c.pos) : null;
+          items.push({ tuple: [c.label || '', c.pos / sr, rgba, 0], bar });
+        }
+        items.sort((a, b) => a.tuple[1] - b.tuple[1]);
+        for (const it of items) {
+          cues.push(it.tuple);
+          bars.push(it.bar);
+        }
+      } catch {
+        // ignore invalid cue blob
+      }
+    }
+
+    return {
+      track: t,
+      hasAudio: trackReadyMap.get(t.id) ?? false,
+      beat,
+      info,
+      bands: audioBands || dbBands,
+      cues,
+      bars,
+      total: dur,
+      bpm,
+      originMs,
+    };
+  }, [results.length, lib, preScanTrackId, rowsById, filteredPreScanTracks, targetTracks, trackReadyMap, audioRevision]);
+
+  const toggleCheckedTrack = (trackId: number, shiftKey = false) => {
+    const idx = visibleRowIds.indexOf(trackId);
+    if (shiftKey && lastCheckAnchorRef.current !== null && idx >= 0) {
+      const anchorIdx = visibleRowIds.indexOf(lastCheckAnchorRef.current);
+      if (anchorIdx >= 0) {
+        const lo = Math.min(anchorIdx, idx);
+        const hi = Math.max(anchorIdx, idx);
+        const targetState = !checkedIds.has(trackId);
+        setCheckedIds((prev) => {
+          const next = new Set(prev);
+          for (let i = lo; i <= hi; i++) {
+            const id = visibleRowIds[i];
+            if (targetState) next.add(id);
+            else next.delete(id);
+          }
+          return next;
+        });
+        lastCheckAnchorRef.current = trackId;
+        return;
+      }
+    }
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(trackId)) next.delete(trackId);
+      else next.add(trackId);
+      return next;
+    });
+    lastCheckAnchorRef.current = trackId;
+  };
+
+  const toggleAllVisibleChecked = () => {
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      if (allVisibleChecked) {
+        for (const id of visibleRowIds) next.delete(id);
+      } else {
+        for (const id of visibleRowIds) next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const tickMissingAudioVisible = () => {
+    const missingIds = visibleRowIds.filter((id) => {
+      const tr = rowsById.get(id);
+      if (!tr) return false;
+      const res = results.find((r) => r.trackId === id);
+      const hasAud = res ? res.checkedWithAudio || trackReadyMap.get(id) : trackReadyMap.get(id);
+      return !hasAud;
+    });
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of missingIds) next.add(id);
+      return next;
+    });
+    onStatus(
+      missingIds.length > 0
+        ? `Ticked ${missingIds.length} track(s) waiting for audio files.`
+        : 'All visible tracks already have audio attached.'
+    );
+  };
+
+  const handleStartScan = async (explicitIds?: number[]) => {
     if (!lib) {
       onAlert('Beatgrid & Waveform Audit', 'Load your Engine DJ database first.', 'warning');
       return;
@@ -184,20 +450,33 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
       onAlert('Audit Options', 'Select at least one check (Beatgrid or Waveform).', 'warning');
       return;
     }
-    if (!targetTracks.length) {
-      onAlert('Empty Playlist', 'This playlist contains no tracks to check.', 'info');
+    const scanList =
+      explicitIds && explicitIds.length > 0
+        ? targetTracks.filter((t) => explicitIds.includes(t.id))
+        : checkedInPlaylistIds.length > 0
+        ? targetTracks.filter((t) => checkedIds.has(t.id))
+        : targetTracks;
+
+    if (!scanList.length) {
+      onAlert('No Tracks Selected', 'Select a playlist or tick tracks to check.', 'info');
       return;
     }
 
+    const isSubsetReScan =
+      Boolean(explicitIds && explicitIds.length > 0) ||
+      (results.length > 0 && checkedInPlaylistIds.length > 0);
+
     setScanning(true);
     cancelScanRef.current = false;
-    setScanProgress({ done: 0, total: targetTracks.length, detail: 'Starting scan...' });
-    onStatus(`Scanning ${targetTracks.length} track(s) in ${selectedPlaylistName}...`);
+    setScanProgress({ done: 0, total: scanList.length, detail: 'Starting scan...' });
+    onStatus(
+      `Scanning ${scanList.length} ${checkedInPlaylistIds.length > 0 || explicitIds ? 'checked' : ''} track(s) in ${selectedPlaylistName}...`
+    );
 
     try {
       const auditOut = await auditPlaylistTracks(
         lib,
-        targetTracks,
+        scanList,
         {
           ...opts,
           respectBeatgridLock: cfg ? cfg.respect_beatgrid_lock !== false : true,
@@ -206,24 +485,108 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
         (done, total, detail) => setScanProgress({ done, total, detail }),
         () => cancelScanRef.current
       );
-      setResults(auditOut);
-      const fixable = auditOut.filter((r) => r.canApplyFix);
-      const anyIssues = auditOut.filter((r) => r.status === 'needs_fix');
-      if (anyIssues.length > 0) {
-        setFilterMode('issues');
-        setActiveTrackId(anyIssues[0].trackId);
-        setCompareMode('proposed');
+
+      if (isSubsetReScan && results.length > 0) {
+        const byId = new Map(auditOut.map((r) => [r.trackId, r]));
+        setResults((prev) => {
+          const updated = prev.map((r) => byId.get(r.trackId) || r);
+          const existingIds = new Set(prev.map((r) => r.trackId));
+          for (const nr of auditOut) {
+            if (!existingIds.has(nr.trackId)) updated.push(nr);
+          }
+          return updated;
+        });
       } else {
-        setFilterMode('all');
-        setActiveTrackId(auditOut[0]?.trackId ?? null);
+        setResults(auditOut);
+        const fixable = auditOut.filter((r) => r.canApplyFix);
+        const anyIssues = auditOut.filter((r) => r.status === 'needs_fix');
+        if (anyIssues.length > 0) {
+          setFilterMode('issues');
+          setActiveTrackId(anyIssues[0].trackId);
+          setCompareMode('proposed');
+        } else {
+          setFilterMode('all');
+          setActiveTrackId(auditOut[0]?.trackId ?? null);
+        }
+        onStatus(
+          cancelScanRef.current
+            ? `Audit stopped after ${auditOut.length} track(s).`
+            : `Audit complete: ${auditOut.length} checked · ${anyIssues.length} issue(s) found (${fixable.length} ready to authorize).`
+        );
       }
-      onStatus(
-        cancelScanRef.current
-          ? `Audit stopped after ${auditOut.length} track(s).`
-          : `Audit complete: ${auditOut.length} checked · ${anyIssues.length} issue(s) found (${fixable.length} ready to authorize).`
-      );
+
+      if (isSubsetReScan && results.length > 0) {
+        const anyIssues = auditOut.filter((r) => r.status === 'needs_fix').length;
+        onStatus(
+          `Re-checked ${auditOut.length} track(s): ${anyIssues} issue(s) found.`
+        );
+      }
     } finally {
       setScanning(false);
+    }
+  };
+
+  const handleOpenAttachFiles = (overrideTargetIds?: number[]) => {
+    const ids =
+      overrideTargetIds && overrideTargetIds.length > 0
+        ? overrideTargetIds
+        : checkedInPlaylistIds.length > 0
+        ? checkedInPlaylistIds
+        : visibleRowIds;
+    pendingAttachTargetsRef.current = ids;
+    fileAttachInputRef.current?.click();
+  };
+
+  const handleOpenAttachFolder = () => {
+    pendingAttachTargetsRef.current =
+      checkedInPlaylistIds.length > 0 ? checkedInPlaylistIds : visibleRowIds;
+    folderAttachInputRef.current?.click();
+  };
+
+  const handleFilesSelected = async (rawList: FileList | null) => {
+    if (!rawList || !rawList.length || !onBindAudioFiles) return;
+    const files = Array.from(rawList);
+    const targetIds = pendingAttachTargetsRef.current;
+    const { filesLoaded, matchedTrackIds } = onBindAudioFiles(files, targetIds);
+    pendingAttachTargetsRef.current = undefined;
+
+    if (filesLoaded === 0) {
+      onAlert(
+        'No Audio Files Found',
+        'No supported audio files (.mp3, .wav, .flac, .m4a, .aac, .ogg, .aiff) were selected.',
+        'warning'
+      );
+      return;
+    }
+
+    if (matchedTrackIds.length === 0) {
+      onAlert(
+        'Audio Loaded by Filename',
+        `Loaded ${filesLoaded} audio file(s). None matched the checked track filenames automatically.\n\nTip: Tick a single track checkbox (or click its "+ File" button) and choose 1 audio file to link it directly even if the filename changed.`,
+        'info'
+      );
+      return;
+    }
+
+    if (results.length > 0) {
+      const rescanIds = matchedTrackIds.filter((id) => results.some((r) => r.trackId === id));
+      if (rescanIds.length > 0) {
+        await handleStartScan(rescanIds);
+      }
+    }
+  };
+
+  const handleBatchUnlockChecked = async () => {
+    if (!checkedLockedIds.length || scanning || applying) return;
+    if (onUnlockTrackGrids) {
+      await onUnlockTrackGrids(checkedLockedIds);
+    } else if (onUnlockTrackGrid) {
+      for (const id of checkedLockedIds) {
+        await onUnlockTrackGrid(id);
+      }
+    }
+    if (results.length > 0) {
+      await handleStartScan(checkedLockedIds);
     }
   };
 
@@ -247,9 +610,15 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
     );
   };
 
-  const setAllAuthorized = (on: boolean) => {
+  const setAuthorizedForScope = (on: boolean) => {
+    const scopeChecked = checkedInPlaylistIds.length > 0;
+    const picked = new Set(checkedInPlaylistIds);
     setResults((prev) =>
-      prev.map((r) => (r.canApplyFix ? { ...r, authorize: on } : r))
+      prev.map((r) => {
+        if (!r.canApplyFix) return r;
+        if (scopeChecked && !picked.has(r.trackId)) return r;
+        return { ...r, authorize: on };
+      })
     );
   };
 
@@ -257,7 +626,7 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
     if (!lib || applying) return;
     const chosen = results.filter((r) => r.authorize && r.canApplyFix);
     if (!chosen.length) {
-      onAlert('Nothing Authorized', 'Tick at least one fixable issue row first.', 'info');
+      onAlert('Nothing Authorized', 'Tick at least one fixable issue row in the Fix column first.', 'info');
       return;
     }
 
@@ -281,8 +650,18 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
     if (!ok) return;
 
     setApplying(true);
+    setApplyProgress({
+      done: 0,
+      total: chosen.length + 2,
+      detail: 'Preparing authorized beatgrid & waveform fixes...',
+    });
+    onStatus(`Applying ${chosen.length} authorized beatgrid & waveform correction(s)...`);
     try {
-      const applied = applyAuthorizedAuditFixes(lib, results);
+      const applied = await applyAuthorizedAuditFixesAsync(
+        lib,
+        results,
+        (done, total, detail) => setApplyProgress({ done, total, detail })
+      );
       const fixedKeys: string[] = [];
       for (const c of chosen) {
         const tr = rows.find((row) => row.id === c.trackId);
@@ -290,11 +669,20 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
           fixedKeys.push(`track_${tr.id}_${tr.path}`);
         }
       }
-      // Clear energy cache so UI recomputes cleanly against synced DB state
+      setApplyProgress({
+        done: chosen.length + 1,
+        total: chosen.length + 2,
+        detail: 'Writing updated Engine DJ m.db to disk...',
+      });
       energy.clearBandCache();
       await onFixesApplied({ ...applied, fixedTrackKeys: fixedKeys });
+      setApplyProgress({
+        done: chosen.length + 2,
+        total: chosen.length + 2,
+        detail: 'Completed and saved to Engine DJ m.db',
+      });
+      await new Promise((r) => setTimeout(r, 150));
 
-      // Mark authorized fixed tracks as OK in the current audit table while preserving inspection
       const appliedIds = new Set(chosen.map((c) => c.trackId));
       setResults((prev) =>
         prev.map((r) =>
@@ -341,6 +729,16 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
     return kids.some(matchesPlaylistFilter);
   };
 
+  const selectPlaylistScope = (nextId: number | 'all') => {
+    if (scanning || applying) return;
+    setSelectedPlaylistId(nextId);
+    setResults([]);
+    setCheckedIds(new Set());
+    setPreScanTrackId(null);
+    setActiveTrackId(null);
+    lastCheckAnchorRef.current = null;
+  };
+
   const renderTree = (parentId: number | null, depth: number): React.ReactNode => {
     const list = (playlistsByParent.get(parentId) || []).filter(matchesPlaylistFilter);
     return list.map((pl) => {
@@ -351,9 +749,7 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
       return (
         <React.Fragment key={pl.id}>
           <div
-            onClick={() => {
-              if (!scanning) setSelectedPlaylistId(pl.id);
-            }}
+            onClick={() => selectPlaylistScope(pl.id)}
             style={{ paddingLeft: `${8 + depth * 14}px` }}
             className={`flex items-center justify-between pr-2.5 py-1 text-[12.5px] cursor-pointer transition-colors ${
               isSel
@@ -398,8 +794,35 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
     });
   };
 
+  const scanButtonCount =
+    checkedInPlaylistIds.length > 0 ? checkedInPlaylistIds.length : targetTracks.length;
+
   return (
     <div className="flex-1 min-h-0 flex flex-col md:flex-row px-4 py-2 gap-3 overflow-hidden">
+      {/* Hidden File & Folder Audio Inputs */}
+      <input
+        ref={fileAttachInputRef}
+        type="file"
+        multiple
+        accept="audio/*,.mp3,.wav,.flac,.m4a,.aac,.ogg,.aiff,.aif,.opus,.alac,.wma"
+        className="hidden"
+        onChange={(e) => {
+          void handleFilesSelected(e.target.files);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={folderAttachInputRef}
+        type="file"
+        multiple
+        webkitdirectory=""
+        className="hidden"
+        onChange={(e) => {
+          void handleFilesSelected(e.target.files);
+          e.target.value = '';
+        }}
+      />
+
       {/* Left: Playlist selector + Audit Checks + Scan Trigger */}
       <div className="w-full md:w-[27%] md:min-w-[260px] md:max-w-[350px] flex flex-col gap-2 min-h-0">
         <div className="bg-[#ffffff] dark:bg-[#161f2e] border border-[#d6deea] dark:border-slate-700 rounded-md flex flex-col flex-1 min-h-0 overflow-hidden shadow-2xs">
@@ -408,7 +831,9 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
               1. Pick Playlist to Audit
             </span>
             <span className="text-[11px] font-mono-num text-[#64748b] dark:text-slate-400">
-              {targetTracks.length} track(s)
+              {checkedInPlaylistIds.length > 0
+                ? `${checkedInPlaylistIds.length}/${targetTracks.length} checked`
+                : `${targetTracks.length} track(s)`}
             </span>
           </div>
 
@@ -422,6 +847,10 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                 type="text"
                 value={playlistFilter}
                 onChange={(e) => setPlaylistFilter(e.target.value)}
+                {...infoTip(
+                  'Filter Playlists',
+                  'Type a playlist or folder name to narrow the list below.'
+                )}
                 placeholder="Filter playlists..."
                 className="w-full pl-7 pr-2.5 py-1 text-[12px] bg-[#f8fafc] dark:bg-[#0d1522] border border-[#cbd5e1] dark:border-slate-600 rounded text-[#141b26] dark:text-slate-100 focus:outline-none focus:border-[#0891b2]"
               />
@@ -436,9 +865,7 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
             ) : (
               <>
                 <div
-                  onClick={() => {
-                    if (!scanning) setSelectedPlaylistId('all');
-                  }}
+                  onClick={() => selectPlaylistScope('all')}
                   className={`flex items-center justify-between px-3 py-1.5 text-[12.5px] cursor-pointer border-b border-[#f1f5f9] dark:border-slate-800 ${
                     selectedPlaylistId === 'all'
                       ? 'bg-[#e0f2fe] dark:bg-cyan-950/60 text-[#0c2432] dark:text-cyan-100 font-semibold'
@@ -464,11 +891,17 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
           <div className="text-[11px] font-bold tracking-wider uppercase text-[#4b586e] dark:text-slate-400">
             2. Verification Checks
           </div>
-          <label className="flex items-start gap-2 text-[12px] text-[#141b26] dark:text-slate-200 cursor-pointer">
+          <label
+            {...infoTip(
+              'Verify Beatgrid BPM, Phase & Drift',
+              'Analyses kick transients in attached audio to check BPM accuracy, Beat 1 downbeat alignment, and multi-anchor Fluid Beatgrid tempo drift against Engine DJ m.db.'
+            )}
+            className="flex items-start gap-2 text-[12px] text-[#141b26] dark:text-slate-200 cursor-pointer"
+          >
             <input
               type="checkbox"
               checked={opts.checkBeatgrid}
-              disabled={scanning}
+              disabled={scanning || applying}
               onChange={(e) =>
                 setOpts((o) => ({ ...o, checkBeatgrid: e.target.checked }))
               }
@@ -476,11 +909,17 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
             />
             <span>Verify Beatgrid BPM, Beat 1 kick phase &amp; Fluid tempo drift</span>
           </label>
-          <label className="flex items-start gap-2 text-[12px] text-[#141b26] dark:text-slate-200 cursor-pointer">
+          <label
+            {...infoTip(
+              'Verify Overview Waveforms',
+              'Checks that Engine DJ overview waveforms exist, match the real RGB frequency bands of the track audio, and line up with the true decoded track duration.'
+            )}
+            className="flex items-start gap-2 text-[12px] text-[#141b26] dark:text-slate-200 cursor-pointer"
+          >
             <input
               type="checkbox"
               checked={opts.checkWaveform}
-              disabled={scanning}
+              disabled={scanning || applying}
               onChange={(e) =>
                 setOpts((o) => ({ ...o, checkWaveform: e.target.checked }))
               }
@@ -488,11 +927,17 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
             />
             <span>Verify Overview Waveforms &amp; audio duration alignment</span>
           </label>
-          <label className="flex items-start gap-2 text-[12px] text-[#141b26] dark:text-slate-200 cursor-pointer">
+          <label
+            {...infoTip(
+              'Re-Align Hot Cues',
+              'Offers an optional per-track checkbox to snap existing hot cues onto the corrected beatgrid bars when Beat 1 phase or BPM was shifted.'
+            )}
+            className="flex items-start gap-2 text-[12px] text-[#141b26] dark:text-slate-200 cursor-pointer"
+          >
             <input
               type="checkbox"
               checked={opts.defaultSnapCues}
-              disabled={scanning}
+              disabled={scanning || applying}
               onChange={(e) =>
                 setOpts((o) => ({ ...o, defaultSnapCues: e.target.checked }))
               }
@@ -502,95 +947,261 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
           </label>
 
           {scanning ? (
-            <div className="pt-1 space-y-1.5">
-              <div className="flex items-center justify-between text-[11.5px] font-mono-num text-[#0c4a6e] dark:text-cyan-300">
-                <span className="truncate pr-2">{scanProgress.detail}</span>
-                <span>
-                  {scanProgress.done}/{scanProgress.total}
-                </span>
-              </div>
-              <div className="h-2 bg-[#e2e8f0] dark:bg-slate-700 rounded overflow-hidden">
-                <div
-                  className="h-full bg-[#0891b2] transition-all duration-75"
-                  style={{
-                    width: `${Math.min(
-                      100,
-                      Math.round(
-                        (scanProgress.done / Math.max(1, scanProgress.total)) * 100
-                      )
-                    )}%`,
-                  }}
-                />
-              </div>
+            <WorkspaceProgressBar
+              compact
+              tone="cyan"
+              label="Scanning"
+              done={scanProgress.done}
+              total={scanProgress.total}
+              detail={scanProgress.detail}
+              cancelLabel="Stop Scan"
+              onCancel={() => {
+                cancelScanRef.current = true;
+              }}
+            />
+          ) : (
+            <div className="flex flex-col gap-1.5 mt-1">
               <button
                 type="button"
-                onClick={() => {
-                  cancelScanRef.current = true;
-                }}
-                className="w-full py-1.5 rounded bg-[#fee2e2] hover:bg-[#fecaca] dark:bg-red-950/60 dark:hover:bg-red-900/70 border border-[#fca5a5] dark:border-red-700 text-[#991b1b] dark:text-red-300 text-[12px] font-semibold cursor-pointer"
+                disabled={!lib || applying || scanButtonCount === 0}
+                onClick={() => void handleStartScan()}
+                {...infoTip(
+                  checkedInPlaylistIds.length > 0
+                    ? 'Check Checked Tracks'
+                    : 'Check Selected Playlist',
+                  checkedInPlaylistIds.length > 0
+                    ? 'Scans only the tracks you ticked with checkboxes in the table and lists any beatgrid or waveform issues for your authorization.'
+                    : 'Scans every track in the selected playlist read-only and lists beatgrid/waveform issues for your review before any changes are made.'
+                )}
+                className="w-full py-2 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:opacity-45 text-white text-[13px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer shadow-xs transition-colors"
               >
-                Stop Scan
+                <Activity size={14} />
+                {checkedInPlaylistIds.length > 0
+                  ? `Check Checked Tracks (${checkedInPlaylistIds.length})`
+                  : `Check Selected Playlist (${targetTracks.length})`}
               </button>
+              {results.length > 0 && checkedInPlaylistIds.length > 0 && (
+                <button
+                  type="button"
+                  disabled={!lib || applying || targetTracks.length === 0}
+                  onClick={() => {
+                    setCheckedIds(new Set());
+                    void handleStartScan(targetTracks.map((t) => t.id));
+                  }}
+                  {...infoTip(
+                    'Re-Scan Entire Playlist',
+                    'Clears the checked-track subset and re-runs a full audit across every track in the active playlist.'
+                  )}
+                  className="w-full py-1 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[11.5px] text-[#334155] dark:text-slate-200 cursor-pointer"
+                >
+                  Re-Scan All Playlist Tracks ({targetTracks.length})
+                </button>
+              )}
             </div>
-          ) : (
-            <button
-              type="button"
-              disabled={!lib || targetTracks.length === 0}
-              onClick={() => void handleStartScan()}
-              className="mt-1 w-full py-2 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:opacity-45 text-white text-[13px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer shadow-xs transition-colors"
-            >
-              <Activity size={14} />
-              Check Selected Playlist ({targetTracks.length})
-            </button>
           )}
         </div>
       </div>
 
-      {/* Right: Audit Report Table + Authorization + Before/After Waveform & Beatgrid Preview */}
+      {/* Right: Track Picker / Audit Report Table + File Linking + Authorization + Before/After Waveform & Beatgrid Preview */}
       <div className="flex-1 min-w-0 flex flex-col gap-2 min-h-0 overflow-hidden">
-        {/* Top Metrics & Authorization Action Strip */}
-        <div className="bg-[#ffffff] dark:bg-[#161f2e] border border-[#d6deea] dark:border-slate-700 rounded-md px-3 py-2 flex flex-wrap items-center justify-between gap-2 shrink-0 shadow-2xs">
-          <div className="flex flex-wrap items-center gap-2 text-[12px]">
-            <span className="font-semibold text-[#141b26] dark:text-slate-100 truncate max-w-[260px]">
-              {selectedPlaylistName}
-            </span>
-            {results.length > 0 && (
-              <>
-                <span className="px-2 py-0.5 rounded bg-[#f1f5f9] dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-600 text-[#334155] dark:text-slate-300 font-mono-num">
-                  Checked: {stats.total}
-                </span>
-                <span className="px-2 py-0.5 rounded bg-[#ecfdf5] dark:bg-emerald-950/50 border border-[#a7f3d0] dark:border-emerald-800 text-[#065f46] dark:text-emerald-300 font-mono-num">
-                  OK: {stats.okRows}
-                </span>
+        {/* Top Metrics & Actions Strip */}
+        <div className="bg-[#ffffff] dark:bg-[#161f2e] border border-[#d6deea] dark:border-slate-700 rounded-md px-3 py-2 flex flex-col gap-2 shrink-0 shadow-2xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 text-[12px]">
+              <span className="font-semibold text-[#141b26] dark:text-slate-100 truncate max-w-[240px]">
+                {selectedPlaylistName}
+              </span>
+              {checkedInPlaylistIds.length > 0 && (
                 <span
-                  className={`px-2 py-0.5 rounded border font-mono-num font-semibold ${
-                    stats.issuesRows > 0
-                      ? 'bg-[#fef2f2] dark:bg-red-950/50 border-[#fca5a5] dark:border-red-800 text-[#991b1b] dark:text-red-300'
-                      : 'bg-[#ecfdf5] dark:bg-emerald-950/50 border-[#a7f3d0] dark:border-emerald-800 text-[#065f46] dark:text-emerald-300'
-                  }`}
+                  {...infoTip(
+                    'Checked Tracks',
+                    'Tracks currently ticked in the Pick checkbox column for scanning, attaching audio files, batch unlocking, or selecting fixes.'
+                  )}
+                  className="px-2 py-0.5 rounded bg-[#e0f2fe] dark:bg-cyan-950/60 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-200 font-mono-num font-semibold"
                 >
-                  Issues: {stats.issuesRows}
+                  Picked: {checkedInPlaylistIds.length}
                 </span>
-                {stats.missingAudio > 0 && (
-                  <span
-                    title="Tracks without audio attached are checked against m.db metadata only"
-                    className="px-2 py-0.5 rounded bg-[#fffbeb] dark:bg-amber-950/50 border border-[#fde68a] dark:border-amber-800 text-[#92400e] dark:text-amber-300 font-mono-num"
-                  >
-                    DB-Only: {stats.missingAudio}
+              )}
+              {results.length > 0 && (
+                <>
+                  <span className="px-2 py-0.5 rounded bg-[#f1f5f9] dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-600 text-[#334155] dark:text-slate-300 font-mono-num">
+                    Checked: {stats.total}
                   </span>
-                )}
-              </>
-            )}
+                  <span className="px-2 py-0.5 rounded bg-[#ecfdf5] dark:bg-emerald-950/50 border border-[#a7f3d0] dark:border-emerald-800 text-[#065f46] dark:text-emerald-300 font-mono-num">
+                    OK: {stats.okRows}
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded border font-mono-num font-semibold ${
+                      stats.issuesRows > 0
+                        ? 'bg-[#fef2f2] dark:bg-red-950/50 border-[#fca5a5] dark:border-red-800 text-[#991b1b] dark:text-red-300'
+                        : 'bg-[#ecfdf5] dark:bg-emerald-950/50 border-[#a7f3d0] dark:border-emerald-800 text-[#065f46] dark:text-emerald-300'
+                    }`}
+                  >
+                    Issues: {stats.issuesRows}
+                  </span>
+                  {stats.missingAudio > 0 && (
+                    <span
+                      {...infoTip(
+                        'Database-Only Checks',
+                        'Tracks without local audio files attached are audited using their stored m.db metadata and existing waveform blobs only.'
+                      )}
+                      className="px-2 py-0.5 rounded bg-[#fffbeb] dark:bg-amber-950/50 border border-[#fde68a] dark:border-amber-800 text-[#92400e] dark:text-amber-300 font-mono-num"
+                    >
+                      DB-Only: {stats.missingAudio}
+                    </span>
+                  )}
+                </>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {/* Track Selection & File Linking Controls (work both BEFORE & AFTER scan) */}
+              {onBindAudioFiles && (
+                <>
+                  <button
+                    type="button"
+                    disabled={!lib || scanning || applying || targetTracks.length === 0}
+                    onClick={() => handleOpenAttachFiles()}
+                    {...infoTip(
+                      checkedInPlaylistIds.length > 0
+                        ? 'Attach Audio File(s) to Checked Tracks'
+                        : 'Attach Audio File(s)',
+                      checkedInPlaylistIds.length === 1
+                        ? 'Pick a local audio file (.mp3, .wav, .flac, etc.) to bind directly to the checked track—even if its filename differs.'
+                        : 'Pick local audio files to link to your checked tracks (or all visible tracks) by filename so kick transients and overview waveforms can be verified.',
+                      'Shift+Click rows to tick a range'
+                    )}
+                    className="px-2.5 py-1 rounded bg-[#e0f2fe] dark:bg-cyan-950/70 hover:bg-[#bae6fd] dark:hover:bg-cyan-900/70 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-200 text-[11.5px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                  >
+                    <FileAudio size={12} />
+                    {checkedInPlaylistIds.length > 0
+                      ? `Attach Files (${checkedInPlaylistIds.length})...`
+                      : 'Attach Audio Files...'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!lib || scanning || applying || targetTracks.length === 0}
+                    onClick={handleOpenAttachFolder}
+                    {...infoTip(
+                      'Attach Audio Folder',
+                      'Select a folder (or USB Music folder) to automatically link audio files to your checked tracks or playlist.'
+                    )}
+                    className="px-2 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[11.5px] text-[#141b26] dark:text-slate-100 flex items-center gap-1 cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                  >
+                    <FolderOpen size={12} />
+                    Attach Folder...
+                  </button>
+                </>
+              )}
+
+              {checkedLockedIds.length > 0 && (onUnlockTrackGrids || onUnlockTrackGrid) && (
+                <button
+                  type="button"
+                  disabled={scanning || applying}
+                  onClick={() => void handleBatchUnlockChecked()}
+                  {...infoTip(
+                    'Unlock Checked Beatgrids',
+                    'Removes Engine DJ beatgrid protection from all checked locked tracks in m.db so they can be repaired.'
+                  )}
+                  className="px-2 py-1 rounded bg-[#fffbeb] dark:bg-amber-950/60 hover:bg-[#fef3c7] dark:hover:bg-amber-900/60 border border-[#fcd34d] dark:border-amber-700 text-[#92400e] dark:text-amber-300 text-[11.5px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                >
+                  <Unlock size={12} />
+                  Unlock Checked ({checkedLockedIds.length})
+                </button>
+              )}
+
+              {results.length > 0 && (
+                <button
+                  type="button"
+                  disabled={scanning || applying || stats.authorizedCount === 0}
+                  onClick={() => void handleAuthorizeAndApply()}
+                  {...infoTip(
+                    'Authorize & Fix',
+                    'Creates a backup of Engine DJ m.db, writes the ticked beatgrid/waveform repairs in the Fix column, and saves the updated database to disk.'
+                  )}
+                  className="px-3 py-1 rounded bg-[#059669] hover:bg-[#047857] disabled:opacity-40 text-white text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer shadow-2xs transition-colors whitespace-nowrap"
+                >
+                  <ShieldCheck size={13} />
+                  {applying
+                    ? `Applying Fixes (${applyProgress.done}/${Math.max(1, applyProgress.total)})...`
+                    : `Authorize & Fix (${stats.authorizedCount})`}
+                </button>
+              )}
+            </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
+          {/* Second Row: Track Search Filter + Quick Checkbox Tools + Post-Scan Result Filter Tabs */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#eef2f7] dark:border-slate-800">
+            <div className="flex flex-wrap items-center gap-1.5 flex-1 min-w-[220px]">
+              <div className="relative flex-1 min-w-[180px] max-w-[300px]">
+                <Search
+                  size={12}
+                  className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[#64748b] dark:text-slate-400"
+                />
+                <input
+                  type="text"
+                  value={trackFilter}
+                  onChange={(e) => setTrackFilter(e.target.value)}
+                  {...infoTip(
+                    'Filter Track Rows',
+                    'Filter tracks by title, artist, filename, "db only", "audio", or "locked".'
+                  )}
+                  placeholder='Filter tracks (title, artist, "db only")...'
+                  className="w-full pl-7 pr-2.5 py-1 text-[11.5px] bg-[#f8fafc] dark:bg-[#0d1522] border border-[#cbd5e1] dark:border-slate-600 rounded text-[#141b26] dark:text-slate-100 focus:outline-none focus:border-[#0891b2]"
+                />
+              </div>
+
+              <button
+                type="button"
+                disabled={visibleRowIds.length === 0 || scanning || applying}
+                onClick={toggleAllVisibleChecked}
+                {...infoTip(
+                  allVisibleChecked ? 'Untick Visible Tracks' : 'Tick All Visible Tracks',
+                  'Selects or deselects every visible track checkbox so you can attach files, scan, or unlock in batch.'
+                )}
+                className="px-2 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[11px] text-[#141b26] dark:text-slate-100 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+              >
+                {allVisibleChecked ? 'Untick View' : `Tick View (${visibleRowIds.length})`}
+              </button>
+
+              <button
+                type="button"
+                disabled={visibleRowIds.length === 0 || scanning || applying}
+                onClick={tickMissingAudioVisible}
+                {...infoTip(
+                  'Tick DB-Only Tracks',
+                  'Ticks all visible tracks that still need audio files attached so you can link their audio files in one step.'
+                )}
+                className="px-2 py-1 rounded bg-[#fffbeb] dark:bg-amber-950/40 hover:bg-[#fef3c7] dark:hover:bg-amber-900/50 border border-[#fde68a] dark:border-amber-800 text-[11px] text-[#92400e] dark:text-amber-300 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+              >
+                Tick Missing Audio
+              </button>
+
+              <button
+                type="button"
+                disabled={checkedIds.size === 0 || scanning || applying}
+                onClick={() => setCheckedIds(new Set())}
+                {...infoTip(
+                  'Clear Track Picks',
+                  'Unticks all track selection checkboxes in the Pick column.'
+                )}
+                className="px-2 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[11px] text-[#4b586e] dark:text-slate-300 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+              >
+                Untick ({checkedInPlaylistIds.length})
+              </button>
+            </div>
+
             {results.length > 0 && (
-              <>
-                <div className="flex rounded border border-[#cbd5e1] dark:border-slate-600 overflow-hidden text-[11.5px]">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex rounded border border-[#cbd5e1] dark:border-slate-600 overflow-hidden text-[11px]">
                   <button
                     type="button"
                     onClick={() => setFilterMode('issues')}
-                    className={`px-2 py-1 cursor-pointer ${
+                    {...infoTip(
+                      'Issues Tab',
+                      'Shows only tracks with detected beatgrid drift, Beat 1 phase error, BPM mismatch, or missing/outdated waveforms.'
+                    )}
+                    className={`px-2 py-1 cursor-pointer whitespace-nowrap ${
                       filterMode === 'issues'
                         ? 'bg-[#0891b2] text-white font-semibold'
                         : 'bg-[#f8fafc] dark:bg-slate-800 text-[#4b586e] dark:text-slate-300 hover:bg-[#eef2f7] dark:hover:bg-slate-700'
@@ -601,7 +1212,11 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                   <button
                     type="button"
                     onClick={() => setFilterMode('all')}
-                    className={`px-2 py-1 border-l border-[#cbd5e1] dark:border-slate-600 cursor-pointer ${
+                    {...infoTip(
+                      'All Audited Tracks Tab',
+                      'Shows every scanned track in the selected playlist, including both tracks with issues and healthy tracks.'
+                    )}
+                    className={`px-2 py-1 border-l border-[#cbd5e1] dark:border-slate-600 cursor-pointer whitespace-nowrap ${
                       filterMode === 'all'
                         ? 'bg-[#0891b2] text-white font-semibold'
                         : 'bg-[#f8fafc] dark:bg-slate-800 text-[#4b586e] dark:text-slate-300 hover:bg-[#eef2f7] dark:hover:bg-slate-700'
@@ -612,7 +1227,11 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                   <button
                     type="button"
                     onClick={() => setFilterMode('ok')}
-                    className={`px-2 py-1 border-l border-[#cbd5e1] dark:border-slate-600 cursor-pointer ${
+                    {...infoTip(
+                      'Healthy Tracks Tab',
+                      'Shows tracks whose Engine DJ beatgrid and overview waveform passed verification with no corrections needed.'
+                    )}
+                    className={`px-2 py-1 border-l border-[#cbd5e1] dark:border-slate-600 cursor-pointer whitespace-nowrap ${
                       filterMode === 'ok'
                         ? 'bg-[#0891b2] text-white font-semibold'
                         : 'bg-[#f8fafc] dark:bg-slate-800 text-[#4b586e] dark:text-slate-300 hover:bg-[#eef2f7] dark:hover:bg-slate-700'
@@ -624,59 +1243,311 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
 
                 <button
                   type="button"
-                  disabled={scanning || stats.issuesRows === 0}
-                  onClick={() => setAllAuthorized(true)}
-                  className="px-2 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[11.5px] text-[#141b26] dark:text-slate-100 disabled:opacity-40 cursor-pointer"
+                  disabled={scanning || applying || stats.issuesRows === 0}
+                  onClick={() => setAuthorizedForScope(true)}
+                  {...infoTip(
+                    checkedInPlaylistIds.length > 0
+                      ? 'Tick Fixes for Picked Tracks'
+                      : 'Tick All Fixable',
+                    checkedInPlaylistIds.length > 0
+                      ? 'Approves fixes in the Fix column only for the tracks currently ticked in the Pick column.'
+                      : 'Selects every unlocked issue row that has a verified repair ready so you can authorize them all together.'
+                  )}
+                  className="px-2 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[11px] text-[#141b26] dark:text-slate-100 disabled:opacity-40 cursor-pointer whitespace-nowrap"
                 >
-                  Tick All Fixable
+                  {checkedInPlaylistIds.length > 0 ? 'Fix Picked' : 'Tick All Fixable'}
                 </button>
                 <button
                   type="button"
-                  disabled={scanning || stats.authorizedCount === 0}
-                  onClick={() => setAllAuthorized(false)}
-                  className="px-2 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[11.5px] text-[#4b586e] dark:text-slate-300 disabled:opacity-40 cursor-pointer"
+                  disabled={scanning || applying || stats.authorizedCount === 0}
+                  onClick={() => setAuthorizedForScope(false)}
+                  {...infoTip(
+                    checkedInPlaylistIds.length > 0
+                      ? 'Untick Fixes on Picked Tracks'
+                      : 'Clear Authorizations',
+                    'Unticks fix approval checkboxes so no tracks are modified until you re-tick them.'
+                  )}
+                  className="px-2 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[11px] text-[#4b586e] dark:text-slate-300 disabled:opacity-40 cursor-pointer whitespace-nowrap"
                 >
-                  Clear
+                  Clear Fixes
                 </button>
-              </>
+              </div>
             )}
-
-            <button
-              type="button"
-              disabled={scanning || applying || stats.authorizedCount === 0}
-              onClick={() => void handleAuthorizeAndApply()}
-              className="px-3 py-1.5 rounded bg-[#059669] hover:bg-[#047857] disabled:opacity-40 text-white text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer shadow-2xs transition-colors whitespace-nowrap"
-            >
-              <ShieldCheck size={13} />
-              Authorize &amp; Fix ({stats.authorizedCount})
-            </button>
           </div>
         </div>
 
-        {/* Review Table (Virtualized) */}
+        {applying && (
+          <WorkspaceProgressBar
+            tone="emerald"
+            label="Authorize & Fix"
+            done={applyProgress.done}
+            total={applyProgress.total}
+            detail={applyProgress.detail}
+          />
+        )}
+
+        {/* Track Picker (Pre-Scan) OR Audit Review Table (Post-Scan), both Virtualized */}
         <div className="flex-1 min-h-0 bg-[#ffffff] dark:bg-[#161f2e] border border-[#d6deea] dark:border-slate-700 rounded-md flex flex-col overflow-hidden shadow-2xs">
-          <div className="grid grid-cols-[44px_34px_1.2fr_76px_118px_72px_1.5fr_92px] bg-[#eef2f7] dark:bg-[#1e293b] text-[#4b586e] dark:text-slate-300 text-[11.5px] font-semibold border-b border-[#d6deea] dark:border-slate-700 px-2.5 py-1.5 shrink-0">
-            <div className="text-center">Auth</div>
-            <div className="text-center">#</div>
-            <div>Track / Artist</div>
-            <div className="text-center">Source</div>
-            <div className="text-right pr-2">BPM (Now→Fix)</div>
-            <div className="text-right pr-2">Phase</div>
-            <div>Detected Issues</div>
-            <div className="text-center">Cues</div>
-          </div>
+          {results.length === 0 ? (
+            <div className="grid grid-cols-[38px_36px_1.4fr_110px_86px_1.1fr_80px] bg-[#eef2f7] dark:bg-[#1e293b] text-[#4b586e] dark:text-slate-300 text-[11.5px] font-semibold border-b border-[#d6deea] dark:border-slate-700 px-2.5 py-1.5 shrink-0 items-center">
+              <div
+                className="flex justify-center"
+                {...infoTip(
+                  'Pick All Visible Tracks',
+                  'Tick or untick all visible tracks to attach audio files, unlock beatgrids, or scan only chosen tracks.'
+                )}
+              >
+                <input
+                  ref={headerCheckboxRef}
+                  type="checkbox"
+                  checked={allVisibleChecked}
+                  disabled={visibleRowIds.length === 0}
+                  onChange={toggleAllVisibleChecked}
+                  className="accent-[#0891b2] cursor-pointer"
+                />
+              </div>
+              <div className="text-center">#</div>
+              <div>Track / Artist / Filename</div>
+              <div className="text-center">Audio Source</div>
+              <div className="text-right pr-2">DB BPM</div>
+              <div>DB Beatgrid &amp; Waveform State</div>
+              <div className="text-center">Cues</div>
+            </div>
+          ) : (
+            <div className="grid grid-cols-[38px_42px_32px_1.2fr_102px_112px_68px_1.4fr_84px] bg-[#eef2f7] dark:bg-[#1e293b] text-[#4b586e] dark:text-slate-300 text-[11.5px] font-semibold border-b border-[#d6deea] dark:border-slate-700 px-2.5 py-1.5 shrink-0 items-center">
+              <div
+                className="flex justify-center"
+                {...infoTip(
+                  'Pick All Visible Tracks',
+                  'Tick tracks here to attach audio files, re-check specific rows, unlock beatgrids, or toggle fixes in batch.'
+                )}
+              >
+                <input
+                  ref={headerCheckboxRef}
+                  type="checkbox"
+                  checked={allVisibleChecked}
+                  disabled={visibleRowIds.length === 0}
+                  onChange={toggleAllVisibleChecked}
+                  className="accent-[#0891b2] cursor-pointer"
+                />
+              </div>
+              <div
+                className="text-center"
+                {...infoTip(
+                  'Fix Authorization Column',
+                  'Tracks ticked in this column will have their repaired beatgrid and overview waveform written into Engine DJ m.db when you click Authorize & Fix.'
+                )}
+              >
+                Fix
+              </div>
+              <div className="text-center">#</div>
+              <div>Track / Artist</div>
+              <div className="text-center">Source</div>
+              <div className="text-right pr-2">BPM (Now→Fix)</div>
+              <div className="text-right pr-2">Phase</div>
+              <div>Detected Issues</div>
+              <div className="text-center">Cues</div>
+            </div>
+          )}
 
           <div ref={auditListRef} className="flex-1 overflow-y-auto">
-            {results.length === 0 ? (
+            {!lib ? (
               <div className="h-full flex flex-col items-center justify-center p-6 text-center text-[#5c687d] dark:text-slate-400 gap-2">
                 <Wrench size={24} className="text-[#0891b2] dark:text-cyan-400" />
                 <div className="text-[14px] font-semibold text-[#141b26] dark:text-slate-100">
                   Non-Destructive Beatgrid &amp; Waveform Audit
                 </div>
                 <p className="text-[12.5px] max-w-[500px]">
-                  Choose any playlist on the left and click <strong>Check Selected Playlist</strong>. Nothing in Engine DJ is altered until you inspect the detected issues and authorize the corrections.
+                  Load your Engine DJ database first, then tick the tracks you want to attach audio files to, unlock, scan, or repair.
                 </p>
               </div>
+            ) : results.length === 0 ? (
+              filteredPreScanTracks.length === 0 ? (
+                <div className="p-8 text-center text-[13px] text-[#64748b] dark:text-slate-400">
+                  {targetTracks.length === 0
+                    ? 'This playlist has no tracks yet.'
+                    : 'No tracks match your filter.'}
+                </div>
+              ) : (
+                <div
+                  className="relative w-full"
+                  style={{ height: `${auditVirtualizer.getTotalSize()}px` }}
+                >
+                  {auditVirtualizer.getVirtualItems().map((vRow) => {
+                    const t = filteredPreScanTracks[vRow.index];
+                    if (!t) return null;
+                    const isPicked = checkedIds.has(t.id);
+                    const isRowSelected = preScanInspector?.track.id === t.id;
+                    const isRowPlaying = playingTrackId === t.id;
+                    const hasAudio = trackReadyMap.get(t.id) ?? false;
+                    const pd = lib.performanceData(t.id);
+                    const hasBeat = Boolean(pd?.beatData && pd.beatData.length > 0);
+                    const hasWave = Boolean(
+                      pd?.overviewWaveFormData && pd.overviewWaveFormData.length > 0
+                    );
+                    const cueCnt = pd?.quickCues
+                      ? (() => {
+                          try {
+                            return decodeQuickCues(pd.quickCues).cues.filter(
+                              (c) => c.pos !== undefined && c.pos >= 0
+                            ).length;
+                          } catch {
+                            return 0;
+                          }
+                        })()
+                      : 0;
+
+                    return (
+                      <div
+                        key={t.id}
+                        onClick={() => setPreScanTrackId(t.id)}
+                        style={{
+                          position: 'absolute',
+                          top: 0,
+                          left: 0,
+                          width: '100%',
+                          height: `${vRow.size}px`,
+                          transform: `translateY(${vRow.start}px)`,
+                        }}
+                        className={`grid grid-cols-[38px_36px_1.4fr_110px_86px_1.1fr_80px] items-center px-2.5 text-[12px] cursor-pointer transition-colors border-b border-[#e2e8f0] dark:border-slate-700/80 ${
+                          isRowSelected
+                            ? 'bg-[#e0f2fe] dark:bg-cyan-950/60 text-[#0c2432] dark:text-cyan-100'
+                            : isPicked
+                            ? 'bg-[#f0f9ff] dark:bg-cyan-950/25 text-[#141b26] dark:text-slate-100'
+                            : 'hover:bg-[#f8fafc] dark:hover:bg-slate-800/60 text-[#141b26] dark:text-slate-200'
+                        }`}
+                      >
+                        <div
+                          className="flex justify-center"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleCheckedTrack(t.id, e.shiftKey);
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isPicked}
+                            onChange={() => {}}
+                            {...infoTip(
+                              'Pick Track',
+                              'Tick tracks to attach audio files, unlock locked beatgrids, or scan only your chosen tracks (Shift+Click selects a range).'
+                            )}
+                            className="accent-[#0891b2] cursor-pointer"
+                          />
+                        </div>
+
+                        <div className="text-center font-mono-num text-[#64748b] dark:text-slate-400">
+                          {vRow.index + 1}
+                        </div>
+
+                        <div className="min-w-0 pr-2 flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onPlayTrack(t);
+                            }}
+                            {...infoTip('Audition Track', 'Play or pause track preview.')}
+                            className={`w-5 h-5 rounded flex items-center justify-center shrink-0 border cursor-pointer ${
+                              isRowPlaying
+                                ? 'bg-[#0891b2] border-[#0891b2] text-white'
+                                : 'bg-[#f8fafc] dark:bg-slate-800 border-[#cbd5e1] dark:border-slate-600 text-[#4b586e] dark:text-slate-300 hover:text-[#0891b2]'
+                            }`}
+                          >
+                            <Play size={10} />
+                          </button>
+                          <div className="min-w-0">
+                            <div className="truncate font-semibold">
+                              {t.title || t.filename || `Track #${t.id}`}
+                            </div>
+                            <div className="truncate text-[10.5px] text-[#64748b] dark:text-slate-400">
+                              {t.artist || t.filename || t.path}
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Source + Attach file shortcut */}
+                        <div className="flex items-center justify-center gap-1">
+                          <span
+                            className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-medium border ${
+                              hasAudio
+                                ? 'bg-[#ecfdf5] dark:bg-emerald-950/50 border-[#a7f3d0] dark:border-emerald-800 text-[#065f46] dark:text-emerald-300'
+                                : 'bg-[#fffbeb] dark:bg-amber-950/50 border-[#fde68a] dark:border-amber-800 text-[#92400e] dark:text-amber-300'
+                            }`}
+                          >
+                            {hasAudio ? 'Audio' : 'DB Only'}
+                          </span>
+                          {onBindAudioFiles && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleOpenAttachFiles([t.id]);
+                              }}
+                              {...infoTip(
+                                'Attach Audio File to Track',
+                                `Choose an audio file on disk to bind directly to "${t.title || t.filename}".`
+                              )}
+                              className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[#ffffff] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/70 border border-[#cbd5e1] dark:border-slate-600 text-[#0c4a6e] dark:text-cyan-300 cursor-pointer"
+                            >
+                              {hasAudio ? 'Swap' : '+ File'}
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="text-right pr-2 font-mono-num text-[11.5px]">
+                          {t.bpmAnalyzed > 0 ? t.bpmAnalyzed.toFixed(1) : '—'}
+                        </div>
+
+                        <div className="min-w-0 pr-2 flex flex-wrap gap-1 items-center">
+                          {t.isBeatGridLocked && (
+                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium bg-[#fffbeb] dark:bg-amber-950/60 border border-[#fde68a] dark:border-amber-800 text-[#92400e] dark:text-amber-300">
+                              <Lock size={9} />
+                              Locked
+                            </span>
+                          )}
+                          {!hasBeat && (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[#fef2f2] dark:bg-red-950/60 border border-[#fca5a5] dark:border-red-800 text-[#991b1b] dark:text-red-300">
+                              No Beatgrid
+                            </span>
+                          )}
+                          {!hasWave && (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[#fef2f2] dark:bg-red-950/60 border border-[#fca5a5] dark:border-red-800 text-[#991b1b] dark:text-red-300">
+                              No Waveform
+                            </span>
+                          )}
+                          {hasBeat && hasWave && !t.isBeatGridLocked && (
+                            <span className="text-[11px] text-[#4b586e] dark:text-slate-400">
+                              Ready to audit
+                            </span>
+                          )}
+                          {t.isBeatGridLocked && onUnlockTrackGrid && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void onUnlockTrackGrid(t.id);
+                              }}
+                              {...infoTip(
+                                'Unlock Beatgrid',
+                                'Removes Engine DJ beatgrid lock for this track.'
+                              )}
+                              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium bg-[#ffffff] dark:bg-slate-800 hover:bg-[#e0f2fe] border border-[#cbd5e1] dark:border-slate-600 text-[#0c4a6e] dark:text-cyan-300 cursor-pointer"
+                            >
+                              <Unlock size={9} />
+                              Unlock
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="text-center font-mono-num text-[11px] text-[#64748b] dark:text-slate-400">
+                          {cueCnt > 0 ? `${cueCnt} cues` : '—'}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )
             ) : filteredResults.length === 0 ? (
               <div className="p-8 text-center text-[13px] text-[#059669] dark:text-emerald-400 font-medium flex items-center justify-center gap-2">
                 <CheckCircle2 size={16} />
@@ -690,8 +1561,10 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                 {auditVirtualizer.getVirtualItems().map((vRow) => {
                   const r = filteredResults[vRow.index];
                   if (!r) return null;
+                  const isPicked = checkedIds.has(r.trackId);
                   const isSelected = inspectedResult?.trackId === r.trackId;
                   const isRowPlaying = playingTrackId === r.trackId;
+                  const hasLiveAudio = r.checkedWithAudio || (trackReadyMap.get(r.trackId) ?? false);
                   return (
                     <div
                       key={r.trackId}
@@ -707,15 +1580,37 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                         height: `${vRow.size}px`,
                         transform: `translateY(${vRow.start}px)`,
                       }}
-                      className={`grid grid-cols-[44px_34px_1.2fr_76px_118px_72px_1.5fr_92px] items-center px-2.5 text-[12px] cursor-pointer transition-colors border-b border-[#e2e8f0] dark:border-slate-700/80 ${
+                      className={`grid grid-cols-[38px_42px_32px_1.2fr_102px_112px_68px_1.4fr_84px] items-center px-2.5 text-[12px] cursor-pointer transition-colors border-b border-[#e2e8f0] dark:border-slate-700/80 ${
                         isSelected
                           ? 'bg-[#e0f2fe] dark:bg-cyan-950/60 text-[#0c2432] dark:text-cyan-100'
+                          : isPicked
+                          ? 'bg-[#f0f9ff] dark:bg-cyan-950/25 text-[#141b26] dark:text-slate-100'
                           : r.status === 'needs_fix'
                           ? 'bg-[#fffcfc] dark:bg-red-950/15 hover:bg-[#fef2f2]/60 dark:hover:bg-red-950/30 text-[#141b26] dark:text-slate-100'
                           : 'hover:bg-[#f8fafc] dark:hover:bg-slate-800/60 text-[#141b26] dark:text-slate-200'
                       }`}
                     >
-                      {/* Auth checkbox */}
+                      {/* Pick track checkbox (for files, re-checks, unlocking, batch toggling) */}
+                      <div
+                        className="flex justify-center"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleCheckedTrack(r.trackId, e.shiftKey);
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={isPicked}
+                          onChange={() => {}}
+                          {...infoTip(
+                            'Pick Track',
+                            'Select this track to attach audio files, re-check, unlock beatgrid, or toggle fix authorization (Shift+Click selects a range).'
+                          )}
+                          className="accent-[#0891b2] cursor-pointer"
+                        />
+                      </div>
+
+                      {/* Fix Auth checkbox */}
                       <div
                         className="flex justify-center"
                         onClick={(e) => {
@@ -728,7 +1623,10 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                             type="checkbox"
                             checked={r.authorize}
                             onChange={() => {}}
-                            title="Authorize fixing this track in m.db"
+                            {...infoTip(
+                              'Authorize Fix',
+                              'Tick to authorize writing this track\'s repaired beatgrid and waveform to Engine DJ m.db.'
+                            )}
                             className="accent-[#059669] cursor-pointer"
                           />
                         ) : r.isBeatGridLocked ? (
@@ -758,10 +1656,10 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            const tr = rows.find((item) => item.id === r.trackId);
+                            const tr = rowsById.get(r.trackId);
                             if (tr) onPlayTrack(tr);
                           }}
-                          title="Audition track"
+                          {...infoTip('Audition Track', 'Play or pause track preview.')}
                           className={`w-5 h-5 rounded flex items-center justify-center shrink-0 border cursor-pointer ${
                             isRowPlaying
                               ? 'bg-[#0891b2] border-[#0891b2] text-white'
@@ -780,17 +1678,33 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                         </div>
                       </div>
 
-                      {/* Audio verified / DB only */}
-                      <div className="text-center">
+                      {/* Audio verified / DB only + File button */}
+                      <div className="flex items-center justify-center gap-1">
                         <span
                           className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-medium border ${
-                            r.checkedWithAudio
+                            hasLiveAudio
                               ? 'bg-[#ecfdf5] dark:bg-emerald-950/50 border-[#a7f3d0] dark:border-emerald-800 text-[#065f46] dark:text-emerald-300'
                               : 'bg-[#fffbeb] dark:bg-amber-950/50 border-[#fde68a] dark:border-amber-800 text-[#92400e] dark:text-amber-300'
                           }`}
                         >
-                          {r.checkedWithAudio ? 'Audio' : 'DB Only'}
+                          {r.checkedWithAudio ? 'Audio' : hasLiveAudio ? 'Linked' : 'DB Only'}
                         </span>
+                        {onBindAudioFiles && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleOpenAttachFiles([r.trackId]);
+                            }}
+                            {...infoTip(
+                              'Attach Audio File',
+                              `Bind a local audio file directly to "${r.title}" and re-verify its beatgrid and waveform.`
+                            )}
+                            className="px-1 py-0.5 rounded text-[9.5px] font-medium bg-[#ffffff] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/70 border border-[#cbd5e1] dark:border-slate-600 text-[#0c4a6e] dark:text-cyan-300 cursor-pointer"
+                          >
+                            {hasLiveAudio ? 'File' : '+ File'}
+                          </button>
+                        )}
                       </div>
 
                       {/* BPM Now -> Fix */}
@@ -834,7 +1748,7 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                           r.issues.map((iss, idx) => (
                             <span
                               key={idx}
-                              title={iss.detail}
+                              {...infoTip(iss.label, iss.detail)}
                               className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-medium border ${
                                 iss.severity === 'error'
                                   ? 'bg-[#fef2f2] dark:bg-red-950/60 border-[#fca5a5] dark:border-red-800 text-[#991b1b] dark:text-red-300'
@@ -853,9 +1767,15 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              void onUnlockTrackGrid(r.trackId);
+                              void (async () => {
+                                await onUnlockTrackGrid(r.trackId);
+                                await handleStartScan([r.trackId]);
+                              })();
                             }}
-                            title="Unlock beatgrid in m.db so you can re-scan and repair it"
+                            {...infoTip(
+                              'Unlock Beatgrid',
+                              'Unlocks this track\'s beatgrid in Engine DJ m.db and re-scans it immediately.'
+                            )}
                             className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium bg-[#ffffff] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#0c4a6e] dark:text-cyan-300 cursor-pointer"
                           >
                             <Unlock size={9} />
@@ -875,7 +1795,10 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                         {r.proposedQuickCuesBlob ? (
                           <label
                             className="inline-flex items-center gap-1 text-[10.5px] text-[#0c4a6e] dark:text-cyan-300 cursor-pointer"
-                            title={`Snap ${r.cueCount} existing cues onto fixed beatgrid`}
+                            {...infoTip(
+                              'Snap Existing Hot Cues',
+                              `Re-aligns ${r.cueCount} stored hot cue(s) onto the repaired beatgrid bars when applied.`
+                            )}
                           >
                             <input
                               type="checkbox"
@@ -902,7 +1825,7 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
         </div>
 
         {/* Bottom Before / Proposed Waveform & Beatgrid Visual Inspector */}
-        {inspectedResult && (
+        {inspectedResult ? (
           <div className="bg-[#ffffff] dark:bg-[#161f2e] border border-[#d6deea] dark:border-slate-700 rounded-md p-2.5 shrink-0 shadow-2xs space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
               <div className="flex items-center gap-2 min-w-0">
@@ -928,7 +1851,11 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                   <button
                     type="button"
                     onClick={() => setCompareMode('before')}
-                    className={`px-2.5 py-0.5 cursor-pointer ${
+                    {...infoTip(
+                      'Before (Current m.db)',
+                      'Shows the existing Engine DJ beatgrid bars, Beat 1 origin, and stored overview waveform before applying any repairs.'
+                    )}
+                    className={`px-2.5 py-0.5 cursor-pointer whitespace-nowrap ${
                       compareMode === 'before'
                         ? 'bg-[#334155] text-white font-semibold'
                         : 'bg-[#f8fafc] dark:bg-slate-800 text-[#4b586e] dark:text-slate-300 hover:bg-[#eef2f7] dark:hover:bg-slate-700'
@@ -939,7 +1866,11 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                   <button
                     type="button"
                     onClick={() => setCompareMode('proposed')}
-                    className={`px-2.5 py-0.5 border-l border-[#cbd5e1] dark:border-slate-600 cursor-pointer ${
+                    {...infoTip(
+                      'After (Proposed Fix)',
+                      'Previews the re-aligned kick-locked beatgrid, repaired overview waveform, and snapped hot cues before writing.'
+                    )}
+                    className={`px-2.5 py-0.5 border-l border-[#cbd5e1] dark:border-slate-600 cursor-pointer whitespace-nowrap ${
                       compareMode === 'proposed'
                         ? 'bg-[#059669] text-white font-semibold'
                         : 'bg-[#f8fafc] dark:bg-slate-800 text-[#4b586e] dark:text-slate-300 hover:bg-[#eef2f7] dark:hover:bg-slate-700'
@@ -1007,18 +1938,60 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                   ? 'No overview waveform stored in m.db — switch to After (Proposed Fix) to preview rebuilt audio waveform'
                   : inspectedResult.checkedWithAudio
                   ? 'Beatgrid bar lines overlaid on audio waveform — click anywhere to audition'
-                  : 'Attach audio folder to verify kick transients & rebuild waveforms'
+                  : 'Use Attach Audio Files or Attach Folder above to link audio for kick & waveform verification'
               }
               onSeek={(secs) => {
-                const tr = rows.find((item) => item.id === inspectedResult.trackId);
+                const tr = rowsById.get(inspectedResult.trackId);
                 if (tr) onPlayTrack(tr, secs);
               }}
               onCueClick={(secs) => {
-                const tr = rows.find((item) => item.id === inspectedResult.trackId);
+                const tr = rowsById.get(inspectedResult.trackId);
                 if (tr) onPlayTrack(tr, secs);
               }}
             />
           </div>
+        ) : (
+          preScanInspector && (
+            <div className="bg-[#ffffff] dark:bg-[#161f2e] border border-[#d6deea] dark:border-slate-700 rounded-md p-2.5 shrink-0 shadow-2xs space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="font-bold text-[#141b26] dark:text-slate-100 truncate">
+                    {preScanInspector.track.title || preScanInspector.track.filename}
+                  </span>
+                  <span className="text-[11px] font-mono-num text-[#4b586e] dark:text-slate-400">
+                    m.db: Beat 1 @ {preScanInspector.originMs}ms ·{' '}
+                    {preScanInspector.bpm.toFixed(2)} BPM ·{' '}
+                    {fmtTime(preScanInspector.total * 1000)}
+                  </span>
+                </div>
+                <span className="text-[11px] text-[#64748b] dark:text-slate-400">
+                  Tick checkboxes above to pick tracks for audio files or audit
+                </span>
+              </div>
+              <CueCanvas
+                cues={preScanInspector.cues}
+                total={preScanInspector.total}
+                bars={preScanInspector.bars}
+                beat={preScanInspector.beat}
+                bands={preScanInspector.bands}
+                fluidInfo={preScanInspector.info}
+                waveformTheme={cfg?.waveform_theme}
+                showCueBars={cfg?.show_cue_bars}
+                gridLocked={Boolean(preScanInspector.track.isBeatGridLocked)}
+                bgClass="bg-[#f8fafc] dark:bg-[#0d1522]"
+                playheadSec={
+                  playingTrackId === preScanInspector.track.id ? playPosMs / 1000 : null
+                }
+                message={
+                  preScanInspector.hasAudio
+                    ? 'Audio attached — click Check Selected Playlist or Check Checked Tracks to verify beatgrid & waveform'
+                    : 'Current Engine DJ m.db waveform & grid preview — click + File or Attach Audio Files to verify against audio'
+                }
+                onSeek={(secs) => onPlayTrack(preScanInspector.track, secs)}
+                onCueClick={(secs) => onPlayTrack(preScanInspector.track, secs)}
+              />
+            </div>
+          )
         )}
       </div>
     </div>

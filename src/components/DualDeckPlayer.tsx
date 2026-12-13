@@ -37,10 +37,13 @@ import {
   keyName,
   trackCuePreview,
 } from '../core/planRunner';
+import { infoTip } from './InfoTooltip';
+import { WorkspaceProgressBar } from './WorkspaceProgressBar';
 
 interface DeckRuntime {
   track: TrackRow | null;
   playing: boolean;
+  loading: boolean;
   posMs: number;
   lenMs: number;
   error: string;
@@ -64,6 +67,7 @@ interface DualDeckPlayerProps {
 const EMPTY_RUNTIME: DeckRuntime = {
   track: null,
   playing: false,
+  loading: false,
   posMs: 0,
   lenMs: 0,
   error: '',
@@ -333,6 +337,7 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
         ...prev,
         track,
         playing: false,
+        loading: true,
         posMs: 0,
         lenMs: estLenMs,
         error: '',
@@ -342,6 +347,7 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
       if (!src) {
         setter((prev) => ({
           ...prev,
+          loading: false,
           error: 'Audio not attached',
         }));
         return;
@@ -360,6 +366,8 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
           }
         });
       }
+
+      setter((prev) => ({ ...prev, loading: false }));
 
       applyPitchLock(el, keyLock);
 
@@ -706,7 +714,10 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
             <button
               type="button"
               onClick={() => setMasterSlot(slot)}
-              title={`Click to set Deck ${slot} as Tempo Master`}
+              {...infoTip(
+                `Deck ${slot} Master / Sync Role`,
+                `Click to designate Deck ${slot} as the Tempo Master. The opposite deck matches its BPM and aligns bar phase when Auto Beatmatch is active.`
+              )}
               className={`px-1.5 py-0.5 rounded border text-[10.5px] font-bold font-mono-num shrink-0 cursor-pointer whitespace-nowrap transition-colors ${badgeCls}`}
             >
               DECK {slot} {isMaster ? '· MASTER' : isSyncedFollower ? '· SYNC' : ''}
@@ -757,7 +768,7 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
             {/* 4-Beat Bar Phase LED Strip */}
             <div
               className="flex items-center gap-0.5"
-              title={`Bar beat counter (Beat ${barBeat} of 4)`}
+              {...infoTip('Bar Phase LEDs', `Beat ${barBeat} of 4 in the current musical bar.`)}
             >
               {[1, 2, 3, 4].map((b) => {
                 const active = Boolean(rt.track) && barBeat === b;
@@ -783,7 +794,7 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
               type="button"
               disabled={!selectedTrack}
               onClick={onLoadSelected}
-              title="Load currently selected track into this deck"
+              {...infoTip(`Load Selected Track -> Deck ${slot}`, 'Loads the highlighted playlist/library track into this deck.')}
               className="px-2 py-0.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[11px] font-medium text-[#141b26] dark:text-slate-100 disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
             >
               Load Selected
@@ -799,7 +810,10 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
             onClick={() => void toggleDeckPlay(slot)}
             className="w-7 h-6 rounded flex items-center justify-center text-white cursor-pointer disabled:opacity-40 shrink-0"
             style={{ backgroundColor: accentHex }}
-            title={rt.playing ? `Pause Deck ${slot}` : `Play Deck ${slot}`}
+            {...infoTip(
+              rt.playing ? `Pause Deck ${slot}` : `Play Deck ${slot}`,
+              'Starts or pauses playback; follower deck automatically quantizes phase when Auto Beatmatch is ON.'
+            )}
           >
             {rt.playing ? <Pause size={12} /> : <Play size={12} />}
           </button>
@@ -808,7 +822,7 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
             disabled={!rt.track}
             onClick={() => stopDeck(slot)}
             className="w-6 h-6 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 flex items-center justify-center cursor-pointer disabled:opacity-40 shrink-0"
-            title={`Stop Deck ${slot}`}
+            {...infoTip(`Stop Deck ${slot}`, `Stops Deck ${slot} playback and returns to start.`)}
           >
             <Square size={10} />
           </button>
@@ -817,7 +831,7 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
             disabled={!rt.track}
             onClick={() => nudgeDeck(slot, -15)}
             className="w-5 h-6 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#4b586e] dark:text-slate-300 flex items-center justify-center cursor-pointer disabled:opacity-40 shrink-0"
-            title="Jog nudge backward (-15ms)"
+            {...infoTip('Jog Nudge -15ms', 'Pulls this deck phase 15ms backward by ear.')}
           >
             <ChevronLeft size={11} />
           </button>
@@ -826,7 +840,7 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
             disabled={!rt.track}
             onClick={() => nudgeDeck(slot, 15)}
             className="w-5 h-6 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#4b586e] dark:text-slate-300 flex items-center justify-center cursor-pointer disabled:opacity-40 shrink-0"
-            title="Jog nudge forward (+15ms)"
+            {...infoTip('Jog Nudge +15ms', 'Pushes this deck phase 15ms forward by ear.')}
           >
             <ChevronRight size={11} />
           </button>
@@ -851,6 +865,16 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
         </div>
 
         {/* Hot Cue Jump Strip */}
+        {rt.loading && (
+          <WorkspaceProgressBar
+            compact
+            tone={isA ? 'cyan' : 'emerald'}
+            label={`Loading Deck ${slot}`}
+            done={1}
+            total={2}
+            detail={rt.track?.title || 'Decoding audio...'}
+          />
+        )}
         <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
           {rt.error ? (
             <span className="text-[11px] text-[#dc2626] dark:text-red-400">{rt.error}</span>
@@ -870,9 +894,10 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
                     setActiveCueDeck(slot);
                     void jumpDeckCue(slot, secs, label || `Cue ${idx + 1}`);
                   }}
-                  title={`Key ${idx + 1}: Jump Deck ${slot} to "${label || `Cue ${idx + 1}`}" (${fmtTime(secs * 1000)})${
-                    isSyncedFollower ? ' — auto-quantized to Master beat' : ''
-                  }`}
+                  {...infoTip(
+                    `Deck ${slot} · Cue ${idx + 1}: ${label || `Cue ${idx + 1}`}`,
+                    `Jumps Deck ${slot} to ${fmtTime(secs * 1000)}${isSyncedFollower ? ' — auto-quantized to Master deck beat phase' : ''}.`
+                  )}
                   className={`px-1.5 py-0.5 rounded border text-[10.5px] font-medium text-[#141b26] dark:text-slate-100 flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
                     isCueHit
                       ? 'bg-[#e0f2fe] dark:bg-cyan-950/70 border-[#0891b2] ring-1 ring-[#0891b2]'
@@ -908,7 +933,10 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
           <button
             type="button"
             onClick={() => setAutoBeatmatch((v) => !v)}
-            title="Automatically match follower deck BPM and lock beatgrid phase to Master"
+            {...infoTip(
+              'Auto Beatmatch',
+              'Automatically adjusts the follower deck speed to match the Tempo Master BPM and locks bar phase alignment when playing or triggering cues.'
+            )}
             className={`px-2 py-0.5 rounded border text-[11px] font-semibold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
               autoBeatmatch
                 ? 'bg-[#d1fae5] dark:bg-emerald-950/70 border-[#34d399] dark:border-emerald-700 text-[#065f46] dark:text-emerald-300'
@@ -921,7 +949,10 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
           <button
             type="button"
             onClick={() => setKeyLock((v) => !v)}
-            title="Preserve original musical key when tempo-shifting follower deck"
+            {...infoTip(
+              'Key Lock (Master Tempo)',
+              'Preserves the original musical pitch and Camelot key even while tempo-shifting a track up or down to match the other deck.'
+            )}
             className={`px-2 py-0.5 rounded border text-[11px] font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
               keyLock
                 ? 'bg-[#e0f2fe] dark:bg-cyan-950/70 border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-200'
@@ -943,7 +974,7 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
                 }}
                 onDragLeave={() => setDragOverSlot(null)}
                 onDrop={(e) => handleDropOnDeck(e, 'A')}
-                title="Drop any track here to load Deck A"
+                {...infoTip('Deck A Mini Transport', 'Click to play/pause Deck A or drop any track here to load Deck A.')}
                 className={`px-1.5 py-0.5 rounded bg-[#e0f2fe] dark:bg-cyan-950/70 border text-[#0c4a6e] dark:text-cyan-200 font-semibold flex items-center gap-1 disabled:opacity-45 cursor-pointer whitespace-nowrap shrink-0 ${
                   dragOverSlot === 'A' ? 'border-[#0891b2] ring-2 ring-[#0891b2]' : 'border-[#7dd3fc] dark:border-cyan-700'
                 }`}
@@ -974,7 +1005,7 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
                 }}
                 onDragLeave={() => setDragOverSlot(null)}
                 onDrop={(e) => handleDropOnDeck(e, 'B')}
-                title="Drop any track here to load Deck B"
+                {...infoTip('Deck B Mini Transport', 'Click to play/pause Deck B or drop any track here to load Deck B.')}
                 className={`px-1.5 py-0.5 rounded bg-[#d1fae5] dark:bg-emerald-950/70 border text-[#065f46] dark:text-emerald-200 font-semibold flex items-center gap-1 disabled:opacity-45 cursor-pointer whitespace-nowrap shrink-0 ${
                   dragOverSlot === 'B' ? 'border-[#059669] ring-2 ring-[#059669]' : 'border-[#6ee7b7] dark:border-emerald-700'
                 }`}
@@ -990,7 +1021,10 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
           <button
             type="button"
             onClick={() => setActiveCueDeck((d) => (d === 'A' ? 'B' : 'A'))}
-            title="Switch which deck responds to keyboard numbers 1-8"
+            {...infoTip(
+              'Keyboard Cue Pad Target',
+              'Choose whether pressing number keys 1–8 triggers Hot Cues on Deck A or Deck B.'
+            )}
             className={`px-2 py-0.5 rounded border text-[11px] font-mono-num font-semibold cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
               activeCueDeck === 'A'
                 ? 'bg-[#e0f2fe] dark:bg-cyan-950/70 border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-200'
@@ -1010,11 +1044,12 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
           <button
             type="button"
             onClick={() => setCollapsed((v) => !v)}
-            title={
+            {...infoTip(
+              collapsed ? 'Expand Dual Decks' : 'Collapse Dual Decks',
               collapsed
-                ? 'Expand full Dual Decks & Beatmatch mixer'
-                : 'Collapse Dual Decks into compact strip so track lists have more height'
-            }
+                ? 'Restores full Deck A/B waveforms, jog nudges, crossfader, and hot cue pads.'
+                : 'Shrinks Dual Decks into a slim transport strip so track lists have more vertical room.'
+            )}
             className="px-2 py-0.5 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
           >
             {collapsed ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
@@ -1023,6 +1058,10 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
           <button
             type="button"
             onClick={onClose}
+            {...infoTip(
+              'Return to Single Deck',
+              'Closes Dual Deck A/B mode and switches back to the single-deck preview transport bar.'
+            )}
             className="px-2 py-0.5 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#4b586e] dark:text-slate-300 hover:text-[#141b26] dark:hover:text-slate-100 flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
           >
             <X size={12} />
@@ -1047,7 +1086,7 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
             <button
               type="button"
               onClick={() => setMasterSlot((m) => (m === 'A' ? 'B' : 'A'))}
-              title="Switch Tempo Master between Deck A and Deck B"
+              {...infoTip('Tempo Master Switch', 'Switches Tempo Master clock between Deck A and Deck B for Auto Beatmatch.')}
               className="text-[10px] font-mono-num text-[#0891b2] dark:text-cyan-400 hover:underline cursor-pointer whitespace-nowrap"
             >
               Master {masterSlot}
@@ -1062,7 +1101,7 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
             onDoubleClick={() => setCrossfader(50)}
             onChange={(e) => setCrossfader(Number(e.target.value))}
             aria-label="Deck A to Deck B crossfader"
-            title="Drag to blend Deck A and Deck B (double-click for 50/50 center)"
+            {...infoTip('Dual Deck Crossfader', 'Blends audio output between Deck A and Deck B (double-click slider to reset to 50/50 center).')}
             className="rcg-crossfader w-full"
           />
 
@@ -1094,7 +1133,10 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
             type="button"
             disabled={!bothLoaded}
             onClick={() => alignFollowerPhase('bar', false)}
-            title="Snap Follower deck beatgrid bar phase onto Master deck"
+            {...infoTip(
+              'Sync Beat Phase',
+              'Immediately aligns the follower deck bar and beat position to the Tempo Master downbeat.'
+            )}
             className={`w-full py-1 px-2 rounded border text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40 whitespace-nowrap transition-colors ${
               bothLoaded && livePhase.locked
                 ? 'bg-[#059669] border-[#047857] text-white'

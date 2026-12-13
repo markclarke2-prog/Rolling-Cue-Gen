@@ -1399,7 +1399,10 @@ export class EngineLibrary {
     return removedCount;
   }
 
-  deleteTracks(trackIds: number[]): { deleted: number; backup: string | null } {
+  deleteTracks(
+    trackIds: number[],
+    opts?: { skipBackup?: boolean }
+  ): { deleted: number; backup: string | null } {
     const ids = Array.from(
       new Set(
         trackIds
@@ -1408,7 +1411,7 @@ export class EngineLibrary {
       )
     );
     if (!ids.length) return { deleted: 0, backup: null };
-    const bak = this.backup();
+    const bak = opts?.skipBackup ? null : this.backup();
     this.db.run('BEGIN');
     try {
       const deleted = this.deleteTracksInTx(ids);
@@ -1934,11 +1937,12 @@ export class EngineLibrary {
    * Dynamically writes only columns supported by this m.db schema.
    */
   updateTracksMetadata(
-    updates: Map<number, Partial<TrackRow>>
+    updates: Map<number, Partial<TrackRow>>,
+    opts?: { skipBackup?: boolean }
   ): { updated: number; backup: string | null } {
     if (updates.size === 0) return { updated: 0, backup: null };
     const tCols = this.tableColumns('Track');
-    const bak = this.backup();
+    const bak = opts?.skipBackup ? null : this.backup();
     const nowSec = Math.floor(Date.now() / 1000);
     let updated = 0;
 
@@ -2018,12 +2022,13 @@ export class EngineLibrary {
    */
   shiftTracksCuesAndGrid(
     trackIds: number[],
-    offsetSec: number
+    offsetSec: number,
+    opts?: { skipBackup?: boolean }
   ): { updated: number; backup: string | null } {
     if (!trackIds.length || !Number.isFinite(offsetSec) || offsetSec === 0) {
       return { updated: 0, backup: null };
     }
-    const bak = this.backup();
+    const bak = opts?.skipBackup ? null : this.backup();
     let updated = 0;
 
     this.db.run('BEGIN');

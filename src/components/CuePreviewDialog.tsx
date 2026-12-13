@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
+import { Play, Square } from 'lucide-react';
 import { argbHex } from '../core/autocue';
 import { inspectBeatgrid } from '../core/djayPro';
 import { getCuePadNumberFromKeyEvent } from '../core/keyboard';
 import { PreviewPlanItem, fmtTime } from '../core/planRunner';
 import { WaveformTheme } from '../core/settingsStore';
 import { CueCanvas } from './CueCanvas';
+import { infoTip } from './InfoTooltip';
 
 interface CuePreviewDialogProps {
   updates: Map<number, Uint8Array>;
@@ -114,8 +116,15 @@ export const CuePreviewDialog: React.FC<CuePreviewDialogProps> = ({
         <div className="flex-1 min-h-0 flex flex-col md:flex-row gap-4 px-5 py-3 overflow-hidden">
           {/* Left: Track checklist */}
           <div className="w-full md:w-[46%] md:min-w-[300px] max-h-[240px] md:max-h-none bg-[#ffffff] dark:bg-[#161f2e] border border-[#d6deea] dark:border-slate-700 rounded flex flex-col overflow-hidden">
-            <div className="grid grid-cols-[54px_1fr_155px] bg-[#eef2f7] dark:bg-[#1e293b] text-[#4b586e] dark:text-slate-300 text-[12px] font-semibold border-b border-[#d6deea] dark:border-slate-700 px-2 py-1.5 select-none">
-              <div className="text-center">Write</div>
+            <div className="grid grid-cols-[54px_1fr_155px] bg-[#eef2f7] dark:bg-[#1e293b] text-[#4b586e] dark:text-slate-300 text-[12px] font-semibold border-b border-[#d6deea] dark:border-slate-700 px-2 py-1.5 select-none items-center">
+              <button
+                type="button"
+                onClick={() => tickAll(ticked.size < ids.length)}
+                {...infoTip('Write Column', 'Click to toggle ticking or unticking all previewed tracks for writing to m.db.')}
+                className="text-center hover:text-[#0891b2] dark:hover:text-cyan-400 cursor-pointer"
+              >
+                Write
+              </button>
               <div>Track</div>
               <div>Analysed</div>
             </div>
@@ -248,17 +257,22 @@ export const CuePreviewDialog: React.FC<CuePreviewDialogProps> = ({
             <div className="flex items-center gap-2 pt-0.5">
               <button
                 type="button"
+                disabled={!currentPreview || !currentPreview.cues.length}
+                {...infoTip('Play Cue', 'Auditions the selected hot cue marker from its exact bar position.')}
                 onClick={() => handlePlayCue(selectedCueIdx)}
-                className="px-3.5 py-1.5 rounded bg-[#0891b2] hover:bg-[#0e7490] text-white text-[13px] font-semibold cursor-pointer whitespace-nowrap shrink-0"
+                className="px-3.5 py-1.5 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:opacity-45 text-white text-[13px] font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
               >
-                ▶ Play cue
+                <Play size={12} />
+                Play cue
               </button>
               <button
                 type="button"
+                {...infoTip('Stop Playback', 'Stops cue audition playback.')}
                 onClick={handleStop}
-                className="px-3 py-1.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 text-[13px] cursor-pointer whitespace-nowrap shrink-0"
+                className="px-3 py-1.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 text-[13px] flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
               >
-                ■ Stop
+                <Square size={11} />
+                Stop
               </button>
               <span className="text-[12px] text-[#4b586e] dark:text-slate-400 truncate ml-1">{playNote}</span>
             </div>
@@ -270,6 +284,7 @@ export const CuePreviewDialog: React.FC<CuePreviewDialogProps> = ({
           <div className="flex items-center gap-2">
             <button
               type="button"
+              {...infoTip('Tick All Tracks', 'Includes every analysed track in this write batch.')}
               onClick={() => tickAll(true)}
               className="px-3 py-1.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 text-[13px] cursor-pointer whitespace-nowrap shrink-0"
             >
@@ -277,6 +292,7 @@ export const CuePreviewDialog: React.FC<CuePreviewDialogProps> = ({
             </button>
             <button
               type="button"
+              {...infoTip('Untick All Tracks', 'Clears all track ticks so you can choose specific tracks manually.')}
               onClick={() => tickAll(false)}
               className="px-3 py-1.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 text-[13px] cursor-pointer whitespace-nowrap shrink-0"
             >
@@ -300,13 +316,15 @@ export const CuePreviewDialog: React.FC<CuePreviewDialogProps> = ({
             </button>
             <button
               type="button"
+              disabled={ticked.size === 0}
+              {...infoTip('Write Approved Cues', 'Creates an automatic m.db backup and writes hot cues for all ticked tracks.')}
               onClick={() => {
                 handleStop();
                 onApprove(ticked);
               }}
-              className="px-4 py-1.5 rounded bg-[#0891b2] hover:bg-[#0e7490] text-white text-[13px] font-semibold cursor-pointer whitespace-nowrap shrink-0"
+              className="px-4 py-1.5 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:bg-[#cbd5e1] disabled:text-[#64748b] dark:disabled:bg-slate-700 dark:disabled:text-slate-500 text-white text-[13px] font-semibold cursor-pointer whitespace-nowrap shrink-0"
             >
-              Write to Engine DJ
+              Write to Engine DJ ({ticked.size})
             </button>
           </div>
         </div>

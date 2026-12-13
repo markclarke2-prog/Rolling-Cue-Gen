@@ -149,10 +149,12 @@ import { CueCanvas } from './components/CueCanvas';
 import { BeatgridWaveformAuditWorkspace } from './components/BeatgridWaveformAuditWorkspace';
 import { CuePreviewDialog } from './components/CuePreviewDialog';
 import { DualDeckPlayer } from './components/DualDeckPlayer';
+import { InfoTooltipLayer, infoTip } from './components/InfoTooltip';
 import { DexiconWorkspace } from './components/LexiconWorkspace';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { PlaylistCreatorWorkspace } from './components/PlaylistCreatorWorkspace';
 import { AUDIO_TYPES, SettingsModal } from './components/SettingsModal';
+import { WorkspaceProgressBar } from './components/WorkspaceProgressBar';
 
 interface TrackViewState {
   cueCount?: number;
@@ -831,8 +833,14 @@ export default function App() {
     updates: Map<number, Uint8Array>;
     beatUpdates: Map<number, { beatData: Uint8Array; bpm?: number }>;
     writeCuesAndBeatgrids: boolean;
+    onProgress?: (done: number, total: number, detail: string) => void;
   }) => {
     if (!lib || !payload.orderedTrackIds.length) return;
+    const totalStages = 4;
+    const emitStage = async (done: number, detail: string) => {
+      payload.onProgress?.(done, totalStages, detail);
+      await new Promise((r) => setTimeout(r, 14));
+    };
     try {
       const effectiveMode: 'create' | 'mark_only' | 'overwrite' =
         payload.saveMode ||
@@ -840,6 +848,7 @@ export default function App() {
           ? 'overwrite'
           : 'create');
 
+      await emitStage(0, 'Updating Engine DJ playlist structure...');
       let targetPlId: number | null = currentList;
       let targetTitle: string = payload.title;
       let backup: string | null = null;
@@ -865,22 +874,32 @@ export default function App() {
 
       let markedCount = 0;
       if (effectiveMode === 'mark_only' || payload.markMixOrderInDb !== false) {
+        await emitStage(
+          1,
+          `Marking [Mix #01..#${String(payload.orderedTrackIds.length).padStart(2, '0')}] on ${payload.orderedTrackIds.length} track(s)...`
+        );
         const markRes = lib.markTrackMixOrder(payload.orderedTrackIds, targetTitle);
         markedCount = markRes.marked;
         if (!backup && markRes.backup) backup = markRes.backup;
+      } else {
+        await emitStage(1, 'Skipping mix order DB comments (disabled)...');
       }
 
       let cuesWritten = 0;
       let beatsWritten = 0;
       if (payload.writeCuesAndBeatgrids) {
+        await emitStage(2, 'Writing hot cues & Fluid Beatgrids to m.db...');
         if (payload.beatUpdates.size > 0) {
           beatsWritten = lib.writeBeatGrids(payload.beatUpdates);
         }
         if (payload.updates.size > 0) {
           cuesWritten = lib.writeQuickCues(payload.updates);
         }
+      } else {
+        await emitStage(2, 'Preserving existing hot cues & beatgrids...');
       }
 
+      await emitStage(3, 'Writing Engine DJ m.db to disk...');
       const diskRes = await persistDbChanges(backup, {
         quiet: true,
         downloadFallbackOnReadonly: true,
@@ -894,6 +913,7 @@ export default function App() {
         setTracksHeader(`${targetTitle}  -  ${ids.length} track(s)`);
         setCurrentList(targetPlId);
       }
+      await emitStage(4, 'Done');
 
       const cueSuffix =
         cuesWritten > 0 || beatsWritten > 0
@@ -1829,7 +1849,10 @@ export default function App() {
                   e.stopPropagation();
                   toggleFavoritePlaylist(p.id);
                 }}
-                title={isFav ? 'Unpin Favorite playlist' : 'Pin to Favorites'}
+                {...infoTip(
+                  isFav ? 'Unpin Favorite' : 'Pin to Favorites',
+                  'Pins or unpins this playlist in your top Favorites shelf.'
+                )}
                 className={`p-0.5 cursor-pointer transition-opacity ${
                   isFav
                     ? 'text-[#f59e0b] opacity-100'
@@ -1844,7 +1867,7 @@ export default function App() {
                   e.stopPropagation();
                   togglePlTick(p.id);
                 }}
-                title="Tick playlist for batch actions"
+                {...infoTip('Tick Playlist', 'Include or exclude this playlist for batch hot-cue generation or cleanup.')}
                 className={`w-6 text-center font-mono-num text-[11px] shrink-0 cursor-pointer ${
                   isTicked
                     ? 'text-[#0891b2] dark:text-cyan-400 font-bold'
@@ -2221,10 +2244,26 @@ export default function App() {
     opts?: { quiet?: boolean }
   ) => {
     if (!lib) return;
-    await persistDbChanges(backupFilename, {
-      quiet: opts?.quiet,
-      downloadFallbackOnReadonly: !opts?.quiet,
-    });
+    if (!opts?.quiet) {
+      setProgressState({
+        active: true,
+        label: 'Saving Database',
+        done: 1,
+        total: 2,
+        detail: 'Writing updated Engine DJ m.db to disk...',
+      });
+      await new Promise((r) => setTimeout(r, 12));
+    }
+    try {
+      await persistDbChanges(backupFilename, {
+        quiet: opts?.quiet,
+        downloadFallbackOnReadonly: !opts?.quiet,
+      });
+    } finally {
+      if (!opts?.quiet) {
+        setProgressState((p) => ({ ...p, active: false }));
+      }
+    }
   };
 
   const handleDownloadBackup = (idx: number) => {
@@ -2683,6 +2722,17 @@ export default function App() {
     }
   };
 
+  const handleUnlockTrackGrids = async (trackIds: number[]) => {
+    if (!lib || !trackIds.length) return;
+    const { updated, backup } = lib.setTrackBeatGridLocked(trackIds, false);
+    if (updated > 0) {
+      await persistDbChanges(backup, { quiet: true, downloadFallbackOnReadonly: true });
+      refreshLibraryState(lib, currentList);
+      setBandVersion((v) => v + 1);
+      setStatus(`Unlocked Engine DJ beatgrid on ${updated} track(s).`);
+    }
+  };
+
   const handleGenerateTickedPlaylists = async (explicitListIds?: number[]) => {
     if (busy) return;
     if (!lib) {
@@ -2717,6 +2767,17 @@ export default function App() {
         ? `playlist "${playlists.find((p) => p.id === targetListIds[0])?.title || `#${targetListIds[0]}`}"`
         : `${targetListIds.length} ticked playlists`;
     await runCuePipeline(targetTracks, { scopeLabel });
+  };
+
+  const handleGenerateForTrackIds = async (trackIds: number[]) => {
+    if (busy || !lib || !trackIds.length) return;
+    const pickedSet = new Set(trackIds);
+    const target = rows.filter((r) => pickedSet.has(r.id));
+    if (!target.length) return;
+    setSelectedTracks(pickedSet);
+    await runCuePipeline(target, {
+      scopeLabel: target.length === 1 ? (target[0].title || '1 track') : `${target.length} selected tracks`,
+    });
   };
 
   const handleGenerate = async () => {
@@ -2830,7 +2891,7 @@ export default function App() {
     setVisibleIds(new Set(newIds));
     setTracksHeader(`Added Tracks  -  ${newIds.length} track(s)`);
     setSelectedTracks(new Set(newIds));
-    await lib.saveToDisk(backup);
+    await persistDbChanges(backup, { quiet: true, downloadFallbackOnReadonly: false });
 
     const newTracks = allTracks.filter((t) => newIds.includes(t.id));
     const { written, skipped } = await runCuePipeline(newTracks);
@@ -2846,7 +2907,7 @@ export default function App() {
     showAlert(APP_NAME, lines.join('\n'));
   };
 
-  // Attach audio files to existing m.db tracks by filename
+  // Attach audio files to existing m.db tracks by filename or explicit checked track IDs
   const handleAttachAudio = (rawFiles: FileList | null) => {
     if (!rawFiles || !rawFiles.length) return;
     let count = 0;
@@ -2855,7 +2916,72 @@ export default function App() {
       audioByNameRef.current.set(f.name.toLowerCase(), { blob: f, url });
       count++;
     }
+    setBandVersion((v) => v + 1);
     setStatus(`Attached ${count} audio file(s) for Web Audio analysis and preview playback.`);
+  };
+
+  const handleBindAuditAudioFiles = (
+    rawFiles: File[],
+    targetTrackIds?: number[]
+  ): { filesLoaded: number; matchedTrackIds: number[] } => {
+    const audioExtRe = /\.(mp3|wav|flac|m4a|aac|ogg|aiff|aif|opus|alac|mp4|wma)$/i;
+    const audioFiles = rawFiles.filter(
+      (f) => audioExtRe.test(f.name) || f.type.startsWith('audio/')
+    );
+    if (!audioFiles.length) {
+      return { filesLoaded: 0, matchedTrackIds: [] };
+    }
+
+    const byName = new Map<string, { blob: Blob; url: string }>();
+    const byStem = new Map<string, { blob: Blob; url: string }>();
+    const stripExt = (n: string) => n.replace(/\.[^.]+$/, '').trim().toLowerCase();
+
+    for (const f of audioFiles) {
+      const url = URL.createObjectURL(f);
+      const entry = { blob: f, url };
+      const lower = f.name.toLowerCase();
+      audioByNameRef.current.set(lower, entry);
+      byName.set(lower, entry);
+      const stem = stripExt(f.name);
+      if (stem && !byStem.has(stem)) byStem.set(stem, entry);
+    }
+
+    const matchedIds: number[] = [];
+    const targetSet =
+      targetTrackIds && targetTrackIds.length > 0 ? new Set(targetTrackIds) : null;
+    const pool = targetSet ? rows.filter((r) => targetSet.has(r.id)) : rows;
+
+    if (targetTrackIds && targetTrackIds.length === 1 && audioFiles.length === 1) {
+      const f = audioFiles[0];
+      const entry = byName.get(f.name.toLowerCase()) || {
+        blob: f,
+        url: URL.createObjectURL(f),
+      };
+      audioMapRef.current.set(targetTrackIds[0], entry);
+      matchedIds.push(targetTrackIds[0]);
+    } else {
+      for (const tr of pool) {
+        const base = (tr.path || '').split(/[\\/]/).pop()?.toLowerCase() || '';
+        const fn = (tr.filename || '').toLowerCase();
+        const titleStem = (tr.title || '').trim().toLowerCase();
+        const hit =
+          (base && byName.get(base)) ||
+          (fn && byName.get(fn)) ||
+          (base && byStem.get(stripExt(base))) ||
+          (fn && byStem.get(stripExt(fn))) ||
+          (titleStem && byStem.get(titleStem));
+        if (hit) {
+          audioMapRef.current.set(tr.id, hit);
+          matchedIds.push(tr.id);
+        }
+      }
+    }
+
+    setBandVersion((v) => v + 1);
+    setStatus(
+      `Loaded ${audioFiles.length} audio file(s) · linked ${matchedIds.length} track(s) in Beatgrid & Waveform Audit.`
+    );
+    return { filesLoaded: audioFiles.length, matchedTrackIds: matchedIds };
   };
 
   // ------------------------------------------------------------- Delete Tracks / Playlists / Duplicates
@@ -2964,16 +3090,54 @@ export default function App() {
 
     stopAndClearAudioForIds(new Set(picks.map((p) => p.id)));
 
+    const totalDeleteSteps = deleteDisk ? 3 : 2;
     let diskReport = { trashedCount: 0, missingCount: 0, errors: [] as string[] };
-    if (deleteDisk) {
-      diskReport = await deleteAudioFilesForTracks(picks);
-    }
+    let deleted = 0;
+    let backup: string | null = null;
+    let diskRes: Awaited<ReturnType<typeof persistDbChanges>> = {
+      saved: false,
+      downloaded: false,
+      mode: 'memory',
+    };
+    try {
+      if (deleteDisk) {
+        setProgressState({
+          active: true,
+          label: 'Deleting Tracks',
+          done: 0,
+          total: totalDeleteSteps,
+          detail: `Moving ${picks.length} audio file(s) on disk...`,
+        });
+        await new Promise((r) => setTimeout(r, 12));
+        diskReport = await deleteAudioFilesForTracks(picks);
+      }
+      setProgressState({
+        active: true,
+        label: 'Deleting Tracks',
+        done: deleteDisk ? 1 : 0,
+        total: totalDeleteSteps,
+        detail: `Removing ${picks.length} track(s) from Engine DJ m.db...`,
+      });
+      await new Promise((r) => setTimeout(r, 12));
+      const delRes = lib.deleteTracks(picks.map((p) => p.id));
+      deleted = delRes.deleted;
+      backup = delRes.backup;
 
-    const { deleted, backup } = lib.deleteTracks(picks.map((p) => p.id));
-    const diskRes = await persistDbChanges(backup, {
-      quiet: true,
-      downloadFallbackOnReadonly: true,
-    });
+      setProgressState({
+        active: true,
+        label: 'Deleting Tracks',
+        done: totalDeleteSteps - 1,
+        total: totalDeleteSteps,
+        detail: 'Writing Engine DJ m.db to disk...',
+      });
+      await new Promise((r) => setTimeout(r, 12));
+      diskRes = await persistDbChanges(backup, {
+        quiet: true,
+        downloadFallbackOnReadonly: true,
+      });
+    } finally {
+      setProgressState((p) => ({ ...p, active: false }));
+    }
 
     setSelectedTracks(new Set());
     refreshLibraryState(lib, currentList);
@@ -3071,23 +3235,64 @@ export default function App() {
       }
     }
 
+    const totalSteps = deleteDisk ? 3 : 2;
     let diskReport = { trashedCount: 0, missingCount: 0, errors: [] as string[] };
-    if (removeTracks && containedTrackIds.length > 0) {
-      const trackSet = new Set(containedTrackIds);
-      stopAndClearAudioForIds(trackSet);
-      if (deleteDisk) {
-        const picks = rows.filter((r) => trackSet.has(r.id));
-        diskReport = await deleteAudioFilesForTracks(picks);
+    let deleted = 0;
+    let tracksDeleted = 0;
+    let backup: string | null = null;
+    let diskRes: Awaited<ReturnType<typeof persistDbChanges>> = {
+      saved: false,
+      downloaded: false,
+      mode: 'memory',
+    };
+    try {
+      if (removeTracks && containedTrackIds.length > 0) {
+        const trackSet = new Set(containedTrackIds);
+        stopAndClearAudioForIds(trackSet);
+        if (deleteDisk) {
+          setProgressState({
+            active: true,
+            label: 'Removing Playlists',
+            done: 0,
+            total: totalSteps,
+            detail: `Removing ${containedTrackIds.length} audio file(s) from disk...`,
+          });
+          await new Promise((r) => setTimeout(r, 12));
+          const picks = rows.filter((r) => trackSet.has(r.id));
+          diskReport = await deleteAudioFilesForTracks(picks);
+        }
       }
-    }
 
-    const { deleted, tracksDeleted, backup } = lib.deletePlaylists(Array.from(chosen), {
-      removeTracksFromDb: removeTracks,
-    });
-    const diskRes = await persistDbChanges(backup, {
-      quiet: true,
-      downloadFallbackOnReadonly: true,
-    });
+      setProgressState({
+        active: true,
+        label: 'Removing Playlists',
+        done: deleteDisk ? 1 : 0,
+        total: totalSteps,
+        detail: `Removing ${chosen.size} playlist(s) from m.db...`,
+      });
+      await new Promise((r) => setTimeout(r, 12));
+      const plDel = lib.deletePlaylists(Array.from(chosen), {
+        removeTracksFromDb: removeTracks,
+      });
+      deleted = plDel.deleted;
+      tracksDeleted = plDel.tracksDeleted;
+      backup = plDel.backup;
+
+      setProgressState({
+        active: true,
+        label: 'Removing Playlists',
+        done: totalSteps - 1,
+        total: totalSteps,
+        detail: 'Writing Engine DJ m.db to disk...',
+      });
+      await new Promise((r) => setTimeout(r, 12));
+      diskRes = await persistDbChanges(backup, {
+        quiet: true,
+        downloadFallbackOnReadonly: true,
+      });
+    } finally {
+      setProgressState((p) => ({ ...p, active: false }));
+    }
     setPlTicks(new Set());
     setSelectedPlNode(null);
     setCurrentList(null);
@@ -3177,6 +3382,15 @@ export default function App() {
 
     stopAndClearAudioForIds(new Set(matchingTracks.map((t) => t.id)));
 
+    setProgressState({
+      active: true,
+      label: 'Folder Cleanup',
+      done: 1,
+      total: 3,
+      detail: trashDisk ? `Moving "${folderPath}" to Trash / Recycle Bin...` : 'Preparing Engine DJ database...',
+    });
+    await new Promise((r) => setTimeout(r, 12));
+
     let diskErrs: string[] = [];
     let trashedFolder = false;
     if (trashDisk) {
@@ -3185,6 +3399,15 @@ export default function App() {
       diskErrs = diskDel.errors;
     }
 
+    setProgressState({
+      active: true,
+      label: 'Folder Cleanup',
+      done: 2,
+      total: 3,
+      detail: `Removing ${matchingTracks.length} track(s) from Engine DJ m.db...`,
+    });
+    await new Promise((r) => setTimeout(r, 12));
+
     const { deleted, backup } = lib.deleteTracksByFolderPath(folderPath);
     const diskRes = await persistDbChanges(backup, {
       quiet: true,
@@ -3192,6 +3415,7 @@ export default function App() {
     });
     setSelectedTracks(new Set());
     refreshLibraryState(lib, currentList);
+    setProgressState({ active: false, label: '', done: 0, total: 100, detail: '' });
 
     const saveMsg = diskRes.saved
       ? 'Saved directly to m.db.'
@@ -3269,12 +3493,31 @@ export default function App() {
       return;
     }
 
+    setProgressState({
+      active: true,
+      label: 'Deduplicate Playlists',
+      done: 1,
+      total: 3,
+      detail: `Removing ${totalEntries} duplicate entries across ${dups.size} playlist(s)...`,
+    });
+    await new Promise((r) => setTimeout(r, 12));
+
     const { removed, playlists: touched, backup } = lib.removePlaylistDuplicates(scope);
+    setProgressState({
+      active: true,
+      label: 'Deduplicate Playlists',
+      done: 2,
+      total: 3,
+      detail: 'Saving Engine DJ m.db to disk...',
+    });
+    await new Promise((r) => setTimeout(r, 12));
+
     const diskRes = await lib.saveToDisk(backup);
     refreshLibraryState(lib, currentList);
     if (currentList !== null) {
       setVisibleIds(new Set(lib.playlistTracks(currentList)));
     }
+    setProgressState({ active: false, label: '', done: 0, total: 100, detail: '' });
     setStatus(
       diskRes.saved
         ? `Removed ${removed} duplicate entr${removed === 1 ? 'y' : 'ies'} from ${touched} playlist(s) and saved m.db. Backup: ${diskRes.backupPath || backup}`
@@ -3561,7 +3804,16 @@ export default function App() {
       return null;
     }
 
+    setProgressState({
+      active: true,
+      label: 'Learning Style',
+      done: 1,
+      total: 2,
+      detail: 'Scanning your hand-cued Engine DJ tracks...',
+    });
+    await new Promise((r) => setTimeout(r, 12));
     const res = learnStyleFromLibrary(lib);
+    setProgressState((p) => ({ ...p, active: false }));
     if (!res.profile) {
       showAlert(
         'Learn my style',
@@ -4229,7 +4481,10 @@ export default function App() {
               const nextTheme = cfg.theme === 'dark' ? 'light' : 'dark';
               persistConfig({ theme: nextTheme });
             }}
-            title={cfg.theme === 'dark' ? 'Switch to Light Studio mode' : 'Switch to Booth Dark Mode'}
+            {...infoTip(
+              cfg.theme === 'dark' ? 'Switch to Studio Light' : 'Switch to Booth Dark Mode',
+              'Toggles all workspaces between daylight Studio Light and low-glare Booth Dark mode.'
+            )}
             className="px-2 py-1 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#eef2f7] dark:hover:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 text-[12px] flex items-center gap-1.5 cursor-pointer transition-colors"
           >
             {cfg.theme === 'dark' ? (
@@ -4247,7 +4502,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => setShowShortcutsModal(true)}
-            title="Keyboard Shortcuts (?)"
+            {...infoTip('Keyboard Shortcuts (?)', 'Opens the reference list of transport, hot-cue pad, phrase jump, and fullscreen shortcuts.')}
             className="px-2 py-1 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#eef2f7] dark:hover:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 text-[#4b586e] dark:text-slate-300 text-[12px] flex items-center gap-1 cursor-pointer transition-colors"
           >
             <HelpCircle size={13} />
@@ -4264,7 +4519,12 @@ export default function App() {
       <div className="mx-4 mt-1 px-3 py-1.5 rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 flex flex-wrap items-center gap-2 shrink-0 text-[13px] shadow-2xs">
         <label className="text-[#141b26] dark:text-slate-200 whitespace-nowrap shrink-0 flex items-center gap-1.5 font-medium">
           <span
-            title={lib ? 'Connected Engine DJ Library' : 'No Synced Library Connected'}
+            {...infoTip(
+              lib ? 'Connected Engine DJ Library' : 'No Library Connected',
+              lib
+                ? 'Active Engine DJ SQLite session ready for reading, editing, and saving.'
+                : 'Locate or browse your Engine Library/Database2/m.db file to begin.'
+            )}
             className={`inline-block w-2 h-2 rounded-full ${
               lib ? 'bg-[#059669]' : 'bg-[#94a3b8]'
             }`}
@@ -4277,6 +4537,7 @@ export default function App() {
           onChange={(e) => {
             void handleLocationDropdownChange(e.target.value);
           }}
+          {...infoTip('Engine DJ Database Location', 'Displays the active m.db database path and lets you switch between detected Engine Library drives or browse another m.db file.')}
           className="flex-1 min-w-[240px] bg-[#f8fafc] dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 rounded px-2.5 py-1 text-[13px] text-[#141b26] dark:text-slate-100 focus:outline-none focus:border-[#0891b2] dark:focus:border-cyan-400 cursor-pointer"
         >
           <option value="__current__">
@@ -4316,13 +4577,14 @@ export default function App() {
         <button
           type="button"
           onClick={handleFindMyLibrary}
-          title="Auto-locate Engine DJ library folder (Engine Library/Database2/m.db)"
+          {...infoTip('Auto-Locate Engine DJ Library', 'Automatically scans standard Music folders and attached USB drives for Engine Library/Database2/m.db.')}
           className="px-3 py-1 rounded bg-[#e0f2fe] dark:bg-cyan-950/70 hover:bg-[#bae6fd] dark:hover:bg-cyan-900 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-300 font-medium cursor-pointer whitespace-nowrap shrink-0 transition-colors"
         >
           Auto-locate library
         </button>
         <button
           type="button"
+          {...infoTip('Program Settings', 'Configure cue colours, labels, waveform theme, djay Pro 6 Engine toggles, Playlist Creator rules, and updates.')}
           onClick={() => setShowSettings(true)}
           className="px-3 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
         >
@@ -4331,6 +4593,7 @@ export default function App() {
         <div className="relative shrink-0">
           <button
             type="button"
+            {...infoTip('Updates & Database Tools', 'Check online for updates, update from USB/folder, save/export m.db, or download recent session backups.')}
             onClick={(e) => {
               e.stopPropagation();
               setShowUpdateMenu((v) => !v);
@@ -4346,7 +4609,10 @@ export default function App() {
             >
               <div className="px-3 py-1.5 bg-[#f8fafc] dark:bg-slate-950 border-b border-[#e2e8f0] dark:border-slate-800 text-[11px] text-[#4b586e] dark:text-slate-400">
                 <div className="font-semibold text-[#141b26] dark:text-slate-200">Update folder location:</div>
-                <div className="font-mono-num text-[#0891b2] dark:text-cyan-400 truncate" title={savedBrowserUpdateName || cfg.update_folder || DEFAULTS.update_folder}>
+                <div
+                  className="font-mono-num text-[#0891b2] dark:text-cyan-400 truncate"
+                  {...infoTip('Update Folder Path', savedBrowserUpdateName || cfg.update_folder || DEFAULTS.update_folder)}
+                >
                   {savedBrowserUpdateName || cfg.update_folder || DEFAULTS.update_folder}
                 </div>
               </div>
@@ -4427,6 +4693,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => setWorkspaceMode('cue_gen')}
+            {...infoTip('Cue Generator Workspace', 'Analyse playlists or tracks to generate beat-locked hot cues, saved loops, and Fluid Beatgrids straight into Engine DJ.')}
             className={`px-3 py-1 rounded font-medium flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
               workspaceMode === 'cue_gen'
                 ? 'bg-[#0891b2] text-white'
@@ -4439,6 +4706,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => setWorkspaceMode('dexicon')}
+            {...infoTip('Dexicon Library Manager', 'Edit track tags, star ratings, Smartlists, playlist order, cleanup recipes, deduplication, and Rekordbox XML / JSON sync.')}
             className={`px-3 py-1 rounded font-medium flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
               workspaceMode === 'dexicon'
                 ? 'bg-[#0891b2] text-white'
@@ -4451,6 +4719,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => setWorkspaceMode('playlist_creator')}
+            {...infoTip('Playlist Creator', 'Builds harmonic & energy-curved DJ set orders, auditions transitions on Dual Deck A/B, and writes Mix #01 marks or playlists to m.db.')}
             className={`px-3 py-1 rounded font-medium flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
               workspaceMode === 'playlist_creator'
                 ? 'bg-[#0891b2] text-white'
@@ -4463,6 +4732,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => setWorkspaceMode('beatgrid_audit')}
+            {...infoTip('Beatgrid & Waveform Audit', 'Scans playlists or library for off-grid anchors, missing/compressed waveforms, length mismatches, and shifted cues with Before/After inspection.')}
             className={`px-3 py-1 rounded font-medium flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
               workspaceMode === 'beatgrid_audit'
                 ? 'bg-[#0891b2] text-white'
@@ -4481,7 +4751,10 @@ export default function App() {
               {lib.dirty ? ' · Unsaved m.db edits' : ''}
             </span>
           )}
-          <label className="flex items-center gap-1.5 cursor-pointer whitespace-nowrap text-[#141b26] dark:text-slate-200">
+          <label
+            {...infoTip('Full Screen Mode (F11)', 'Toggles fullscreen presentation while keeping the top database bar and workspace switcher accessible.')}
+            className="flex items-center gap-1.5 cursor-pointer whitespace-nowrap text-[#141b26] dark:text-slate-200"
+          >
             <input
               type="checkbox"
               checked={fullScreen}
@@ -4530,6 +4803,7 @@ export default function App() {
           onTogglePlTick={(lid) => togglePlTick(lid)}
           onSetPlTicks={setPlTicks}
           onCuePlaylists={(ids) => handleGenerateTickedPlaylists(ids)}
+          onCueTracks={(ids) => handleGenerateForTrackIds(ids)}
           busy={busy}
           onStatus={setStatus}
           onAlert={showAlert}
@@ -4578,10 +4852,13 @@ export default function App() {
           currentList={currentList}
           cfg={cfg}
           audioSources={{ getAudioForTrack, resolveAudioForTrack }}
+          audioRevision={bandVersion}
           playingTrackId={playingTrackId}
           playPosMs={playPosMs}
           onPlayTrack={(t, seekSec) => void playTrackAt(t, seekSec)}
           onUnlockTrackGrid={handleUnlockTrackGrid}
+          onUnlockTrackGrids={handleUnlockTrackGrids}
+          onBindAudioFiles={handleBindAuditAudioFiles}
           onFixesApplied={handleAuditFixesApplied}
           onStatus={setStatus}
           onAlert={showAlert}
@@ -4597,6 +4874,7 @@ export default function App() {
             <select
               value={currentModeLabel}
               onChange={(e) => handleModeChange(e.target.value)}
+              {...infoTip('Cue Generation Mode', 'Selects how hot cues are placed (DJ Arrangement, djay Pro 6 TrackSense, Mixed In Key 11, rekordbox, Serato, or Custom Template).')}
               className="bg-[#ffffff] dark:bg-slate-900 border border-[#cbd5e1] dark:border-slate-700 rounded px-2.5 py-1 text-[13px] text-[#141b26] dark:text-slate-100 focus:outline-none focus:border-[#0891b2] dark:focus:border-cyan-400"
             >
               {MODE_LABELS.map((lbl) => (
@@ -4612,7 +4890,7 @@ export default function App() {
               type="button"
               onClick={() => setShowSettings(true)}
               className="text-[12px] font-medium text-[#0891b2] dark:text-cyan-400 hover:underline whitespace-nowrap cursor-pointer"
-              title="Using learned cue style — click to inspect or turn off in Settings"
+              {...infoTip('Using Learned Cue Style', 'Custom personal pad positions learned from your hand-cued tracks. Click to inspect or disable in Settings.')}
             >
               Using my style ({cfg.learned_style.pads.length} pads)
             </button>
@@ -4632,11 +4910,15 @@ export default function App() {
                 setPhraseBars(v);
                 persistConfig({ phrase_bars: v });
               }}
+              {...infoTip('Phrase Length (Bars)', 'Number of musical bars per phrase step (typically 8 or 16 bars for dance/club tracks).')}
               className="w-14 bg-[#ffffff] dark:bg-slate-900 border border-[#cbd5e1] dark:border-slate-700 rounded px-2 py-1 text-[#141b26] dark:text-slate-100 font-mono-num focus:outline-none focus:border-[#0891b2] dark:focus:border-cyan-400"
             />
           </div>
 
-          <label className="flex items-center gap-1.5 cursor-pointer whitespace-nowrap text-[#141b26] dark:text-slate-200">
+          <label
+            {...infoTip('Overwrite Existing Cues', 'When ticked, replaces existing hot cues on tracks. Leave off to skip tracks that are already cued.')}
+            className="flex items-center gap-1.5 cursor-pointer whitespace-nowrap text-[#141b26] dark:text-slate-200"
+          >
             <input
               type="checkbox"
               checked={overwrite}
@@ -4655,6 +4937,7 @@ export default function App() {
               type="text"
               value={filterText}
               onChange={(e) => setFilterText(e.target.value)}
+              {...infoTip('Track List Filter', 'Filter visible tracks by title, artist, genre, BPM range (124-128), Camelot key (8A), or "no cues".')}
               placeholder='Title, artist, "124-128 8A no cues"...'
               className="w-56 bg-[#ffffff] dark:bg-slate-900 border border-[#cbd5e1] dark:border-slate-700 rounded px-2.5 py-1 text-[13px] text-[#141b26] dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#0891b2] dark:focus:border-cyan-400"
             />
@@ -4667,7 +4950,10 @@ export default function App() {
       </div>
 
       <div className="px-4 pb-1.5 flex items-center justify-between text-[12px] shrink-0">
-        <label className="flex items-center gap-1.5 cursor-pointer text-[#141b26] dark:text-slate-200">
+        <label
+          {...infoTip('Flat Folder Import', 'When ticked, "Add folder..." imports only audio files directly inside the chosen folder and skips subfolders.')}
+          className="flex items-center gap-1.5 cursor-pointer text-[#141b26] dark:text-slate-200"
+        >
           <input
             type="checkbox"
             checked={flatImport}
@@ -4684,6 +4970,7 @@ export default function App() {
           {lib?.dirty && (
             <button
               type="button"
+              {...infoTip('Save / Export Updated m.db', 'Commits unsaved session database changes to disk (or downloads m.db if read-only in browser).')}
               onClick={() => void handleExportDb()}
               className="text-[#059669] dark:text-emerald-400 hover:underline font-medium flex items-center gap-1 cursor-pointer"
             >
@@ -4695,7 +4982,7 @@ export default function App() {
             type="button"
             onClick={() => attachAudioInputRef.current?.click()}
             className="text-[#4b586e] dark:text-slate-400 hover:text-[#0891b2] dark:hover:text-cyan-400 flex items-center gap-1 cursor-pointer transition-colors"
-            title="Attach local audio files matching tracks in an external m.db for Web Audio analysis and playback"
+            {...infoTip('Attach Local Audio Files', 'Links audio files from your computer to tracks in an external m.db so full Web Audio analysis and playback work in browser.')}
           >
             <Music2 size={12} />
             Attach audio files...
@@ -4722,6 +5009,7 @@ export default function App() {
             <div className="flex items-center gap-1 shrink-0 text-[12px]">
               <button
                 type="button"
+                {...infoTip('Untick All Playlists', 'Clears all playlist [x] ticks on the left.')}
                 onClick={() => setPlTicks(new Set())}
                 className="px-2 py-0.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer"
               >
@@ -4729,6 +5017,7 @@ export default function App() {
               </button>
               <button
                 type="button"
+                {...infoTip('Tick All Playlists', 'Ticks every Engine DJ playlist for batch Cue Ticked generation or cleanup.')}
                 onClick={() => setPlTicks(new Set(playlists.map((p) => p.id)))}
                 className="px-2 py-0.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer"
               >
@@ -4736,6 +5025,7 @@ export default function App() {
               </button>
               <button
                 type="button"
+                {...infoTip('Find Playlist Duplicates', 'Scans ticked playlists (or all playlists) for repeated tracks and lets you clean extra entries safely.')}
                 onClick={() => handleFindDuplicates()}
                 className="px-2 py-0.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer"
               >
@@ -4907,7 +5197,7 @@ export default function App() {
             draggingSplitRef.current = true;
           }}
           className="w-2.5 cursor-col-resize flex items-center justify-center group shrink-0"
-          title="Drag to resize panes"
+          {...infoTip('Resize Panes', 'Drag left or right to resize the Playlists sidebar and Track list.')}
         >
           <div className="w-px h-10 bg-[#cbd5e1] dark:bg-slate-700 group-hover:bg-[#0891b2] dark:group-hover:bg-cyan-400 transition-colors" />
         </div>
@@ -4927,7 +5217,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setShowRadarDrawer((v) => !v)}
-                title="Rekordbox-style Collection Radar & Show-in-Playlists inspector"
+                {...infoTip('Collection Radar Drawer', 'Shows compatible harmonic/tempo matches across your collection and which playlists contain the selected track.')}
                 className={`px-2 py-0.5 rounded text-[11px] border flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
                   showRadarDrawer
                     ? 'bg-[#0891b2] border-[#0891b2] text-white font-medium'
@@ -4957,7 +5247,7 @@ export default function App() {
                       );
                     }
                   }}
-                  title="Lock selected track as Reference Deck A for Phrase Sync comparison"
+                  {...infoTip('Phrase Sync Reference', 'Locks the selected track as Reference Deck A so you can preview bar-locked Mix-In alignment against any other track.')}
                   className={`px-2 py-0.5 rounded text-[11px] border flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
                     phraseSyncDeckId !== null
                       ? 'bg-[#e0f2fe] dark:bg-cyan-950/70 border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-300 font-medium'
@@ -5177,7 +5467,7 @@ export default function App() {
                         </div>
                         <div className="truncate pr-2 font-medium flex items-center gap-1">
                           {t.isBeatGridLocked && (
-                            <span title="Beatgrid locked in Engine DJ">
+                            <span {...infoTip('Beatgrid Locked', 'Beatgrid lock is active on this track in Engine DJ m.db.')}>
                               <Lock size={10} className="text-[#0891b2] dark:text-cyan-400 shrink-0" />
                             </span>
                           )}
@@ -5187,11 +5477,9 @@ export default function App() {
                         <div className="text-right pr-2 font-mono-num">{bpmVal}</div>
                         <div
                           className={`text-center font-mono-num ${keyColorClass}`}
-                          title={
-                            rel && keyLabel
-                              ? `Camelot ${rel} match with ${keyName(selectedTrackKey)}`
-                              : undefined
-                          }
+                          {...(rel && keyLabel
+                            ? infoTip(`Harmonic Match: ${keyLabel}`, `Camelot ${rel} compatibility with ${keyName(selectedTrackKey)}.`)
+                            : {})}
                         >
                           {keyLabel}
                         </div>
@@ -5228,7 +5516,7 @@ export default function App() {
                 type="button"
                 onClick={() => setShowRadarDrawer(false)}
                 className="p-0.5 text-[#4b586e] dark:text-slate-400 hover:text-[#141b26] dark:hover:text-slate-100 cursor-pointer"
-                title="Close Collection Radar"
+                {...infoTip('Close Radar', 'Closes the Collection Radar panel.')}
               >
                 <X size={13} />
               </button>
@@ -5362,17 +5650,24 @@ export default function App() {
                             {currentList !== null && lib && (
                               <button
                                 type="button"
-                                onClick={() => {
-                                  const { added } = lib.addTracksToPlaylist(
+                                {...infoTip('Add to Active Playlist', 'Appends this compatible match to the current Engine DJ playlist and saves m.db.')}
+                                onClick={async () => {
+                                  const { added, backup } = lib.addTracksToPlaylist(
                                     currentList,
                                     [m.track.id],
                                     true
                                   );
                                   refreshLibraryState(lib, currentList);
                                   setVisibleIds(new Set(lib.playlistTracks(currentList)));
+                                  if (added) {
+                                    await persistDbChanges(backup, {
+                                      quiet: true,
+                                      downloadFallbackOnReadonly: false,
+                                    });
+                                  }
                                   setStatus(
                                     added
-                                      ? `Added "${m.track.title}" to active playlist.`
+                                      ? `Added "${m.track.title}" to active playlist and saved to m.db.`
                                       : `"${m.track.title}" is already in this playlist.`
                                   );
                                 }}
@@ -5398,6 +5693,7 @@ export default function App() {
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
+            {...infoTip('Select All', 'Selects all visible tracks in the current playlist table.')}
             onClick={selectAll}
             className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer whitespace-nowrap shrink-0"
           >
@@ -5405,6 +5701,7 @@ export default function App() {
           </button>
           <button
             type="button"
+            {...infoTip('Select None', 'Clears track selection.')}
             onClick={selectNone}
             className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer whitespace-nowrap shrink-0"
           >
@@ -5412,6 +5709,7 @@ export default function App() {
           </button>
           <button
             type="button"
+            {...infoTip('Select Without Cues', 'Selects only visible tracks that currently have 0 Engine DJ hot cues.')}
             onClick={selectWithoutCues}
             className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer whitespace-nowrap shrink-0"
           >
@@ -5419,6 +5717,7 @@ export default function App() {
           </button>
           <button
             type="button"
+            {...infoTip('Select Whole Playlist', 'Selects all tracks inside the active playlist (including nested sub-playlists).')}
             onClick={selectWholePlaylist}
             className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer whitespace-nowrap shrink-0"
           >
@@ -5426,6 +5725,7 @@ export default function App() {
           </button>
           <button
             type="button"
+            {...infoTip('Add Audio Files...', 'Imports individual audio tracks into your Engine DJ library and current playlist.')}
             onClick={() => addFilesInputRef.current?.click()}
             className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer ml-1 whitespace-nowrap shrink-0"
           >
@@ -5433,6 +5733,7 @@ export default function App() {
           </button>
           <button
             type="button"
+            {...infoTip('Add Folder...', 'Imports an entire folder of audio tracks (and creates mirrored playlists if "this folder only" is off).')}
             onClick={() => addFolderInputRef.current?.click()}
             className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
           >
@@ -5444,6 +5745,7 @@ export default function App() {
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            {...infoTip('Remove Playlists...', 'Removes ticked (or active) playlists from m.db while leaving tracks and files safe unless chosen.')}
             onClick={() => handleDeletePlaylists()}
             className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer whitespace-nowrap shrink-0"
           >
@@ -5451,6 +5753,7 @@ export default function App() {
           </button>
           <button
             type="button"
+            {...infoTip('Delete Selected Tracks...', 'Removes selected tracks from Engine DJ m.db (and optionally deletes/trashes disk audio files).')}
             onClick={() => void handleDeleteTracks()}
             className="px-2.5 py-1 rounded bg-[#fee2e2] dark:bg-red-950/60 hover:bg-[#fecaca] dark:hover:bg-red-900/70 border border-[#fca5a5] dark:border-red-700 text-[#b91c1c] dark:text-red-300 flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
           >
@@ -5461,7 +5764,7 @@ export default function App() {
             type="button"
             disabled={busy}
             onClick={handleAnalyzeFluidBeatgrid}
-            title="Track tempo shifts across selected tracks and save multi-anchor Fluid Beatgrids into m.db"
+            {...infoTip('Fluid Beatgrid Analysis', 'Detects multi-segment tempo shifts across selected tracks and writes Fluid Beatgrid anchors to m.db.')}
             className="px-3 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-300 font-medium flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             <Waves size={13} className="text-[#0891b2] dark:text-cyan-400" />
@@ -5471,7 +5774,7 @@ export default function App() {
             type="button"
             disabled={busy}
             onClick={() => void handleGenerateTickedPlaylists()}
-            title="Apply automatic hot cues to all unique tracks across all ticked playlists on the left"
+            {...infoTip('Cue Ticked Playlists', 'Generates hot cues across every unique track inside all ticked [x] playlists on the left.')}
             className={`px-3 py-1 rounded border font-medium flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
               plTicks.size > 0
                 ? 'bg-[#e0f2fe] dark:bg-cyan-950/70 hover:bg-[#bae6fd] dark:hover:bg-cyan-900 border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-300'
@@ -5486,6 +5789,7 @@ export default function App() {
           <button
             type="button"
             disabled={busy}
+            {...infoTip('Generate Hot Cues', 'Analyses selected tracks (or active playlist) and writes beat-locked hot cues, loops, and Fluid Beatgrids into m.db.')}
             onClick={handleGenerate}
             className="px-4 py-1.5 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:bg-[#cbd5e1] dark:disabled:bg-slate-700 disabled:text-[#64748b] dark:disabled:text-slate-500 text-white font-semibold flex items-center gap-1.5 cursor-pointer shadow-xs transition-colors whitespace-nowrap shrink-0"
           >
@@ -5544,6 +5848,7 @@ export default function App() {
           <button
             type="button"
             onClick={togglePlay}
+            {...infoTip(isPlaying ? 'Pause Playback (Space)' : 'Play Selected Track (Space)', 'Plays or pauses preview audio for the selected track.')}
             className={`px-3 py-1 rounded font-semibold flex items-center gap-1.5 cursor-pointer w-[84px] justify-center shrink-0 transition-colors ${
               isPlaying
                 ? 'bg-[#059669] hover:bg-[#047857] text-white'
@@ -5556,6 +5861,7 @@ export default function App() {
           <button
             type="button"
             onClick={stopPlay}
+            {...infoTip('Stop Playback', 'Stops preview playback and clears active playhead.')}
             className="px-3 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 flex items-center gap-1.5 cursor-pointer shrink-0"
           >
             <Square size={12} />
@@ -5628,7 +5934,7 @@ export default function App() {
               }
               setShowDualDeck(true);
             }}
-            title="Open Rekordbox-style Dual Deck A/B crossfader audition (or drop track(s) here)"
+            {...infoTip('Dual Deck A/B Audition', 'Opens Rekordbox-style Dual Deck A/B with crossfader, auto-beatmatch, key lock, and hot-cue triggering (also accepts dropped tracks).')}
             className={`px-2.5 py-1 rounded border text-[#0c4a6e] dark:text-cyan-300 text-[12px] font-medium flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
               dndCueOver?.kind === 'dual-btn'
                 ? 'bg-[#bae6fd] dark:bg-cyan-900 border-[#0891b2] dark:border-cyan-400 ring-2 ring-[#0891b2]'
@@ -5679,32 +5985,18 @@ export default function App() {
 
       {/* Progress Row */}
       {progressState.active && (
-        <div className="px-4 py-1 flex items-center gap-3 shrink-0">
-          <div className="flex-1 h-2.5 bg-[#e2e8f0] dark:bg-slate-800 rounded overflow-hidden border border-[#cbd5e1] dark:border-slate-700">
-            <div
-              className="h-full bg-[#0891b2] transition-all duration-75"
-              style={{
-                width: `${Math.min(
-                  100,
-                  Math.round((progressState.done / Math.max(1, progressState.total)) * 100)
-                )}%`,
-              }}
-            />
-          </div>
-          <span className="text-[12px] font-mono-num text-[#4b586e] dark:text-slate-400 shrink-0">
-            {progressState.label} {progressState.done}/{progressState.total}
-            {progressState.detail ? ` - ${progressState.detail}` : ''}
-          </span>
-          <button
-            type="button"
-            onClick={() => {
+        <div className="px-4 py-1 shrink-0">
+          <WorkspaceProgressBar
+            tone="cyan"
+            label={progressState.label}
+            done={progressState.done}
+            total={progressState.total}
+            detail={progressState.detail}
+            onCancel={() => {
               cancelFlagRef.current = true;
               setStatus('Cancelling ...');
             }}
-            className="px-3 py-1 rounded bg-[#fee2e2] dark:bg-red-950/60 hover:bg-[#fecaca] dark:hover:bg-red-900/70 border border-[#fca5a5] dark:border-red-700 text-[#b91c1c] dark:text-red-300 text-[12px] cursor-pointer shrink-0"
-          >
-            Cancel
-          </button>
+          />
         </div>
       )}
 
@@ -5785,7 +6077,7 @@ export default function App() {
                 <button
                   key={sw.id}
                   type="button"
-                  title={sw.label}
+                  {...infoTip(`Color: ${sw.label}`, `Sets ${sw.label} swatch color on this playlist.`)}
                   onClick={() => {
                     const current = playlistColors[String(plContextMenu.lid)];
                     setPlaylistColor(
@@ -6118,6 +6410,7 @@ export default function App() {
 
       <ConfirmModal dialog={dialog} onClose={() => setDialog(null)} />
       <OfflineIndicator />
+      <InfoTooltipLayer />
     </div>
   );
 }

@@ -12,6 +12,7 @@ import {
 import type { BeatData } from '../core/engineLib';
 import { CuePreviewTuple, fmtTime, LoopPreviewItem } from '../core/planRunner';
 import type { WaveformTheme } from '../core/settingsStore';
+import { infoTip } from './InfoTooltip';
 
 export type BeatgridAdjustAction =
   | { type: 'shift'; deltaMs: number }
@@ -333,11 +334,12 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
         <div className="flex-1 h-px bg-gradient-to-r from-[#cbd5e1] via-[#e2e8f0] dark:from-[#334155] dark:via-[#1e293b] to-transparent min-w-[20px]" />
         {fluidInfo && fluidInfo.avgBpm > 0 && (
           <span
-            title={
+            {...infoTip(
+              fluidInfo.isFluid ? 'Fluid Beatgrid Active' : 'Steady Beatgrid',
               fluidInfo.isFluid
-                ? `Fluid Beatgrid active across ${fluidInfo.segments.length} tempo segments (${fluidInfo.minBpm.toFixed(1)}–${fluidInfo.maxBpm.toFixed(1)} BPM)`
-                : `Steady beatgrid (${fluidInfo.avgBpm.toFixed(1)} BPM)`
-            }
+                ? `Multi-segment tempo map across ${fluidInfo.segments.length} segments (${fluidInfo.minBpm.toFixed(1)}–${fluidInfo.maxBpm.toFixed(1)} BPM).`
+                : `Constant tempo grid locked at ${fluidInfo.avgBpm.toFixed(1)} BPM.`
+            )}
             className={`text-[11px] font-mono-num whitespace-nowrap shrink-0 inline-flex items-center gap-1 ${
               fluidInfo.isFluid
                 ? 'text-[#7c3aed] dark:text-[#a78bfa] font-semibold'
@@ -352,14 +354,17 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
         )}
         {effectiveEnergy !== null && effectiveEnergy > 0 && (
           <span
-            title="TrackSense energy level (1-10) calculated from bass, vocal/mid, and high frequency dynamics"
+            {...infoTip(
+              'TrackSense Energy Rating',
+              'Calculated (1–10) from bass kick weight, vocal/mid presence, and high-frequency dynamics.'
+            )}
             className="text-[11px] font-mono-num text-[#059669] dark:text-[#34d399] font-semibold whitespace-nowrap shrink-0"
           >
             E{effectiveEnergy}/10
           </span>
         )}
         {hasTimelineData && (
-          <div className="flex items-center gap-1 shrink-0" title="Waveform zoom (Ctrl+Wheel or buttons)">
+          <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
               disabled={zoomLevel <= 1}
@@ -369,7 +374,7 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
                 applyZoom(prev, playheadSec ?? undefined);
               }}
               className="p-0.5 rounded border border-[#cbd5e1] dark:border-[#334155] bg-[#f8fafc] dark:bg-[#1e293b] text-[#4b586e] dark:text-[#cbd5e1] hover:bg-[#e2e8f0] dark:hover:bg-[#334155] disabled:opacity-40 cursor-pointer"
-              title="Zoom out"
+              {...infoTip('Zoom Out Waveform', 'Decreases waveform magnification toward full-track overview (or use Ctrl+Wheel).')}
             >
               <ZoomOut className="w-3 h-3" />
             </button>
@@ -381,7 +386,7 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
                 applyZoom(next, playheadSec ?? undefined);
               }}
               className="px-1.5 py-0.5 rounded border border-[#cbd5e1] dark:border-[#334155] bg-[#f8fafc] dark:bg-[#1e293b] text-[10px] font-mono-num text-[#141b26] dark:text-[#f1f5f9] hover:bg-[#e2e8f0] dark:hover:bg-[#334155] cursor-pointer whitespace-nowrap"
-              title="Cycle zoom level (1x / 2x / 4x / 8x / 16x)"
+              {...infoTip('Waveform Zoom Level', 'Cycles magnification between 1x, 2x, 4x, 8x, and 16x around the playhead.')}
             >
               {zoomLevel}x
             </button>
@@ -394,7 +399,7 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
                 applyZoom(next, playheadSec ?? undefined);
               }}
               className="p-0.5 rounded border border-[#cbd5e1] dark:border-[#334155] bg-[#f8fafc] dark:bg-[#1e293b] text-[#4b586e] dark:text-[#cbd5e1] hover:bg-[#e2e8f0] dark:hover:bg-[#334155] disabled:opacity-40 cursor-pointer"
-              title="Zoom in"
+              {...infoTip('Zoom In Waveform', 'Magnifies waveform and beatgrid bar lines (up to 16x) to verify exact transient alignment.')}
             >
               <ZoomIn className="w-3 h-3" />
             </button>
@@ -402,7 +407,7 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
         )}
         {shown.length > 0 && (
           <span
-            title="Keys 1-8 preview cues · [ / ] jump phrase · M audition mix transition"
+            {...infoTip('Quick Preview Keys', 'Press 1–8 to audition hot cues, [ or ] to jump phrase, or M to launch Dual Deck mix audition.')}
             className="text-[10.5px] font-mono-num text-[#64748b] dark:text-[#94a3b8] hidden md:inline whitespace-nowrap shrink-0"
           >
             Keys 1–8 · [/] Phrase · M Mix
@@ -432,11 +437,12 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
                 type="button"
                 disabled={gridLocked}
                 onClick={() => onAdjustBeatgrid(btn.action)}
-                title={
+                {...infoTip(
+                  `Grid: ${btn.label}`,
                   gridLocked
-                    ? 'Unlock beatgrid in toolbar before adjusting grid'
-                    : `Adjust beatgrid (${btn.label})`
-                }
+                    ? 'Beatgrid is locked in Engine DJ m.db — unlock before adjusting.'
+                    : `Applies ${btn.label} adjustment to this deck’s beatgrid anchors.`
+                )}
                 className="px-1.5 py-0.5 rounded border border-[#cbd5e1] dark:border-[#334155] bg-[#f8fafc] dark:bg-[#1e293b] text-[#334155] dark:text-[#e2e8f0] hover:bg-[#e0f2fe] dark:hover:bg-[#164e63] font-mono-num cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
               >
                 {btn.label}
@@ -451,7 +457,10 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
                   type="button"
                   onClick={() => onSeek && onSeek(lp.startSec)}
                   className="px-1.5 py-0.5 rounded border border-[#99f6e4] dark:border-[#115e59] bg-[#f0fdfa] dark:bg-[#042f2e] hover:brightness-95 cursor-pointer whitespace-nowrap"
-                  title={`${lp.label}: ${fmtTime(lp.startSec * 1000)}–${fmtTime(lp.endSec * 1000)}${lp.active ? ' (Active on load)' : ''}`}
+                  {...infoTip(
+                    `${lp.active ? 'Active Loop' : 'Saved Loop'}: ${lp.label}`,
+                    `Span ${fmtTime(lp.startSec * 1000)}–${fmtTime(lp.endSec * 1000)}${lp.active ? ' (auto-armed on track load)' : ''}. Click to seek.`
+                  )}
                 >
                   {lp.active ? 'ACTIVE ' : 'LOOP '}
                   {lp.label}
@@ -471,10 +480,7 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
         <>
           {/* Exact Time-Locked Song Structure Strip */}
           {sections.length > 0 && viewDurSec > 0 && (
-            <div
-              className="mt-1.5 relative h-[17px] w-full rounded-t overflow-hidden border border-b-0 border-[#cbd5e1] dark:border-[#334155] bg-[#f8fafc] dark:bg-[#0f172a]"
-              title="Song Structure timeline — click any section to audition"
-            >
+            <div className="mt-1.5 relative h-[17px] w-full rounded-t overflow-hidden border border-b-0 border-[#cbd5e1] dark:border-[#334155] bg-[#f8fafc] dark:bg-[#0f172a]">
               {sections.map((sec, i) => {
                 if (sec.endSec <= viewStartSec || sec.startSec >= viewEndSec) return null;
                 const visStart = Math.max(viewStartSec, sec.startSec);
@@ -487,7 +493,10 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
                     key={`${sec.label}-${i}`}
                     type="button"
                     onClick={() => onSeek && onSeek(sec.startSec)}
-                    title={`${sec.label} · Bars ${sec.startBar}–${sec.endBar} (${fmtTime(sec.startSec * 1000)}–${fmtTime(sec.endSec * 1000)})`}
+                    {...infoTip(
+                      sec.label,
+                      `Bars ${sec.startBar}–${sec.endBar} (${fmtTime(sec.startSec * 1000)}–${fmtTime(sec.endSec * 1000)}). Click to seek directly to this section.`
+                    )}
                     className="absolute top-0 bottom-0 px-1 text-[10px] font-semibold text-white truncate flex items-center justify-center border-r last:border-r-0 border-white/40 hover:brightness-110 transition-[filter] cursor-pointer"
                     style={{
                       left: `${startPct}%`,
@@ -527,13 +536,6 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
               const pct = Math.min(1, Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width)));
               onSeek(Math.min(total, Math.max(0, viewStartSec + pct * viewDurSec)));
             }}
-            title={
-              onMoveCue
-                ? 'Click waveform to seek, drag numbered pins to reposition cues, or Ctrl+Wheel to zoom'
-                : onSeek
-                ? 'Click waveform to audition from any position, or click pads 1-8'
-                : undefined
-            }
             className={`relative h-12 ${sections.length ? 'mt-0' : 'mt-1.5'} mb-1.5 flex items-center ${onSeek ? 'cursor-pointer' : ''}`}
           >
             {/* Background RGB tri-band symmetric waveform */}
@@ -645,8 +647,11 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
                   return (
                     <div
                       key={`fluid-${i}`}
-                      title={`Fluid tempo shift -> ${seg.bpm.toFixed(1)} BPM at ${fmtTime(seg.startSec * 1000)}`}
-                      className="absolute top-0 bottom-0 w-[1.5px] bg-[#7c3aed]/80 pointer-events-none"
+                      {...infoTip(
+                        'Fluid Tempo Anchor',
+                        `Tempo changes to ${seg.bpm.toFixed(1)} BPM at ${fmtTime(seg.startSec * 1000)}.`
+                      )}
+                      className="absolute top-0 bottom-0 w-[1.5px] bg-[#7c3aed]/80"
                       style={{ left: `${leftPct}%` }}
                     />
                   );
@@ -694,7 +699,10 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
                       if (suppressClickRef.current) return;
                       onCueClick && onCueClick(seconds, idx);
                     }}
-                    title={`Key ${idx + 1}: ${label} (${fmtTime(seconds * 1000)}${barNum ? ` · Bar ${barNum}` : ''})${onMoveCue ? ' · Drag to nudge' : ''}`}
+                    {...infoTip(
+                      `Hot Cue ${idx + 1}: ${label}`,
+                      `${fmtTime(seconds * 1000)}${barNum ? ` · Bar ${barNum}` : ''}.${onMoveCue ? ' Click to jump or drag horizontally to nudge position.' : ' Click or press key to jump.'}`
+                    )}
                     className={`absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-[20px] h-[20px] flex items-center justify-center text-[11px] font-bold border border-[#0f172a]/35 rounded-[4px] shadow-sm hover:scale-115 transition-transform z-10 ${
                       onMoveCue ? 'cursor-ew-resize' : 'cursor-pointer'
                     } ${isActiveCue ? 'ring-2 ring-[#0891b2] dark:ring-[#22d3ee] scale-120 z-20' : ''}`}
@@ -795,7 +803,10 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
                           setHoverCueIdx((cur) => (cur === padNum ? null : cur))
                         }
                         onClick={() => onCueClick && onCueClick(seconds, padNum)}
-                        title={`Press ${padNum + 1} or click to preview ${label}`}
+                        {...infoTip(
+                          `Cue ${padNum + 1}: ${label}`,
+                          `Jumps audition playback to ${fmtTime(seconds * 1000)}${barNum ? ` (Bar ${barNum})` : ''} — shortcut key ${padNum + 1}.`
+                        )}
                         className={`flex items-center gap-2 text-left rounded px-1.5 py-0.5 transition-colors cursor-pointer min-w-0 ${
                           isActiveCue
                             ? 'bg-[#e0f2fe] dark:bg-[#164e63] ring-1 ring-[#0891b2] dark:ring-[#22d3ee]'

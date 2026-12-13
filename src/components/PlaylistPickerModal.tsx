@@ -17,6 +17,7 @@ import {
 } from '../core/dragDrop';
 import { EngineLibrary, PlaylistRow, TrackRow } from '../core/engineLib';
 import { existingCueCount, fmtTime, keyName } from '../core/planRunner';
+import { infoTip } from './InfoTooltip';
 
 interface PlaylistPickerModalProps {
   lib: EngineLibrary;
@@ -222,7 +223,10 @@ export const PlaylistPickerModal: React.FC<PlaylistPickerModalProps> = ({
                 setFocusedPlId(pl.id);
               }}
               className="text-[#0891b2] dark:text-cyan-400 shrink-0 cursor-pointer flex items-center"
-              title={isTicked ? 'Unselect playlist' : 'Select playlist'}
+              {...infoTip(
+                isTicked ? 'Unselect Playlist' : 'Select Playlist',
+                'Include or exclude this playlist (and nested sub-playlists) in your Playlist Creator pool.'
+              )}
             >
               {isTicked ? (
                 <CheckSquare size={15} />
@@ -296,6 +300,7 @@ export const PlaylistPickerModal: React.FC<PlaylistPickerModalProps> = ({
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
+                    {...infoTip('Tick All Playlists', 'Selects every Engine DJ playlist in the tree.')}
                     onClick={() => setTickedPlaylists(new Set(playlists.map((p) => p.id)))}
                     className="px-2 py-0.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 cursor-pointer whitespace-nowrap"
                   >
@@ -303,6 +308,7 @@ export const PlaylistPickerModal: React.FC<PlaylistPickerModalProps> = ({
                   </button>
                   <button
                     type="button"
+                    {...infoTip('Untick All Playlists', 'Clears all ticked playlists and track exclusions.')}
                     onClick={() => {
                       setTickedPlaylists(new Set());
                       setExcludedTrackIds(new Set());

@@ -1,8 +1,8 @@
 {
   "version": "2.0.0",
   "url": "Rollin-Cue-Generator-2.0.0.zip",
-  "sha256": "ad19a3d26f24e040c0f80ac06be2d17b18c185a174720e7eeeec0be446751b31",
-  "size": 722853,
+  "sha256": "912ac376ffbd627ada6eaecf314799ea505c709de9b111e0e5219682804907aa",
+  "size": 783041,
   "releasePage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases",
   "notes": "Rollin Cue Generator v2.0 (v2.0.0) — Accurate Engine DJ beatgrid & overview waveform auditing (no Windows 48kHz audio-mixer false positives and true DB Before/After comparisons), persisted Auto-Loops writing, Beatgrid Lock protection across Playlist Creator, Fluid Beatgrid cue/mix-point snapping, keyboard 1–8 hot cue previewing, and full dark theme parity."
 }

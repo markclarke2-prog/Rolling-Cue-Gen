@@ -763,3 +763,93 @@ export function applyAuthorizedAuditFixes(
   const res = lib.applyBeatgridWaveformFixes(payloadMap);
   return { ...res, backup };
 }
+
+export async function applyAuthorizedAuditFixesAsync(
+  lib: EngineLibrary,
+  results: AuditTrackResult[],
+  progress?: (done: number, total: number, detail: string) => void
+): Promise<{
+  updatedTracks: number;
+  beatGridsFixed: number;
+  waveformsFixed: number;
+  lengthsSynced: number;
+  cuesRealigned: number;
+  backup: string | null;
+}> {
+  const authorized = results.filter((r) => r.authorize && r.canApplyFix);
+  if (!authorized.length) {
+    return {
+      updatedTracks: 0,
+      beatGridsFixed: 0,
+      waveformsFixed: 0,
+      lengthsSynced: 0,
+      cuesRealigned: 0,
+      backup: null,
+    };
+  }
+
+  const totalSteps = authorized.length + 2;
+  progress?.(0, totalSteps, 'Creating safety backup of Engine DJ m.db...');
+  await new Promise((r) => setTimeout(r, 12));
+
+  const backup = lib.backup();
+  let updatedTracks = 0;
+  let beatGridsFixed = 0;
+  let waveformsFixed = 0;
+  let lengthsSynced = 0;
+  let cuesRealigned = 0;
+
+  const chunkSize = authorized.length <= 12 ? 1 : 3;
+  for (let i = 0; i < authorized.length; i += chunkSize) {
+    const chunk = authorized.slice(i, i + chunkSize);
+    const payloadMap = new Map<
+      number,
+      {
+        beatData?: Uint8Array | null;
+        overviewWaveFormData?: Uint8Array | null;
+        trackData?: Uint8Array | null;
+        quickCues?: Uint8Array | null;
+        bpm?: number | null;
+        lengthSec?: number | null;
+      }
+    >();
+
+    for (const r of chunk) {
+      payloadMap.set(r.trackId, {
+        beatData: r.proposedBeatBlob,
+        overviewWaveFormData: r.proposedOverviewBlob,
+        trackData: r.proposedTrackDataBlob,
+        quickCues: r.authorizeSnapCues ? r.proposedQuickCuesBlob : null,
+        bpm: r.proposedTrackBpm,
+        lengthSec: r.proposedLengthSec,
+      });
+    }
+
+    const res = lib.applyBeatgridWaveformFixes(payloadMap);
+    updatedTracks += res.updatedTracks;
+    beatGridsFixed += res.beatGridsFixed;
+    waveformsFixed += res.waveformsFixed;
+    lengthsSynced += res.lengthsSynced;
+    cuesRealigned += res.cuesRealigned;
+
+    const doneCount = Math.min(authorized.length, i + chunk.length);
+    const lastTrack = chunk[chunk.length - 1];
+    progress?.(
+      doneCount + 1,
+      totalSteps,
+      `Fixing ${doneCount}/${authorized.length}: ${lastTrack.title || 'Track'}`
+    );
+    await new Promise((r) => setTimeout(r, 10));
+  }
+
+  progress?.(authorized.length + 1, totalSteps, 'Saving updated Engine DJ m.db to disk...');
+  return {
+    updatedTracks,
+    beatGridsFixed,
+    waveformsFixed,
+    lengthsSynced,
+    cuesRealigned,
+    backup,
+  };
+}
+

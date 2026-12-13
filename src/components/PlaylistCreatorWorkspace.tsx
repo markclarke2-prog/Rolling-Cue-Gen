@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronRight,
   Disc3,
+  Download,
   FolderPlus,
   ListMusic,
   ListOrdered,
@@ -27,6 +28,7 @@ import {
   startRcgDrag,
 } from '../core/dragDrop';
 import { EngineLibrary, PlaylistRow, TrackRow } from '../core/engineLib';
+import { exportM3u8 } from '../core/lexiconEngine';
 import { PlaylistPickerModal } from './PlaylistPickerModal';
 import {
   AnalyzedTrackMixItem,
@@ -43,6 +45,8 @@ import {
   AppSettings,
   PlaylistCreatorSettings,
 } from '../core/settingsStore';
+import { infoTip } from './InfoTooltip';
+import { WorkspaceProgressBar } from './WorkspaceProgressBar';
 
 interface PlaylistCreatorWorkspaceProps {
   lib: EngineLibrary | null;
@@ -69,6 +73,7 @@ interface PlaylistCreatorWorkspaceProps {
     updates: Map<number, Uint8Array>;
     beatUpdates: Map<number, { beatData: Uint8Array; bpm?: number }>;
     writeCuesAndBeatgrids: boolean;
+    onProgress?: (done: number, total: number, detail: string) => void;
   }) => Promise<void>;
   onClearMixMarks?: (trackIds: number[]) => Promise<void>;
   onExportDb?: () => Promise<void>;
@@ -136,6 +141,11 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
   const [playlistName, setPlaylistName] = useState<string>('');
   const [targetFolderId, setTargetFolderId] = useState<number | null>(null);
   const [committing, setCommitting] = useState<boolean>(false);
+  const [commitProgress, setCommitProgress] = useState<{
+    done: number;
+    total: number;
+    detail: string;
+  }>({ done: 0, total: 4, detail: '' });
 
   const [analyzing, setAnalyzing] = useState<boolean>(false);
   const [progress, setProgress] = useState<{ done: number; total: number; detail: string }>({
@@ -440,25 +450,43 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
           .map((id) => rowById.get(id))
           .filter((r): r is TrackRow => Boolean(r));
         if (plTracks.length > 0) {
-          const res = await analyzeTracksForMixPlaylist(lib, plTracks, cfg, audioSources);
-          setAnalysisResult((prev) => {
-            if (!prev) return res;
-            const byId = new Map(prev.items.map((it) => [it.track.id, it]));
-            for (const it of res.items) byId.set(it.track.id, it);
-            const mergedUpdates = new Map(prev.updates);
-            res.updates.forEach((v, k) => mergedUpdates.set(k, v));
-            const mergedBeats = new Map(prev.beatUpdates);
-            res.beatUpdates.forEach((v, k) => mergedBeats.set(k, v));
-            const mergedPreviews = new Map(prev.previews);
-            res.previews.forEach((v, k) => mergedPreviews.set(k, v));
-            return {
-              items: Array.from(byId.values()),
-              updates: mergedUpdates,
-              beatUpdates: mergedBeats,
-              previews: mergedPreviews,
-            };
-          });
-          onStatus(`Dropped playlist tracks (${plTracks.length}) into Mix Preview.`);
+          cancelRef.current = false;
+          setAnalyzing(true);
+          setProgress({ done: 0, total: plTracks.length, detail: 'Loading playlist tracks...' });
+          try {
+            const res = await analyzeTracksForMixPlaylist(
+              lib,
+              plTracks,
+              cfg,
+              audioSources,
+              (done, total, detail) => setProgress({ done, total, detail }),
+              () => cancelRef.current
+            );
+            if (cancelRef.current) {
+              onStatus('Dropped playlist analysis cancelled.');
+              return;
+            }
+            setAnalysisResult((prev) => {
+              if (!prev) return res;
+              const byId = new Map(prev.items.map((it) => [it.track.id, it]));
+              for (const it of res.items) byId.set(it.track.id, it);
+              const mergedUpdates = new Map(prev.updates);
+              res.updates.forEach((v, k) => mergedUpdates.set(k, v));
+              const mergedBeats = new Map(prev.beatUpdates);
+              res.beatUpdates.forEach((v, k) => mergedBeats.set(k, v));
+              const mergedPreviews = new Map(prev.previews);
+              res.previews.forEach((v, k) => mergedPreviews.set(k, v));
+              return {
+                items: Array.from(byId.values()),
+                updates: mergedUpdates,
+                beatUpdates: mergedBeats,
+                previews: mergedPreviews,
+              };
+            });
+            onStatus(`Dropped playlist tracks (${plTracks.length}) into Mix Preview.`);
+          } finally {
+            setAnalyzing(false);
+          }
         }
       }
       return;
@@ -477,31 +505,44 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
 
       let workingResult = analysisResult;
       if (missingTracks.length > 0) {
-        const extra = await analyzeTracksForMixPlaylist(
-          lib,
-          missingTracks,
-          cfg,
-          audioSources
-        );
-        if (!workingResult) {
-          workingResult = extra;
-        } else {
-          const byId = new Map(workingResult.items.map((it) => [it.track.id, it]));
-          for (const it of extra.items) byId.set(it.track.id, it);
-          const mergedUpdates = new Map(workingResult.updates);
-          extra.updates.forEach((v, k) => mergedUpdates.set(k, v));
-          const mergedBeats = new Map(workingResult.beatUpdates);
-          extra.beatUpdates.forEach((v, k) => mergedBeats.set(k, v));
-          const mergedPreviews = new Map(workingResult.previews);
-          extra.previews.forEach((v, k) => mergedPreviews.set(k, v));
-          workingResult = {
-            items: Array.from(byId.values()),
-            updates: mergedUpdates,
-            beatUpdates: mergedBeats,
-            previews: mergedPreviews,
-          };
+        cancelRef.current = false;
+        setAnalyzing(true);
+        setProgress({ done: 0, total: missingTracks.length, detail: 'Analysing dropped tracks...' });
+        try {
+          const extra = await analyzeTracksForMixPlaylist(
+            lib,
+            missingTracks,
+            cfg,
+            audioSources,
+            (done, total, detail) => setProgress({ done, total, detail }),
+            () => cancelRef.current
+          );
+          if (cancelRef.current) {
+            onStatus('Track drop analysis cancelled.');
+            return;
+          }
+          if (!workingResult) {
+            workingResult = extra;
+          } else {
+            const byId = new Map(workingResult.items.map((it) => [it.track.id, it]));
+            for (const it of extra.items) byId.set(it.track.id, it);
+            const mergedUpdates = new Map(workingResult.updates);
+            extra.updates.forEach((v, k) => mergedUpdates.set(k, v));
+            const mergedBeats = new Map(workingResult.beatUpdates);
+            extra.beatUpdates.forEach((v, k) => mergedBeats.set(k, v));
+            const mergedPreviews = new Map(workingResult.previews);
+            extra.previews.forEach((v, k) => mergedPreviews.set(k, v));
+            workingResult = {
+              items: Array.from(byId.values()),
+              updates: mergedUpdates,
+              beatUpdates: mergedBeats,
+              previews: mergedPreviews,
+            };
+          }
+          setAnalysisResult(workingResult);
+        } finally {
+          setAnalyzing(false);
         }
-        setAnalysisResult(workingResult);
       }
 
       const currentOrder =
@@ -561,6 +602,7 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
         : null;
 
     setCommitting(true);
+    setCommitProgress({ done: 0, total: 4, detail: 'Preparing Engine DJ playlist...' });
     try {
       await onCommitPlaylist({
         title: cleanName,
@@ -572,10 +614,31 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
         updates: filteredUpdates,
         beatUpdates: filteredBeats,
         writeCuesAndBeatgrids: mixCfg.writeCuesWithPlaylist,
+        onProgress: (done, total, detail) => setCommitProgress({ done, total, detail }),
       });
     } finally {
       setCommitting(false);
     }
+  };
+
+  const handleExportMixM3u8 = () => {
+    if (!orderedSummary || orderedSummary.entries.length === 0) return;
+    const baseName =
+      playlistName.trim() ||
+      (selectedPlaylistNames.length === 1
+        ? `${selectedPlaylistNames[0]} (Mix Order)`
+        : 'Auto Mix Playlist');
+    const orderedTracks = orderedSummary.entries.map((e) => e.item.track);
+    const m3u = exportM3u8(baseName, orderedTracks);
+    const safeName = baseName.replace(/[^a-z0-9_-]+/gi, '_').toLowerCase() || 'mix_playlist';
+    const blob = new Blob([m3u], { type: 'audio/x-mpegurl;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${safeName}.m3u8`;
+    a.click();
+    URL.revokeObjectURL(url);
+    onStatus(`Exported ${orderedTracks.length} track(s) in mix order to ${safeName}.m3u8`);
   };
 
   const scoreToneCls = (score: number) => {
@@ -630,12 +693,22 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
         {/* Selected Playlist Banner + Inline Viewing Switcher */}
         <div className="px-2.5 py-2 border-b border-[#e2e8f0] dark:border-slate-700 space-y-1.5 bg-[#ffffff] dark:bg-[#161f2e] shrink-0">
           <div className="flex items-center gap-1.5">
-            <label className="text-[11px] font-semibold text-[#4b586e] dark:text-slate-400 whitespace-nowrap shrink-0">
+            <label
+              {...infoTip(
+                'Viewing Scope',
+                'Choose whether the track selector lists tracks from selected Engine DJ playlist(s), only ticked tracks, or your entire library.'
+              )}
+              className="text-[11px] font-semibold text-[#4b586e] dark:text-slate-400 whitespace-nowrap shrink-0"
+            >
               Viewing:
             </label>
             <select
               aria-label="Viewing playlist or track scope"
               value={String(viewScope)}
+              {...infoTip(
+                'Playlist & Track Source',
+                'Pick a source playlist or collection scope to browse tracks before analysing and ordering your mix.'
+              )}
               onChange={(e) => {
                 const val = e.target.value;
                 if (val === 'selected_playlists' || val === 'ticked_only' || val === 'all') {
@@ -674,7 +747,10 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
               type="button"
               onClick={() => setShowPlaylistWindow(true)}
               disabled={!lib || playlists.length === 0}
-              title="Open full playlist tree & track preview window"
+              {...infoTip(
+                'Playlists Picker Window',
+                'Opens the full Engine DJ playlist folder tree so you can tick one or multiple playlists to combine into a mix set.'
+              )}
               className="px-2 py-1 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:bg-[#cbd5e1] disabled:text-[#64748b] dark:disabled:bg-slate-700 dark:disabled:text-slate-500 text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
             >
               <ListMusic size={12} />
@@ -691,6 +767,7 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
               {externalSelectedIds.size > 0 && (
                 <button
                   type="button"
+                  {...infoTip('Use Selection from Library', 'Populates this Playlist Creator pool with the currently selected tracks from Cue Generator or Dexicon.')}
                   onClick={handleImportExternal}
                   className="px-1.5 py-0.5 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] dark:bg-cyan-950/70 dark:hover:bg-cyan-900/70 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-200 text-[10.5px] font-semibold cursor-pointer whitespace-nowrap"
                 >
@@ -701,7 +778,7 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
                 <button
                   type="button"
                   onClick={handleSelectCurrentPlaylist}
-                  title="Select all tracks from the active playlist"
+                  {...infoTip('Select Active Playlist', 'Selects all tracks inside the currently focused Engine DJ playlist.')}
                   className="px-1.5 py-0.5 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 text-[10.5px] font-medium cursor-pointer whitespace-nowrap"
                 >
                   Active
@@ -717,13 +794,14 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
                   })
                 }
                 disabled={!filteredPoolRows.length}
-                title="Tick all tracks currently visible in this playlist box"
+                {...infoTip('Tick Visible Pool', 'Ticks every track currently shown in this playlist pool for analysis and ordering.')}
                 className="px-1.5 py-0.5 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 disabled:opacity-45 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 text-[10.5px] cursor-pointer whitespace-nowrap"
               >
                 Tick view
               </button>
               <button
                 type="button"
+                {...infoTip('Untick Visible Pool', 'Unticks all tracks currently visible in this playlist pool.')}
                 onClick={() =>
                   setPoolIds((prev) => {
                     const next = new Set(prev);
@@ -855,7 +933,7 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
                       <button
                         type="button"
                         onClick={() => onPlayTrack(t)}
-                        title="Play track preview"
+                        {...infoTip('Audition Track', 'Plays or pauses this track in the audio preview bar.')}
                         className="w-5 h-5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#0891b2] dark:text-cyan-400 flex items-center justify-center cursor-pointer"
                       >
                         <Play size={10} />
@@ -865,7 +943,7 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
                           <button
                             type="button"
                             onClick={() => onLoadDeckTrack('A', t)}
-                            title="Load into Dual Deck A"
+                            {...infoTip('Load Deck A', 'Stages this track onto Dual Deck A and opens the Dual Deck player.')}
                             className="w-5 h-5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950 border border-[#cbd5e1] dark:border-slate-600 text-[#0891b2] dark:text-cyan-400 font-mono-num text-[10px] font-bold flex items-center justify-center cursor-pointer"
                           >
                             A
@@ -873,7 +951,7 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
                           <button
                             type="button"
                             onClick={() => onLoadDeckTrack('B', t)}
-                            title="Load into Dual Deck B"
+                            {...infoTip('Load Deck B', 'Stages this track onto Dual Deck B and opens the Dual Deck player.')}
                             className="w-5 h-5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#d1fae5] dark:hover:bg-emerald-950 border border-[#cbd5e1] dark:border-slate-600 text-[#059669] dark:text-emerald-400 font-mono-num text-[10px] font-bold flex items-center justify-center cursor-pointer"
                           >
                             B
@@ -894,8 +972,11 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
             <button
               type="button"
               onClick={() => setShowMixRules((v) => !v)}
+              {...infoTip(
+                '2. Mix Ordering Rules',
+                'Expand or collapse energy flow curve, Camelot harmonic rules, max BPM/energy step limits, and cue-saving options.'
+              )}
               className="flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-[#0891b2] dark:text-cyan-400 hover:text-[#0c4a6e] dark:hover:text-cyan-300 cursor-pointer min-w-0"
-              title="Expand or collapse mix ordering settings"
             >
               {showMixRules ? (
                 <ChevronDown size={13} className="shrink-0" />
@@ -912,6 +993,10 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
             <button
               type="button"
               onClick={onOpenSettings}
+              {...infoTip(
+                'Cue Settings',
+                'Opens full cue generation, preset template, Fluid Beatgrid, and Playlist Creator settings.'
+              )}
               className="px-2 py-0.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-200 text-[10.5px] flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
             >
               <Settings size={10} />
@@ -922,7 +1007,12 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
           {showMixRules && (
             <div className="px-2.5 pb-2 space-y-1.5 max-h-[220px] overflow-y-auto border-t border-[#e2e8f0] dark:border-slate-700 pt-1.5">
               <div className="grid grid-cols-2 gap-1.5">
-                <div>
+                <div
+                  {...infoTip(
+                    'Energy Set Curve',
+                    'Shapes how track energy progresses across the mix: Warm-Up Ramp, Peak-Time Roller, Festival Drop Wave, or Slow Chill-Down.'
+                  )}
+                >
                   <label className="block text-[10.5px] font-medium text-[#4b586e] dark:text-slate-400 mb-0.5">
                     Energy Set Curve
                   </label>
@@ -941,7 +1031,12 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
                   </select>
                 </div>
 
-                <div>
+                <div
+                  {...infoTip(
+                    'Harmonic Rule (Camelot)',
+                    'Controls musical key compatibility when sequencing tracks: strict Camelot ±1 / relative A↔B locks, balanced, or free energy priority.'
+                  )}
+                >
                   <label className="block text-[10.5px] font-medium text-[#4b586e] dark:text-slate-400 mb-0.5">
                     Harmonic Rule (Camelot)
                   </label>
@@ -964,7 +1059,12 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
               </div>
 
               <div className="grid grid-cols-3 gap-1.5 items-end">
-                <div>
+                <div
+                  {...infoTip(
+                    'Max BPM Jump',
+                    'Maximum allowed percentage tempo change between consecutive tracks before warning or penalizing the transition.'
+                  )}
+                >
                   <label className="block text-[10.5px] font-medium text-[#4b586e] dark:text-slate-400 mb-0.5">
                     Max BPM Jump
                   </label>
@@ -982,7 +1082,12 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
                   </select>
                 </div>
 
-                <div>
+                <div
+                  {...infoTip(
+                    'Max Energy Step',
+                    'Limits how abruptly track energy intensity (1–10 scale) can rise or drop from one track to the next.'
+                  )}
+                >
                   <label className="block text-[10.5px] font-medium text-[#4b586e] dark:text-slate-400 mb-0.5">
                     Max Energy Step
                   </label>
@@ -1000,7 +1105,13 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
                   </select>
                 </div>
 
-                <label className="flex items-center gap-1.5 pb-1 cursor-pointer text-[11px] text-[#141b26] dark:text-slate-200 whitespace-nowrap">
+                <label
+                  {...infoTip(
+                    'Allow 0.5x / 2x BPM',
+                    'Permits double-time and half-time transitions (such as 70 BPM Trap ↔ 140 BPM Drum & Bass or Techno) as beatmatched pairs.'
+                  )}
+                  className="flex items-center gap-1.5 pb-1 cursor-pointer text-[11px] text-[#141b26] dark:text-slate-200 whitespace-nowrap"
+                >
                   <input
                     type="checkbox"
                     checked={mixCfg.allowHalfDoubleTime}
@@ -1014,7 +1125,12 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
               </div>
 
               {selectedTracks.length > 1 && (
-                <div>
+                <div
+                  {...infoTip(
+                    'Pin Opener Track (#1)',
+                    'Locks a chosen starting track at slot #1 and sequences the rest of the playlist outward from it.'
+                  )}
+                >
                   <label className="block text-[10.5px] font-medium text-[#4b586e] dark:text-slate-400 mb-0.5">
                     Pin Opener Track (#1)
                   </label>
@@ -1043,7 +1159,13 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
                 <span>{cfg.fluid_beatgrid ? 'Fluid Grid' : 'Fixed Grid'}</span>
               </div>
 
-              <label className="flex items-center gap-2 cursor-pointer text-[11px] text-[#141b26] dark:text-slate-200">
+              <label
+                {...infoTip(
+                  'Save Cues & Fluid Beatgrids',
+                  'When writing the playlist into Engine DJ m.db, also saves the freshly analysed hot cues and elastic beatgrids for those tracks.'
+                )}
+                className="flex items-center gap-2 cursor-pointer text-[11px] text-[#141b26] dark:text-slate-200"
+              >
                 <input
                   type="checkbox"
                   checked={mixCfg.writeCuesWithPlaylist}
@@ -1059,39 +1181,27 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
 
           <div className="px-2.5 pb-2 pt-1">
             {analyzing ? (
-              <div className="space-y-1">
-                <div className="flex items-center justify-between text-[11px] font-mono-num text-[#0c4a6e] dark:text-cyan-300">
-                  <span className="truncate">
-                    Analysing {progress.done}/{progress.total}: {progress.detail}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      cancelRef.current = true;
-                    }}
-                    className="text-[#dc2626] dark:text-red-400 font-semibold hover:underline cursor-pointer ml-2 shrink-0"
-                  >
-                    Stop
-                  </button>
-                </div>
-                <div className="w-full h-1.5 bg-[#e2e8f0] dark:bg-slate-700 rounded overflow-hidden">
-                  <div
-                    className="h-full bg-[#0891b2] transition-all"
-                    style={{
-                      width: `${
-                        progress.total > 0
-                          ? Math.round((progress.done / progress.total) * 100)
-                          : 0
-                      }%`,
-                    }}
-                  />
-                </div>
-              </div>
+              <WorkspaceProgressBar
+                compact
+                tone="cyan"
+                label="Analysing"
+                done={progress.done}
+                total={progress.total}
+                detail={progress.detail}
+                cancelLabel="Stop"
+                onCancel={() => {
+                  cancelRef.current = true;
+                }}
+              />
             ) : (
               <button
                 type="button"
                 disabled={!lib || selectedTracks.length === 0}
                 onClick={() => void handleAnalyzeAndOrder()}
+                {...infoTip(
+                  'Analyse & Build Mix Order',
+                  'Measures track energy curves, intro/outro phrase alignment, BPM, and Camelot keys to compute an optimal DJ transition order.'
+                )}
                 className="w-full py-1.5 px-3 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:bg-[#cbd5e1] dark:disabled:bg-slate-700 disabled:text-[#64748b] dark:disabled:text-slate-400 text-white font-semibold text-[12px] flex items-center justify-center gap-1.5 cursor-pointer shadow-xs transition-colors whitespace-nowrap"
               >
                 <Wand2 size={14} />
@@ -1138,7 +1248,10 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
                       .filter((id) => analysisResult.items.some((it) => it.track.id === id));
                     if (origIds.length > 0) setManualOrderIds(origIds);
                   }}
-                  title="Switch Mix Preview back to the original playlist track order"
+                  {...infoTip(
+                    'Original Order',
+                    'Switches the preview back to the original playlist order while keeping analysed mix scores and transition hints visible.'
+                  )}
                   className="px-2 py-0.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#4b586e] dark:text-slate-300 text-[11px] flex items-center gap-1 cursor-pointer whitespace-nowrap"
                 >
                   Original Order
@@ -1148,6 +1261,10 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
                 <button
                   type="button"
                   onClick={() => setManualOrderIds(null)}
+                  {...infoTip(
+                    'Re-optimize Order',
+                    'Restores the harmonic & energy-sorted sequence computed by the Playlist Creator solver.'
+                  )}
                   className="px-2 py-0.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#0891b2] dark:text-cyan-400 text-[11px] flex items-center gap-1 cursor-pointer whitespace-nowrap"
                 >
                   <RotateCcw size={10} />
@@ -1265,14 +1382,17 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
                     <div className="flex items-center gap-2.5 min-w-0 flex-1">
                       <div className="flex flex-col items-center shrink-0">
                         <span
-                          title={`Created mix position #${entry.position}`}
+                          {...infoTip(`Mix Position #${entry.position}`, `Slot #${entry.position} in the newly ordered harmonic/energy sequence.`)}
                           className="w-6 h-6 rounded bg-[#e0f2fe] dark:bg-cyan-950 text-[#0c4a6e] dark:text-cyan-300 font-mono-num text-[11.5px] font-bold flex items-center justify-center"
                         >
                           {entry.position}
                         </span>
                         {origPosById.has(t.id) && (
                           <span
-                            title={`Original playlist track position #${origPosById.get(t.id)}`}
+                            {...infoTip(
+                              `Original Slot #${origPosById.get(t.id)}`,
+                              'Preserved reference index showing where this track sat in the original Engine DJ playlist.'
+                            )}
                             className={`text-[9.5px] font-mono-num mt-0.5 ${
                               origPosById.get(t.id) !== entry.position
                                 ? 'text-[#64748b] dark:text-slate-400'
@@ -1295,7 +1415,7 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
                           )}
                           {/\[Mix #\d+/i.test(t.comment || '') && (
                             <span
-                              title={t.comment}
+                              {...infoTip('Saved Engine DJ Mix Tag', t.comment || 'Written into m.db Comment & playOrder.')}
                               className="px-1.5 py-0.2 rounded bg-[#ecfdf5] dark:bg-emerald-950 border border-[#a7f3d0] dark:border-emerald-800 text-[#047857] dark:text-emerald-300 font-mono-num text-[9.5px] font-semibold shrink-0"
                             >
                               {(t.comment || '').match(/\[Mix #[^\]]+\]/i)?.[0]}
@@ -1333,7 +1453,7 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
                         <button
                           type="button"
                           onClick={() => onPlayTrack(t)}
-                          title="Audition this track"
+                          {...infoTip('Audition Track', 'Plays this track in the main audio player.')}
                           className="w-6 h-6 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#0891b2] dark:text-cyan-400 flex items-center justify-center cursor-pointer"
                         >
                           <Play size={11} />
@@ -1342,7 +1462,7 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
                           type="button"
                           disabled={idx === 0}
                           onClick={() => handleMoveEntry(idx, -1)}
-                          title="Move track earlier in mix"
+                          {...infoTip('Move Track Earlier', 'Shifts this track one position earlier in the generated mix order.')}
                           className="w-6 h-6 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-200 disabled:opacity-35 flex items-center justify-center cursor-pointer"
                         >
                           <ArrowUp size={11} />
@@ -1351,7 +1471,7 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
                           type="button"
                           disabled={idx === orderedSummary.entries.length - 1}
                           onClick={() => handleMoveEntry(idx, 1)}
-                          title="Move track later in mix"
+                          {...infoTip('Move Track Later', 'Shifts this track one position later in the generated mix order.')}
                           className="w-6 h-6 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-200 disabled:opacity-35 flex items-center justify-center cursor-pointer"
                         >
                           <ArrowDown size={11} />
@@ -1362,7 +1482,7 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
                             setManualOrderIds(null);
                             setPinnedOpenerId((cur) => (cur === t.id ? null : t.id));
                           }}
-                          title="Pin as #1 Opener Track and re-solve mix chain"
+                          {...infoTip('Pin as #1 Opener', 'Locks this track at position #1 and re-solves the optimal mix chain from here.')}
                           className={`w-6 h-6 rounded border flex items-center justify-center cursor-pointer ${
                             pinnedOpenerId === t.id
                               ? 'bg-[#0891b2] border-[#0891b2] text-white'
@@ -1374,7 +1494,7 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
                         <button
                           type="button"
                           onClick={() => handleRemoveFromMix(t.id)}
-                          title="Remove track from this mix"
+                          {...infoTip('Remove from Mix Preview', 'Removes this track from the generated mix sequence without touching m.db.')}
                           className="w-6 h-6 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#fee2e2] dark:hover:bg-red-950 border border-[#cbd5e1] dark:border-slate-600 text-[#64748b] dark:text-slate-400 hover:text-[#dc2626] dark:hover:text-red-400 flex items-center justify-center cursor-pointer"
                         >
                           <Trash2 size={11} />
@@ -1406,7 +1526,7 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
                           const trackB = rowById.get(nextTrack.id) || nextTrack;
                           onStageDualDeckTransition(trackA, trackB);
                         }}
-                        title="Load this transition into Dual Decks with Auto-Beatmatch"
+                        {...infoTip('Audition Transition in Dual Decks', 'Loads Deck A and Deck B at their Mix-Out / Mix-In cues with Auto-Beatmatch active.')}
                         className="px-2 py-0.5 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950 border border-[#cbd5e1] dark:border-slate-600 text-[#0891b2] dark:text-cyan-400 font-semibold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
                       >
                         <Disc3 size={11} />
@@ -1422,11 +1542,25 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
 
         {/* Bottom Write Playlist to Engine DJ Commit Bar */}
         <div className="px-3 py-2 bg-[#ffffff] dark:bg-[#111927] border-t border-[#d6deea] dark:border-slate-700 space-y-1.5 text-[12px] shrink-0">
+          {committing && (
+            <WorkspaceProgressBar
+              compact
+              tone="emerald"
+              label="Saving Playlist"
+              done={commitProgress.done}
+              total={commitProgress.total}
+              detail={commitProgress.detail}
+            />
+          )}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
               <select
                 aria-label="Playlist database write mode"
                 value={saveTargetMode}
+                {...infoTip(
+                  'Database Write Mode',
+                  'Choose how to save: Create a new mix-ordered playlist (leaving original intact), Mark order in Comments/playOrder without altering playlists, or Overwrite an existing playlist.'
+                )}
                 onChange={(e) => {
                   const next = e.target.value as 'create' | 'mark_only' | 'overwrite';
                   setSaveTargetMode(next);
@@ -1467,7 +1601,10 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
                     onChange={(e) =>
                       setTargetFolderId(e.target.value ? Number(e.target.value) : null)
                     }
-                    title="Target parent folder in Engine DJ"
+                    {...infoTip(
+                      'Destination Playlist Folder',
+                      'Places the newly created Engine DJ playlist at top level or nested inside a selected parent playlist folder.'
+                    )}
                     className="bg-[#f8fafc] dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-600 rounded px-2 py-1.5 text-[#141b26] dark:text-slate-100 max-w-[180px]"
                   >
                     <option value="">Folder: Top Level</option>
@@ -1513,17 +1650,36 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
                 <button
                   type="button"
                   onClick={() => void onClearMixMarks(selectedTracks.map((t) => t.id))}
-                  title="Remove [Mix #01] tags and playOrder marks from selected tracks in m.db"
+                  {...infoTip(
+                    'Clear Mix Marks',
+                    'Removes [Mix #01] comment tags and playOrder sequence numbers from the selected tracks inside Engine DJ m.db.'
+                  )}
                   className="px-2.5 py-1.5 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#fee2e2] dark:hover:bg-red-950 border border-[#cbd5e1] dark:border-slate-600 text-[#4b586e] dark:text-slate-300 hover:text-[#dc2626] dark:hover:text-red-400 text-[11.5px] font-medium cursor-pointer whitespace-nowrap"
                 >
                   Clear Marks
                 </button>
               )}
+              <button
+                type="button"
+                disabled={!orderedSummary || orderedSummary.entries.length === 0}
+                onClick={handleExportMixM3u8}
+                {...infoTip(
+                  'Export .m3u8 Mix File',
+                  'Downloads your ordered mix playlist as a standard .m3u8 file without modifying Engine DJ m.db.'
+                )}
+                className="px-2.5 py-1.5 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 disabled:opacity-45 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 text-[12px] font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <Download size={12} />
+                Export .m3u8
+              </button>
               {onExportDb && lib && (
                 <button
                   type="button"
                   onClick={() => void onExportDb()}
-                  title="Save or download current m.db database file"
+                  {...infoTip(
+                    'Save m.db',
+                    'Saves or exports your current in-session Engine DJ database changes to disk.'
+                  )}
                   className="px-2.5 py-1.5 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 text-[12px] font-medium cursor-pointer whitespace-nowrap"
                 >
                   Save m.db...
@@ -1538,6 +1694,10 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
                   orderedSummary.entries.length === 0
                 }
                 onClick={() => void handleSavePlaylist()}
+                {...infoTip(
+                  'Write to Engine DJ DB',
+                  'Commits the ordered playlist, [Mix #01] sequence tags, and optional analysed hot cues/beatgrids into m.db with automatic backup.'
+                )}
                 className="px-4 py-1.5 rounded bg-[#059669] hover:bg-[#047857] disabled:bg-[#cbd5e1] dark:disabled:bg-slate-700 disabled:text-[#64748b] dark:disabled:text-slate-400 text-white font-semibold flex items-center gap-1.5 cursor-pointer shadow-xs transition-colors whitespace-nowrap shrink-0"
               >
                 <FolderPlus size={14} />
@@ -1554,8 +1714,11 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
 
           <div className="text-[11px] text-[#4b586e] dark:text-slate-400 flex flex-wrap items-center justify-between gap-2">
             <label
+              {...infoTip(
+                'Mark Created Mix Order in DB',
+                'Writes zero-padded [Mix #01 · Set Name] into Engine DJ Track Comments and sets Track.playOrder = 1..N while keeping your original playlist track order intact.'
+              )}
               className="flex items-center gap-1.5 cursor-pointer text-[#141b26] dark:text-slate-200"
-              title="Writes zero-padded [Mix #01 · Label] into Engine DJ Comments and sets Track.playOrder = 1..N while preserving any existing playlist's original order"
             >
               <input
                 type="checkbox"
