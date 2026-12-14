@@ -346,7 +346,11 @@ export async function hydrateBandCache(key: string): Promise<BandCurves | null> 
 }
 
 function toCurve(bands: BandCurves, hop: number): [number, number][] {
-  const peak = Math.max(...bands.full) || 1;
+  let maxVal = 0;
+  for (let i = 0; i < bands.full.length; i++) {
+    if (bands.full[i] > maxVal) maxVal = bands.full[i];
+  }
+  const peak = maxVal || 1;
   return bands.full.map((v, i) => [i * hop, Math.min(1.0, v / peak)]);
 }
 

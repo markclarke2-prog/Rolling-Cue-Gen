@@ -11,7 +11,7 @@ import {buildInstallerKitZip} from './scripts/installerZip';
 export default defineConfig(() => {
   const rootPkgPath = path.resolve(__dirname, 'package.json');
   const rootPkg = JSON.parse(fs.readFileSync(rootPkgPath, 'utf8'));
-  const appVersion = String(rootPkg.version || '1.7.2');
+  const appVersion = String(rootPkg.version || '2.1.0');
 
   const syncInstallerVersion = () => {
     const instPkgPath = path.resolve(__dirname, 'windows-installer/package.json');
@@ -175,7 +175,7 @@ export default defineConfig(() => {
             // Only update update.json to point at the .zip if a Windows .exe installer isn't already present here
             const hasExe = fs.existsSync(path.join(targetDir, exeName));
             const manifestPath = path.join(targetDir, 'update.json');
-            let existingNotes = `Rollin Cue Generator v2.0 (v${appVersion}) — Accurate Engine DJ beatgrid & overview waveform auditing (no Windows 48kHz audio-mixer false positives and true DB Before/After comparisons), persisted Auto-Loops writing, Beatgrid Lock protection across Playlist Creator, Fluid Beatgrid cue/mix-point snapping, keyboard 1–8 hot cue previewing, and full dark theme parity.`;
+            let existingNotes = `Rollin Cue Generator v2.1 (v${appVersion}) — Dual Deck 3-Band EQ Kills, Resonant Filter Sweep, Bass Swap A↔B, Auto-Loops, Beat-Jump & Live Mix Recorder (VU meter + timestamped tracklist); Genre-Aware Auto-Cue Profiles; Setlist Energy & Harmonic Flow Planner (+ Bridge Track suggestions); Pre-Gig Crate Preflight Checklist; Cue Normalizer, Colour Palette Remapper & Auto Outro Safety Loops; Audio Bitrate & Loudness (LUFS) Clipping Audits; Gig History & Unplayed Gems; Traktor NML, VirtualDJ XML & Serato .crate importers; Visual Multi-Rule Smart Crate Builder; and USB MIDI Controller Mapping (Web MIDI).`;
             let existingReleasePage =
               'https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases';
             if (fs.existsSync(manifestPath)) {

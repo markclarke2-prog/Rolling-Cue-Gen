@@ -96,7 +96,7 @@ export async function downloadInstallerZip(): Promise<void> {
   a.href = url;
   a.download = 'Rollin-Cue-Generator-Installer.zip';
   a.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
 export async function placeInstallerFolderOnDesktop(

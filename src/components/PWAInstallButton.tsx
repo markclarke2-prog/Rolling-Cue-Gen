@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
   Download,
@@ -22,6 +22,18 @@ export const PWAInstallButton: React.FC = () => {
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
   const [doneMsg, setDoneMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open]);
 
   // Already running inside the installed Windows .exe Electron desktop app
   if (isDesktopApp()) {
@@ -128,9 +140,9 @@ export const PWAInstallButton: React.FC = () => {
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-lg rounded-md bg-[#ffffff] dark:bg-[#161f2e] border border-[#d6deea] dark:border-slate-700 shadow-xl overflow-hidden text-[13px]"
+            className="w-full max-w-lg max-h-[90vh] rounded-md bg-[#ffffff] dark:bg-[#161f2e] border border-[#d6deea] dark:border-slate-700 shadow-xl flex flex-col overflow-hidden text-[13px]"
           >
-            <div className="px-5 py-3.5 border-b border-[#e2e8f0] dark:border-slate-700 flex items-center justify-between">
+            <div className="px-5 py-3.5 border-b border-[#e2e8f0] dark:border-slate-700 flex items-center justify-between shrink-0">
               <div className="font-semibold text-[15px] text-[#141b26] dark:text-slate-100">
                 Install Rollin Cue Generator
               </div>
@@ -143,7 +155,7 @@ export const PWAInstallButton: React.FC = () => {
               </button>
             </div>
 
-            <div className="p-5 space-y-4">
+            <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
               {/* Option 1: Web Install (Standalone PWA) */}
               <div className="rounded border border-[#e2e8f0] dark:border-slate-700 bg-[#f8fafc] dark:bg-[#0d1522] p-4 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
@@ -279,9 +291,9 @@ export const OfflineIndicator: React.FC = () => {
   if (isOnline) return null;
 
   return (
-    <div className="fixed bottom-3 right-4 z-50 flex items-center gap-2 rounded bg-[#fffbeb] dark:bg-amber-950/90 border border-[#f59e0b]/60 dark:border-amber-700 px-3 py-1.5 text-[12px] font-medium text-[#92400e] dark:text-amber-200 shadow-md">
-      <WifiOff size={13} />
-      Offline Mode — Running from cached local assets
+    <div className="inline-flex items-center gap-1.5 rounded bg-[#fffbeb] dark:bg-amber-950/90 border border-[#f59e0b]/60 dark:border-amber-700 px-2.5 py-0.5 text-[11px] font-medium text-[#92400e] dark:text-amber-200 shrink-0 whitespace-nowrap">
+      <WifiOff size={12} />
+      Offline Mode — Cached local assets
     </div>
   );
 };

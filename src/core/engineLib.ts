@@ -119,6 +119,9 @@ export interface BackupEntry {
   filename: string;
   timestamp: string;
   bytes: Uint8Array;
+  reason?: string;
+  trackCount?: number;
+  playlistCount?: number;
 }
 
 let sqlPromise: Promise<SqlJsStatic> | null = null;
@@ -1069,20 +1072,33 @@ export class EngineLibrary {
     };
   }
 
-  backup(): string {
+  backup(reason?: string): string {
     const now = new Date();
     const pad = (n: number) => String(n).padStart(2, '0');
     const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
     const baseName = this.dbPath.split(/[\\/]/).pop() || 'm.db';
     const filename = `${baseName}.bak-${stamp}`;
     const bytes = this.db.export();
+    let trackCount: number | undefined;
+    let playlistCount: number | undefined;
+    try {
+      const tr = this.queryOne(`SELECT COUNT(*) AS c FROM Track`);
+      const pl = this.queryOne(`SELECT COUNT(*) AS c FROM Playlist`);
+      trackCount = Number(tr?.c ?? 0);
+      playlistCount = Number(pl?.c ?? 0);
+    } catch {
+      // minimal schema
+    }
     this.backups.unshift({
       filename,
       timestamp: now.toLocaleTimeString(),
       bytes,
+      reason: reason || 'Database edit snapshot',
+      trackCount,
+      playlistCount,
     });
-    if (this.backups.length > 10) {
-      this.backups.length = 10;
+    if (this.backups.length > 20) {
+      this.backups.length = 20;
     }
     return filename;
   }
@@ -1767,6 +1783,7 @@ export class EngineLibrary {
         quickCues?: Uint8Array | null;
         bpm?: number | null;
         lengthSec?: number | null;
+        key?: number | null;
       }
     >
   ): {
@@ -1775,6 +1792,7 @@ export class EngineLibrary {
     waveformsFixed: number;
     lengthsSynced: number;
     cuesRealigned: number;
+    keysFixed: number;
   } {
     if (updates.size === 0) {
       return {
@@ -1783,6 +1801,7 @@ export class EngineLibrary {
         waveformsFixed: 0,
         lengthsSynced: 0,
         cuesRealigned: 0,
+        keysFixed: 0,
       };
     }
 
@@ -1796,6 +1815,7 @@ export class EngineLibrary {
     let waveformsFixed = 0;
     let lengthsSynced = 0;
     let cuesRealigned = 0;
+    let keysFixed = 0;
 
     this.db.run('BEGIN');
     try {
@@ -1891,6 +1911,14 @@ export class EngineLibrary {
             tParams.push(Math.round(payload.lengthSec));
           }
         }
+        if (payload.key !== undefined && payload.key !== null && payload.key >= 0 && payload.key < 24) {
+          const keyCol = tCols.get('key');
+          if (keyCol) {
+            tSets.push(`${keyCol}=?`);
+            tParams.push(Math.trunc(payload.key));
+            keysFixed += 1;
+          }
+        }
         const isAnaCol = tCols.get('isanalyzed');
         if (isAnaCol) {
           tSets.push(`${isAnaCol}=1`);
@@ -1921,6 +1949,7 @@ export class EngineLibrary {
         waveformsFixed,
         lengthsSynced,
         cuesRealigned,
+        keysFixed,
       };
     } catch (e) {
       try {
@@ -2722,32 +2751,25 @@ export class EngineLibrary {
   }
 
   /**
-   * Scan entire Engine DJ library for duplicate tracks by normalized (artist + title) or filename.
+   * Scan Engine DJ database (m.db) ONLY for duplicate file entries
+   * (identical normalized file paths or duplicate audio filenames).
+   * Does not read or touch local disk files/folders.
    */
   findLibraryDuplicates(): {
     key: string;
-    reason: 'title-artist' | 'filename';
+    reason: 'file-path' | 'filename';
     tracks: TrackRow[];
   }[] {
     const all = this.tracks();
-    const byNormTa = new Map<string, TrackRow[]>();
+    const byPath = new Map<string, TrackRow[]>();
     const byFilename = new Map<string, TrackRow[]>();
 
-    const clean = (s: string) =>
-      s
-        .toLowerCase()
-        .replace(/[\(\)\[\]]/g, ' ')
-        .replace(/[^a-z0-9]+/g, ' ')
-        .trim();
-
     for (const t of all) {
-      const nt = clean(t.title || '');
-      const na = clean(t.artist || '');
-      if (nt) {
-        const taKey = `${na}::${nt}`;
-        const arr = byNormTa.get(taKey) || [];
+      const normPath = normalizeFsPath(t.path || '').toLowerCase();
+      if (normPath) {
+        const arr = byPath.get(normPath) || [];
         arr.push(t);
-        byNormTa.set(taKey, arr);
+        byPath.set(normPath, arr);
       }
       const fn = (t.filename || t.path.split(/[\\/]/).pop() || '').toLowerCase().trim();
       if (fn) {
@@ -2759,16 +2781,16 @@ export class EngineLibrary {
 
     const groups: {
       key: string;
-      reason: 'title-artist' | 'filename';
+      reason: 'file-path' | 'filename';
       tracks: TrackRow[];
     }[] = [];
     const seenTrackSets = new Set<string>();
 
-    for (const [key, tracks] of byNormTa.entries()) {
+    for (const [key, tracks] of byPath.entries()) {
       if (tracks.length > 1) {
         const sig = tracks.map((x) => x.id).sort((a, b) => a - b).join(',');
         seenTrackSets.add(sig);
-        groups.push({ key, reason: 'title-artist', tracks });
+        groups.push({ key, reason: 'file-path', tracks });
       }
     }
     for (const [key, tracks] of byFilename.entries()) {
@@ -2780,6 +2802,256 @@ export class EngineLibrary {
       }
     }
     return groups;
+  }
+
+  /**
+   * Scan Engine DJ database (m.db) ONLY for duplicate folders:
+   * 1) Track source folders stored in Track.path (normalized duplicates or folders sharing audio filenames)
+   * 2) Duplicate playlist / crate folders in the Engine DJ Playlist table.
+   * Never reads or deletes anything on the local filesystem.
+   */
+  findLibraryDuplicateFolders(): {
+    trackFolderGroups: {
+      key: string;
+      reason: 'normalized-folder' | 'duplicate-folder-content';
+      folderName: string;
+      folders: {
+        folderPath: string;
+        trackCount: number;
+        trackIds: number[];
+        sharedFileCount: number;
+      }[];
+    }[];
+    playlistFolderGroups: {
+      key: string;
+      title: string;
+      reason: 'same-parent-name' | 'duplicate-playlist-folder';
+      playlists: PlaylistRow[];
+    }[];
+  } {
+    const all = this.tracks();
+
+    interface FolderBucket {
+      displayPath: string;
+      normPath: string;
+      folderBase: string;
+      trackIds: number[];
+      fileSet: Set<string>;
+    }
+
+    const rawDirMap = new Map<string, FolderBucket>();
+    for (const t of all) {
+      const cleanPath = normalizeFsPath(t.path || '');
+      if (!cleanPath) continue;
+      const dir = parentFsDir(cleanPath);
+      if (!dir) continue;
+      const normDir = dir.toLowerCase();
+      const folderBase = normDir.split('/').filter(Boolean).pop() || normDir;
+      const fn = (t.filename || cleanPath.split('/').pop() || '').toLowerCase().trim();
+
+      let bucket = rawDirMap.get(dir);
+      if (!bucket) {
+        bucket = {
+          displayPath: dir,
+          normPath: normDir,
+          folderBase,
+          trackIds: [],
+          fileSet: new Set<string>(),
+        };
+        rawDirMap.set(dir, bucket);
+      }
+      bucket.trackIds.push(t.id);
+      if (fn) bucket.fileSet.add(fn);
+    }
+
+    const trackFolderGroups: {
+      key: string;
+      reason: 'normalized-folder' | 'duplicate-folder-content';
+      folderName: string;
+      folders: {
+        folderPath: string;
+        trackCount: number;
+        trackIds: number[];
+        sharedFileCount: number;
+      }[];
+    }[] = [];
+
+    // 1) Same normalized folder path stored with different casing/separators in m.db
+    const byNormPath = new Map<string, FolderBucket[]>();
+    for (const b of rawDirMap.values()) {
+      const arr = byNormPath.get(b.normPath) || [];
+      arr.push(b);
+      byNormPath.set(b.normPath, arr);
+    }
+    for (const [normPath, list] of byNormPath.entries()) {
+      if (list.length > 1) {
+        trackFolderGroups.push({
+          key: `norm:${normPath}`,
+          reason: 'normalized-folder',
+          folderName: list[0].folderBase,
+          folders: list.map((b) => ({
+            folderPath: b.displayPath,
+            trackCount: b.trackIds.length,
+            trackIds: b.trackIds,
+            sharedFileCount: b.fileSet.size,
+          })),
+        });
+      }
+    }
+
+    // 2) Distinct folder paths in m.db sharing duplicate filenames / mirrored folder names
+    const uniqueNormBuckets = Array.from(byNormPath.values()).map((arr) => {
+      if (arr.length === 1) return arr[0];
+      const mergedIds: number[] = [];
+      const mergedFiles = new Set<string>();
+      for (const b of arr) {
+        mergedIds.push(...b.trackIds);
+        for (const f of b.fileSet) mergedFiles.add(f);
+      }
+      return {
+        displayPath: arr[0].displayPath,
+        normPath: arr[0].normPath,
+        folderBase: arr[0].folderBase,
+        trackIds: mergedIds,
+        fileSet: mergedFiles,
+      };
+    });
+
+    // Index folders by filename so comparison stays O(files * small fanout)
+    const foldersByFile = new Map<string, number[]>();
+    uniqueNormBuckets.forEach((b, idx) => {
+      for (const f of b.fileSet) {
+        const arr = foldersByFile.get(f) || [];
+        arr.push(idx);
+        foldersByFile.set(f, arr);
+      }
+    });
+
+    const pairOverlap = new Map<string, number>();
+    for (const idxs of foldersByFile.values()) {
+      if (idxs.length < 2 || idxs.length > 40) continue;
+      for (let i = 0; i < idxs.length; i++) {
+        for (let j = i + 1; j < idxs.length; j++) {
+          const a = Math.min(idxs[i], idxs[j]);
+          const b = Math.max(idxs[i], idxs[j]);
+          const k = `${a}:${b}`;
+          pairOverlap.set(k, (pairOverlap.get(k) || 0) + 1);
+        }
+      }
+    }
+
+    // Union folders that share significant duplicate files or matching folder name + overlap
+    const parent = uniqueNormBuckets.map((_, i) => i);
+    const find = (x: number): number => {
+      while (parent[x] !== x) {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+      }
+      return x;
+    };
+    const unite = (a: number, b: number) => {
+      const ra = find(a);
+      const rb = find(b);
+      if (ra !== rb) parent[rb] = ra;
+    };
+
+    const maxSharedForFolder = new Map<number, number>();
+    for (const [k, shared] of pairOverlap.entries()) {
+      const [ai, bi] = k.split(':').map(Number);
+      const fa = uniqueNormBuckets[ai];
+      const fb = uniqueNormBuckets[bi];
+      const minFiles = Math.min(fa.fileSet.size, fb.fileSet.size);
+      const sameName = fa.folderBase && fa.folderBase === fb.folderBase;
+      const isDupFolder =
+        (sameName && shared >= 1) ||
+        shared >= 2 ||
+        (minFiles > 0 && shared / minFiles >= 0.5 && shared >= 1);
+      if (isDupFolder) {
+        unite(ai, bi);
+        maxSharedForFolder.set(ai, Math.max(maxSharedForFolder.get(ai) || 0, shared));
+        maxSharedForFolder.set(bi, Math.max(maxSharedForFolder.get(bi) || 0, shared));
+      }
+    }
+
+    const components = new Map<number, number[]>();
+    for (let i = 0; i < uniqueNormBuckets.length; i++) {
+      const root = find(i);
+      const arr = components.get(root) || [];
+      arr.push(i);
+      components.set(root, arr);
+    }
+
+    for (const idxs of components.values()) {
+      if (idxs.length < 2) continue;
+      const folders = idxs
+        .map((i) => ({
+          folderPath: uniqueNormBuckets[i].displayPath,
+          trackCount: uniqueNormBuckets[i].trackIds.length,
+          trackIds: uniqueNormBuckets[i].trackIds,
+          sharedFileCount: maxSharedForFolder.get(i) || 0,
+        }))
+        .sort((a, b) => b.trackCount - a.trackCount);
+
+      trackFolderGroups.push({
+        key: `content:${folders.map((f) => f.folderPath).join('|')}`,
+        reason: 'duplicate-folder-content',
+        folderName: uniqueNormBuckets[idxs[0]].folderBase,
+        folders,
+      });
+    }
+
+    // 3) Duplicate Playlist / Crate Folders inside Engine DJ Playlist table (m.db)
+    const allPlaylists = this.playlists();
+    const byParentTitle = new Map<string, PlaylistRow[]>();
+    const byGlobalTitle = new Map<string, PlaylistRow[]>();
+    for (const p of allPlaylists) {
+      const cleanTitle = (p.title || '').trim().toLowerCase();
+      if (!cleanTitle) continue;
+      const ptKey = `${p.parent ?? 'root'}::${cleanTitle}`;
+      const ptArr = byParentTitle.get(ptKey) || [];
+      ptArr.push(p);
+      byParentTitle.set(ptKey, ptArr);
+
+      const gArr = byGlobalTitle.get(cleanTitle) || [];
+      gArr.push(p);
+      byGlobalTitle.set(cleanTitle, gArr);
+    }
+
+    const playlistFolderGroups: {
+      key: string;
+      title: string;
+      reason: 'same-parent-name' | 'duplicate-playlist-folder';
+      playlists: PlaylistRow[];
+    }[] = [];
+    const seenPlaylistSigs = new Set<string>();
+
+    for (const [key, list] of byParentTitle.entries()) {
+      if (list.length > 1) {
+        const sig = list.map((x) => x.id).sort((a, b) => a - b).join(',');
+        seenPlaylistSigs.add(sig);
+        playlistFolderGroups.push({
+          key: `pt:${key}`,
+          title: list[0].title,
+          reason: 'same-parent-name',
+          playlists: list,
+        });
+      }
+    }
+    for (const [key, list] of byGlobalTitle.entries()) {
+      if (list.length > 1) {
+        const sig = list.map((x) => x.id).sort((a, b) => a - b).join(',');
+        if (!seenPlaylistSigs.has(sig)) {
+          playlistFolderGroups.push({
+            key: `gl:${key}`,
+            title: list[0].title,
+            reason: 'duplicate-playlist-folder',
+            playlists: list,
+          });
+        }
+      }
+    }
+
+    return { trackFolderGroups, playlistFolderGroups };
   }
 
   /**

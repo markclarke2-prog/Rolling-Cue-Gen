@@ -8,13 +8,19 @@
  */
 
 import {
+  BeatMarker,
   DEFAULT_COLOURS,
   EngineLibrary,
+  LoopSlot,
   PlaylistRow,
   QuickCueSlot,
   TrackRow,
+  buildBeatData,
   decodeBeatData,
+  decodeLoops,
   decodeQuickCues,
+  encodeBeatData,
+  encodeLoops,
   encodeQuickCues,
 } from './engineLib';
 import { KEY_NAMES, existingCueCount, keyName } from './planRunner';
@@ -33,10 +39,14 @@ export type EditableTagField =
 export type DexiconRecipeId =
   | 'clean_whitespace'
   | 'title_case'
+  | 'fix_all_caps'
   | 'parse_filename'
+  | 'extract_remixer'
   | 'swap_artist_title'
   | 'strip_promo_junk'
-  | 'normalize_genres';
+  | 'strip_bitrate_clutter'
+  | 'normalize_genres'
+  | 'extract_year';
 
 export interface DexiconRecipeInfo {
   id: DexiconRecipeId;
@@ -56,9 +66,19 @@ export const DEXICON_RECIPES: DexiconRecipeInfo[] = [
     description: 'Normalize Title, Artist, Album, and Genre capitalization while keeping DJ terms like VIP, UK, EP, DJ, BPM uppercase.',
   },
   {
+    id: 'fix_all_caps',
+    label: 'Fix ALL CAPS / lowercase tags',
+    description: 'Targets tracks stuck in ALL CAPS or all lowercase and converts them to clean DJ Title Case without altering properly cased tracks.',
+  },
+  {
     id: 'parse_filename',
     label: 'Extract Artist & Title from filename',
     description: 'Split "01 - Artist - Title [128 BPM].mp3" into clean Artist & Title tags.',
+  },
+  {
+    id: 'extract_remixer',
+    label: 'Extract Remixer into Remixer tag',
+    description: 'Parses "(XYZ Remix)", "[ABC Bootleg]", or "(Foo VIP Edit)" from Title into the dedicated Remixer field.',
   },
   {
     id: 'swap_artist_title',
@@ -71,9 +91,19 @@ export const DEXICON_RECIPES: DexiconRecipeInfo[] = [
     description: 'Remove www.* links, Promo Only, [Clean]/[Dirty] clutter, and rip tags from Title & Comment.',
   },
   {
+    id: 'strip_bitrate_clutter',
+    label: 'Strip [320kbps] / [FLAC] / BPM junk',
+    description: 'Removes [320kbps], (320), [FLAC], [WAV], (HQ), [128 BPM], and download-site clutter from Title, Artist, Album & Comment.',
+  },
+  {
     id: 'normalize_genres',
     label: 'Standardize DJ genres',
     description: 'Normalize common genre variations (e.g., dnb -> Drum & Bass, techhouse -> Tech House, hiphop -> Hip-Hop).',
+  },
+  {
+    id: 'extract_year',
+    label: 'Fill missing Year from Album / Title',
+    description: 'Detects 4-digit release years like (2024) or [1998] in Album, Title, or Comment when Year is empty.',
   },
 ];
 
@@ -81,7 +111,7 @@ export interface TagPatchPreview {
   trackId: number;
   title: string;
   changes: {
-    field: EditableTagField;
+    field: EditableTagField | 'year';
     before: string;
     after: string;
   }[];
@@ -192,54 +222,147 @@ function parseFilenameToArtistTitle(track: TrackRow): { artist: string; title: s
   return { artist: track.artist || '', title: base };
 }
 
+function stripBitrateClutter(input: string): string {
+  return (input || '')
+    .replace(/[\[(]\s*(?:320\s*kbps|256\s*kbps|192\s*kbps|128\s*kbps|320|flac|wav|aiff|mp3|hq|mastered|unmastered|free download|free dl|beatport|traxsource|junodownload|\d{2,3}(?:\.\d+)?\s*bpm)\s*[\])]/gi, '')
+    .replace(/\b(?:320kbps|free\s*download|beatport\.com|zippyshare|mp3juices)\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isAllCapsOrAllLower(s: string): boolean {
+  const letters = (s || '').replace(/[^A-Za-z\u00C0-\u024F]/g, '');
+  if (letters.length < 3) return false;
+  return letters === letters.toUpperCase() || letters === letters.toLowerCase();
+}
+
+function extractRemixerFromTitle(title: string): string | null {
+  const m = (title || '').match(
+    /[\[(]\s*([^\]()]{2,48}?)\s+(?:remix|rmx|bootleg|rework|refix|vip\s*edit|club\s*mix|dub\s*mix|edit)\s*[\])]/i
+  );
+  if (!m) return null;
+  const cand = m[1].trim();
+  if (!cand || /^(original|extended|radio|club|short|clean|dirty|intro|outro|instrumental|acapella|vip)$/i.test(cand)) {
+    return null;
+  }
+  return cand;
+}
+
+function extractReleaseYear(track: TrackRow): number | null {
+  if (track.year && track.year >= 1950 && track.year <= 2099) return null;
+  const hay = `${track.album || ''} ${track.title || ''} ${track.comment || ''}`;
+  const m = hay.match(/(?:[\[(]|\b)((?:19[5-9]\d|20[0-3]\d))(?:[\])]|\b)/);
+  if (!m) return null;
+  const yr = parseInt(m[1], 10);
+  return yr >= 1950 && yr <= 2035 ? yr : null;
+}
+
+function applySingleRecipeToTrack(
+  t: TrackRow,
+  recipe: DexiconRecipeId
+): Partial<TrackRow> {
+  const patch: Partial<TrackRow> = {};
+  const setIfDiff = <K extends EditableTagField>(field: K, nextVal: string) => {
+    const before = String(t[field] ?? '');
+    if (nextVal !== before) {
+      patch[field] = nextVal;
+    }
+  };
+
+  if (recipe === 'clean_whitespace') {
+    for (const f of ['title', 'artist', 'album', 'genre', 'label', 'comment', 'remixer', 'composer'] as EditableTagField[]) {
+      setIfDiff(f, cleanSpacesAndUnderscores(String(t[f] ?? '')));
+    }
+  } else if (recipe === 'title_case') {
+    for (const f of ['title', 'artist', 'album', 'genre'] as EditableTagField[]) {
+      setIfDiff(f, toSmartTitleCase(String(t[f] ?? '')));
+    }
+  } else if (recipe === 'fix_all_caps') {
+    for (const f of ['title', 'artist', 'album', 'genre'] as EditableTagField[]) {
+      const val = String(t[f] ?? '');
+      if (isAllCapsOrAllLower(val)) {
+        setIfDiff(f, toSmartTitleCase(val));
+      }
+    }
+  } else if (recipe === 'parse_filename') {
+    const parsed = parseFilenameToArtistTitle(t);
+    if (parsed) {
+      if (parsed.artist) setIfDiff('artist', parsed.artist);
+      if (parsed.title) setIfDiff('title', parsed.title);
+    }
+  } else if (recipe === 'extract_remixer') {
+    if (!t.remixer?.trim()) {
+      const remixer = extractRemixerFromTitle(t.title || '');
+      if (remixer) setIfDiff('remixer', remixer);
+    }
+  } else if (recipe === 'swap_artist_title') {
+    setIfDiff('title', t.artist || '');
+    setIfDiff('artist', t.title || '');
+  } else if (recipe === 'strip_promo_junk') {
+    setIfDiff('title', stripPromoText(t.title || ''));
+    setIfDiff('comment', stripPromoText(t.comment || ''));
+  } else if (recipe === 'strip_bitrate_clutter') {
+    for (const f of ['title', 'artist', 'album', 'comment'] as EditableTagField[]) {
+      setIfDiff(f, stripBitrateClutter(String(t[f] ?? '')));
+    }
+  } else if (recipe === 'normalize_genres') {
+    setIfDiff('genre', normalizeGenre(t.genre || ''));
+  } else if (recipe === 'extract_year') {
+    const yr = extractReleaseYear(t);
+    if (yr !== null) {
+      patch.year = yr;
+    }
+  }
+
+  return patch;
+}
+
 export function previewDexiconRecipe(
   tracks: TrackRow[],
   recipe: DexiconRecipeId
 ): TagPatchPreview[] {
+  return previewSmartCleanupBundle(tracks, [recipe]);
+}
+
+export function previewSmartCleanupBundle(
+  tracks: TrackRow[],
+  recipes: DexiconRecipeId[]
+): TagPatchPreview[] {
+  if (!recipes.length) return [];
   const previews: TagPatchPreview[] = [];
 
-  for (const t of tracks) {
+  for (const orig of tracks) {
+    let working: TrackRow = { ...orig };
+    for (const recipe of recipes) {
+      const stepPatch = applySingleRecipeToTrack(working, recipe);
+      if (Object.keys(stepPatch).length > 0) {
+        working = { ...working, ...stepPatch };
+      }
+    }
+
     const patch: Partial<TrackRow> = {};
     const changes: TagPatchPreview['changes'] = [];
-
-    const checkField = (field: EditableTagField, nextVal: string) => {
-      const before = String(t[field] ?? '');
-      if (nextVal !== before) {
-        patch[field] = nextVal;
-        changes.push({ field, before, after: nextVal });
+    for (const f of ['title', 'artist', 'album', 'genre', 'label', 'comment', 'remixer', 'composer'] as EditableTagField[]) {
+      const before = String(orig[f] ?? '');
+      const after = String(working[f] ?? '');
+      if (after !== before) {
+        patch[f] = after;
+        changes.push({ field: f, before, after });
       }
-    };
-
-    if (recipe === 'clean_whitespace') {
-      for (const f of ['title', 'artist', 'album', 'genre', 'label', 'comment', 'remixer', 'composer'] as EditableTagField[]) {
-        checkField(f, cleanSpacesAndUnderscores(String(t[f] ?? '')));
-      }
-    } else if (recipe === 'title_case') {
-      for (const f of ['title', 'artist', 'album', 'genre'] as EditableTagField[]) {
-        checkField(f, toSmartTitleCase(String(t[f] ?? '')));
-      }
-    } else if (recipe === 'parse_filename') {
-      const parsed = parseFilenameToArtistTitle(t);
-      if (parsed) {
-        if (parsed.artist) checkField('artist', parsed.artist);
-        if (parsed.title) checkField('title', parsed.title);
-      }
-    } else if (recipe === 'swap_artist_title') {
-      const nextTitle = t.artist || '';
-      const nextArtist = t.title || '';
-      checkField('title', nextTitle);
-      checkField('artist', nextArtist);
-    } else if (recipe === 'strip_promo_junk') {
-      checkField('title', stripPromoText(t.title || ''));
-      checkField('comment', stripPromoText(t.comment || ''));
-    } else if (recipe === 'normalize_genres') {
-      checkField('genre', normalizeGenre(t.genre || ''));
+    }
+    if ((working.year ?? null) !== (orig.year ?? null)) {
+      patch.year = working.year ?? null;
+      changes.push({
+        field: 'year',
+        before: orig.year ? String(orig.year) : '',
+        after: working.year ? String(working.year) : '',
+      });
     }
 
     if (changes.length > 0) {
       previews.push({
-        trackId: t.id,
-        title: t.title || t.filename || `Track #${t.id}`,
+        trackId: orig.id,
+        title: orig.title || orig.filename || `Track #${orig.id}`,
         changes,
         patch,
       });
@@ -400,15 +523,6 @@ function escapeXml(str: string): string {
     .replace(/'/g, '&apos;');
 }
 
-function unescapeXml(str: string): string {
-  return (str || '')
-    .replace(/&apos;/g, "'")
-    .replace(/&quot;/g, '"')
-    .replace(/&gt;/g, '>')
-    .replace(/&lt;/g, '<')
-    .replace(/&amp;/g, '&');
-}
-
 function filePathToFileUri(rawPath: string): string {
   const clean = (rawPath || '').replace(/\\/g, '/');
   if (!clean) return 'file://localhost/';
@@ -449,6 +563,7 @@ export function exportRekordboxXml(
     const beat = pd?.beatData ? decodeBeatData(pd.beatData) : null;
     const sr = beat?.sample_rate || t.sample_rate || 44100;
     const qc = pd?.quickCues ? decodeQuickCues(pd.quickCues) : null;
+    const loops = pd?.loops ? decodeLoops(pd.loops, pd.activeOnLoadLoops ?? 0) : null;
     const tonality = keyName(t.key);
     const bpmStr = t.bpmAnalyzed ? (Math.round(t.bpmAnalyzed * 100) / 100).toFixed(2) : '0.00';
 
@@ -475,10 +590,40 @@ export function exportRekordboxXml(
     ];
 
     lines.push(`    <TRACK ${attrs.join(' ')}>`);
-    if (Number(bpmStr) > 0) {
-      const inizio = beat?.grid?.length ? Math.max(0, beat.grid[0].pos / sr).toFixed(3) : '0.000';
-      lines.push(`      <TEMPO Inizio="${inizio}" Bpm="${bpmStr}" Metro="4/4" Battito="1"/>`);
+    // Export full beatgrid anchors (supports multi-tempo Fluid Beatgrids as well as steady grids)
+    if (beat && beat.grid && beat.grid.length >= 2) {
+      let emittedTempo = false;
+      for (let gi = 0; gi < beat.grid.length - 1; gi++) {
+        const m0 = beat.grid[gi];
+        const m1 = beat.grid[gi + 1];
+        const dBeats = m1.beat - m0.beat;
+        const dSec = (m1.pos - m0.pos) / sr;
+        if (dBeats <= 0 || dSec <= 0) continue;
+        const segBpm = (dBeats / dSec) * 60;
+        if (!Number.isFinite(segBpm) || segBpm < 30 || segBpm > 300) continue;
+        // Shift negative pre-roll anchor forward to first non-negative downbeat
+        let anchorPos = m0.pos;
+        let anchorBeat = m0.beat;
+        const spb = (sr * 60) / segBpm;
+        if (anchorPos < 0 && spb > 0) {
+          const skipBeats = Math.ceil(-anchorPos / spb);
+          anchorPos += skipBeats * spb;
+          anchorBeat += skipBeats;
+        }
+        const battito = (((Math.round(anchorBeat) % 4) + 4) % 4) + 1;
+        lines.push(
+          `      <TEMPO Inizio="${Math.max(0, anchorPos / sr).toFixed(3)}" Bpm="${segBpm.toFixed(2)}" Metro="4/4" Battito="${battito}"/>`
+        );
+        emittedTempo = true;
+      }
+      if (!emittedTempo && Number(bpmStr) > 0) {
+        lines.push(`      <TEMPO Inizio="0.000" Bpm="${bpmStr}" Metro="4/4" Battito="1"/>`);
+      }
+    } else if (Number(bpmStr) > 0) {
+      lines.push(`      <TEMPO Inizio="0.000" Bpm="${bpmStr}" Metro="4/4" Battito="1"/>`);
     }
+
+    // Export Hot Cues (Type="0", Num 0..7)
     if (qc) {
       qc.cues.forEach((c, idx) => {
         if (c.pos < 0 || Number.isNaN(c.pos)) return;
@@ -488,6 +633,21 @@ export function exportRekordboxXml(
         const b = c.colour?.[3] ?? DEFAULT_COLOURS[idx][3];
         lines.push(
           `      <POSITION_MARK Name="${escapeXml(c.label || `Cue ${idx + 1}`)}" Type="0" Start="${sec}" Num="${idx}" Red="${r}" Green="${g}" Blue="${b}"/>`
+        );
+      });
+    }
+
+    // Export Saved Loops (Type="4" with Start & End)
+    if (loops) {
+      loops.forEach((lp, idx) => {
+        if (!lp.isStartSet || !lp.isEndSet || lp.startPos < 0 || lp.endPos <= lp.startPos) return;
+        const startSec = Math.max(0, lp.startPos / sr).toFixed(3);
+        const endSec = Math.max(0, lp.endPos / sr).toFixed(3);
+        const r = lp.colour?.[1] ?? DEFAULT_COLOURS[idx % DEFAULT_COLOURS.length][1];
+        const g = lp.colour?.[2] ?? DEFAULT_COLOURS[idx % DEFAULT_COLOURS.length][2];
+        const b = lp.colour?.[3] ?? DEFAULT_COLOURS[idx % DEFAULT_COLOURS.length][3];
+        lines.push(
+          `      <POSITION_MARK Name="${escapeXml(lp.label || `Loop ${idx + 1}`)}" Type="4" Start="${startSec}" End="${endSec}" Num="${idx}" Red="${r}" Green="${g}" Blue="${b}"/>`
         );
       });
     }
@@ -533,10 +693,269 @@ export function exportRekordboxXml(
   return lines.join('\n');
 }
 
-function getXmlAttr(tagText: string, attrName: string): string {
-  const re = new RegExp(`\\b${attrName}\\s*=\\s*"([^"]*)"`, 'i');
-  const m = tagText.match(re);
-  return m ? unescapeXml(m[1]) : '';
+export interface RekordboxXmlImportPlan {
+  totalXmlTracks: number;
+  matchedTracks: number;
+  unmatchedTracks: number;
+  metadataTracks: number;
+  cueTracks: number;
+  loopTracks: number;
+  beatgridTracks: number;
+  playlistCount: number;
+}
+
+interface ParsedXmlTrack {
+  xmlId: string;
+  name: string;
+  artist: string;
+  album: string;
+  genre: string;
+  label: string;
+  comments: string;
+  composer: string;
+  remixer: string;
+  yearStr: string;
+  bpmStr: string;
+  tonality: string;
+  ratingStr: string;
+  location: string;
+  tempos: { inizio: number; bpm: number; battito: number }[];
+  marks: {
+    name: string;
+    type: number;
+    start: number;
+    end: number;
+    num: number;
+    r: number;
+    g: number;
+    b: number;
+  }[];
+}
+
+interface ParsedXmlPlaylistNode {
+  name: string;
+  type: '0' | '1';
+  trackKeys: string[];
+  children: ParsedXmlPlaylistNode[];
+}
+
+function parseRekordboxXmlDom(xmlText: string): {
+  tracks: ParsedXmlTrack[];
+  playlists: ParsedXmlPlaylistNode[];
+} {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(xmlText, 'application/xml');
+  const parseErr = doc.querySelector('parsererror');
+  if (parseErr) {
+    throw new Error('Invalid Rekordbox XML file (XML parse error).');
+  }
+
+  const tracks: ParsedXmlTrack[] = [];
+  const colTrackNodes = doc.querySelectorAll('COLLECTION > TRACK');
+  colTrackNodes.forEach((el) => {
+    const tempos: ParsedXmlTrack['tempos'] = [];
+    el.querySelectorAll('TEMPO').forEach((tEl) => {
+      const inizio = parseFloat(tEl.getAttribute('Inizio') || '0');
+      const bpm = parseFloat(tEl.getAttribute('Bpm') || '0');
+      const battito = parseInt(tEl.getAttribute('Battito') || '1', 10);
+      if (Number.isFinite(inizio) && Number.isFinite(bpm) && bpm > 20 && bpm < 300) {
+        tempos.push({
+          inizio: Math.max(0, inizio),
+          bpm,
+          battito: Number.isFinite(battito) ? battito : 1,
+        });
+      }
+    });
+
+    const marks: ParsedXmlTrack['marks'] = [];
+    el.querySelectorAll('POSITION_MARK').forEach((pEl) => {
+      const type = parseInt(pEl.getAttribute('Type') || '0', 10);
+      const start = parseFloat(pEl.getAttribute('Start') || '-1');
+      const end = parseFloat(pEl.getAttribute('End') || '-1');
+      const num = parseInt(pEl.getAttribute('Num') || '-1', 10);
+      const r = parseInt(pEl.getAttribute('Red') || 'NaN', 10);
+      const g = parseInt(pEl.getAttribute('Green') || 'NaN', 10);
+      const b = parseInt(pEl.getAttribute('Blue') || 'NaN', 10);
+      marks.push({
+        name: pEl.getAttribute('Name') || '',
+        type: Number.isFinite(type) ? type : 0,
+        start,
+        end,
+        num,
+        r,
+        g,
+        b,
+      });
+    });
+
+    tracks.push({
+      xmlId: el.getAttribute('TrackID') || '',
+      name: el.getAttribute('Name') || '',
+      artist: el.getAttribute('Artist') || '',
+      album: el.getAttribute('Album') || '',
+      genre: el.getAttribute('Genre') || '',
+      label: el.getAttribute('Grouping') || '',
+      comments: el.getAttribute('Comments') || '',
+      composer: el.getAttribute('Composer') || '',
+      remixer: el.getAttribute('Remixer') || '',
+      yearStr: el.getAttribute('Year') || '',
+      bpmStr: el.getAttribute('AverageBpm') || '',
+      tonality: el.getAttribute('Tonality') || '',
+      ratingStr: el.getAttribute('Rating') || '',
+      location: el.getAttribute('Location') || '',
+      tempos,
+      marks,
+    });
+  });
+
+  const parseNode = (el: Element): ParsedXmlPlaylistNode => {
+    const type = el.getAttribute('Type') === '0' ? '0' : '1';
+    const name = el.getAttribute('Name') || 'Imported Playlist';
+    const trackKeys: string[] = [];
+    const children: ParsedXmlPlaylistNode[] = [];
+    for (const child of Array.from(el.children)) {
+      if (child.tagName.toUpperCase() === 'TRACK') {
+        const key = child.getAttribute('Key');
+        if (key) trackKeys.push(key);
+      } else if (child.tagName.toUpperCase() === 'NODE') {
+        children.push(parseNode(child));
+      }
+    }
+    return { name, type, trackKeys, children };
+  };
+
+  const playlists: ParsedXmlPlaylistNode[] = [];
+  const rootNode = doc.querySelector('PLAYLISTS > NODE');
+  if (rootNode) {
+    if (rootNode.getAttribute('Name') === 'ROOT') {
+      for (const ch of Array.from(rootNode.children)) {
+        if (ch.tagName.toUpperCase() === 'NODE') {
+          playlists.push(parseNode(ch));
+        }
+      }
+    } else {
+      playlists.push(parseNode(rootNode));
+    }
+  }
+
+  return { tracks, playlists };
+}
+
+function buildBeatDataFromXmlTempos(
+  tempos: ParsedXmlTrack['tempos'],
+  sr: number,
+  durationSec: number
+): Uint8Array | null {
+  if (!tempos.length) return null;
+  const sorted = tempos.slice().sort((a, b) => a.inizio - b.inizio);
+  const lengthSamples = Math.max(0, Math.round(durationSec * sr));
+  if (sorted.length === 1) {
+    const t0 = sorted[0];
+    const spb = (sr * 60) / t0.bpm;
+    const beatShift = ((t0.battito - 1) % 4 + 4) % 4;
+    const originSamples = t0.inizio * sr - beatShift * spb;
+    return buildBeatData(sr, lengthSamples || Math.round(180 * sr), t0.bpm, originSamples);
+  }
+
+  // Multi-anchor Fluid Beatgrid
+  const markers: BeatMarker[] = [];
+  let beatCursor = 0;
+  for (let i = 0; i < sorted.length; i++) {
+    const cur = sorted[i];
+    const posSamples = cur.inizio * sr;
+    if (i === 0) {
+      const spb0 = (sr * 60) / cur.bpm;
+      const beatShift = ((cur.battito - 1) % 4 + 4) % 4;
+      markers.push({ pos: posSamples - (beatShift + 4) * spb0, beat: -4 });
+      beatCursor = beatShift;
+      if (beatShift === 0) {
+        markers.push({ pos: posSamples, beat: 0 });
+      }
+    } else {
+      const prev = sorted[i - 1];
+      const spbPrev = (sr * 60) / prev.bpm;
+      const dBeats = Math.max(1, Math.round(((cur.inizio - prev.inizio) * sr) / spbPrev));
+      beatCursor += dBeats;
+      markers.push({ pos: posSamples, beat: beatCursor });
+    }
+  }
+  const last = sorted[sorted.length - 1];
+  const spbLast = (sr * 60) / last.bpm;
+  const endSamples = Math.max(lengthSamples, last.inizio * sr + 8 * spbLast);
+  const remBeats = Math.max(4, Math.ceil((endSamples - last.inizio * sr) / spbLast));
+  markers.push({ pos: last.inizio * sr + remBeats * spbLast, beat: beatCursor + remBeats });
+
+  return encodeBeatData({
+    sample_rate: sr,
+    length: endSamples,
+    grid: markers,
+  });
+}
+
+function buildTrackMatchers(existingTracks: TrackRow[]) {
+  const byTitleArtist = new Map<string, TrackRow>();
+  const byFilename = new Map<string, TrackRow>();
+  const byId = new Map<number, TrackRow>();
+  for (const t of existingTracks) {
+    byId.set(t.id, t);
+    const ta = `${(t.artist || '').toLowerCase().trim()}::${(t.title || '').toLowerCase().trim()}`;
+    if (t.title) byTitleArtist.set(ta, t);
+    const fn = (t.filename || t.path.split(/[\\/]/).pop() || '').toLowerCase().trim();
+    if (fn) byFilename.set(fn, t);
+  }
+  return { byTitleArtist, byFilename, byId };
+}
+
+export function previewRekordboxXmlImport(
+  lib: EngineLibrary,
+  xmlText: string
+): RekordboxXmlImportPlan {
+  const { tracks, playlists } = parseRekordboxXmlDom(xmlText);
+  const { byTitleArtist, byFilename, byId } = buildTrackMatchers(lib.tracks());
+
+  let matchedTracks = 0;
+  let metadataTracks = 0;
+  let cueTracks = 0;
+  let loopTracks = 0;
+  let beatgridTracks = 0;
+
+  for (const row of tracks) {
+    const loc = fileUriToPath(row.location);
+    const fn = loc.split(/[\\/]/).pop()?.toLowerCase().trim() || '';
+    const taKey = `${row.artist.toLowerCase().trim()}::${row.name.toLowerCase().trim()}`;
+    const matched =
+      (fn ? byFilename.get(fn) : undefined) ||
+      (row.name ? byTitleArtist.get(taKey) : undefined) ||
+      (row.xmlId && /^\d+$/.test(row.xmlId) ? byId.get(Number(row.xmlId)) : undefined);
+    if (!matched) continue;
+    matchedTracks++;
+    if (row.name || row.artist || row.genre || row.bpmStr || row.tonality || row.ratingStr) {
+      metadataTracks++;
+    }
+    if (row.marks.some((mk) => mk.type !== 4 && mk.num >= 0 && mk.num <= 7 && mk.start >= 0)) {
+      cueTracks++;
+    }
+    if (row.marks.some((mk) => mk.type === 4 && mk.start >= 0 && mk.end > mk.start)) {
+      loopTracks++;
+    }
+    if (row.tempos.length > 0 && !matched.isBeatGridLocked) {
+      beatgridTracks++;
+    }
+  }
+
+  const countLeafPlaylists = (nodes: ParsedXmlPlaylistNode[]): number =>
+    nodes.reduce((sum, n) => sum + (n.type === '1' ? 1 : 0) + countLeafPlaylists(n.children), 0);
+
+  return {
+    totalXmlTracks: tracks.length,
+    matchedTracks,
+    unmatchedTracks: Math.max(0, tracks.length - matchedTracks),
+    metadataTracks,
+    cueTracks,
+    loopTracks,
+    beatgridTracks,
+    playlistCount: countLeafPlaylists(playlists),
+  };
 }
 
 export function importRekordboxXmlIntoLibrary(
@@ -546,72 +965,49 @@ export function importRekordboxXmlIntoLibrary(
   matchedTracks: number;
   updatedMetadata: number;
   updatedCues: number;
+  updatedLoops: number;
+  updatedBeatgrids: number;
   createdPlaylists: number;
   backup: string | null;
 } {
-  const existingTracks = lib.tracks();
-  const byTitleArtist = new Map<string, TrackRow>();
-  const byFilename = new Map<string, TrackRow>();
-  const byId = new Map<number, TrackRow>();
-
-  for (const t of existingTracks) {
-    byId.set(t.id, t);
-    const ta = `${(t.artist || '').toLowerCase().trim()}::${(t.title || '').toLowerCase().trim()}`;
-    if (t.title) byTitleArtist.set(ta, t);
-    const fn = (t.filename || t.path.split(/[\\/]/).pop() || '').toLowerCase().trim();
-    if (fn) byFilename.set(fn, t);
-  }
+  const { tracks, playlists } = parseRekordboxXmlDom(xmlText);
+  const { byTitleArtist, byFilename, byId } = buildTrackMatchers(lib.tracks());
 
   const metaUpdates = new Map<number, Partial<TrackRow>>();
   const cueUpdates = new Map<number, Uint8Array>();
+  const loopUpdates = new Map<number, { loops: Uint8Array; activeOnLoadMask: number }>();
+  const beatUpdates = new Map<number, { beatData: Uint8Array; bpm?: number }>();
   const xmlTrackIdToEngineId = new Map<string, number>();
 
-  const trackBlockRe = /<TRACK\b([^>]*?)(?:\/>|>([\s\S]*?)<\/TRACK>)/gi;
-  let m: RegExpExecArray | null;
-  while ((m = trackBlockRe.exec(xmlText)) !== null) {
-    const attrs = m[1];
-    const inner = m[2] || '';
-    const xmlId = getXmlAttr(attrs, 'TrackID');
-    const name = getXmlAttr(attrs, 'Name');
-    const artist = getXmlAttr(attrs, 'Artist');
-    const album = getXmlAttr(attrs, 'Album');
-    const genre = getXmlAttr(attrs, 'Genre');
-    const label = getXmlAttr(attrs, 'Grouping');
-    const comments = getXmlAttr(attrs, 'Comments');
-    const composer = getXmlAttr(attrs, 'Composer');
-    const remixer = getXmlAttr(attrs, 'Remixer');
-    const yearStr = getXmlAttr(attrs, 'Year');
-    const bpmStr = getXmlAttr(attrs, 'AverageBpm');
-    const tonality = getXmlAttr(attrs, 'Tonality');
-    const ratingStr = getXmlAttr(attrs, 'Rating');
-    const loc = fileUriToPath(getXmlAttr(attrs, 'Location'));
+  for (const row of tracks) {
+    const loc = fileUriToPath(row.location);
     const fn = loc.split(/[\\/]/).pop()?.toLowerCase().trim() || '';
-    const taKey = `${artist.toLowerCase().trim()}::${name.toLowerCase().trim()}`;
+    const taKey = `${row.artist.toLowerCase().trim()}::${row.name.toLowerCase().trim()}`;
 
     const matched =
       (fn ? byFilename.get(fn) : undefined) ||
-      (name ? byTitleArtist.get(taKey) : undefined) ||
-      (xmlId && /^\d+$/.test(xmlId) ? byId.get(Number(xmlId)) : undefined);
+      (row.name ? byTitleArtist.get(taKey) : undefined) ||
+      (row.xmlId && /^\d+$/.test(row.xmlId) ? byId.get(Number(row.xmlId)) : undefined);
 
     if (!matched) continue;
-    if (xmlId) xmlTrackIdToEngineId.set(xmlId, matched.id);
+    if (row.xmlId) xmlTrackIdToEngineId.set(row.xmlId, matched.id);
 
     const patch: Partial<TrackRow> = {};
-    if (name) patch.title = name;
-    if (artist) patch.artist = artist;
-    if (album) patch.album = album;
-    if (genre) patch.genre = genre;
-    if (label) patch.label = label;
-    if (comments) patch.comment = comments;
-    if (composer) patch.composer = composer;
-    if (remixer) patch.remixer = remixer;
-    const yr = parseInt(yearStr, 10);
+    if (row.name) patch.title = row.name;
+    if (row.artist) patch.artist = row.artist;
+    if (row.album) patch.album = row.album;
+    if (row.genre) patch.genre = row.genre;
+    if (row.label) patch.label = row.label;
+    if (row.comments) patch.comment = row.comments;
+    if (row.composer) patch.composer = row.composer;
+    if (row.remixer) patch.remixer = row.remixer;
+    const yr = parseInt(row.yearStr, 10);
     if (Number.isFinite(yr) && yr > 1900 && yr < 2100) patch.year = yr;
-    const bpmNum = parseFloat(bpmStr);
+    const bpmNum = parseFloat(row.bpmStr);
     if (Number.isFinite(bpmNum) && bpmNum > 20 && bpmNum < 300) patch.bpmAnalyzed = bpmNum;
-    const keyIdx = parseKeyToEngineIndex(tonality);
+    const keyIdx = parseKeyToEngineIndex(row.tonality);
     if (keyIdx !== null) patch.key = keyIdx;
-    const rawRating = parseInt(ratingStr, 10);
+    const rawRating = parseInt(row.ratingStr, 10);
     if (Number.isFinite(rawRating) && rawRating > 0) {
       patch.rating = Math.min(5, Math.max(0, Math.round(rawRating / 51)));
     }
@@ -619,93 +1015,170 @@ export function importRekordboxXmlIntoLibrary(
       metaUpdates.set(matched.id, patch);
     }
 
-    // Extract hot cues (Num 0..7)
-    const pmRe = /<POSITION_MARK\b([^>]*?)\/>/gi;
-    let pm: RegExpExecArray | null;
+    const pd = lib.performanceData(matched.id);
+    const existingBeat = pd?.beatData ? decodeBeatData(pd.beatData) : null;
+    const sr = existingBeat?.sample_rate || matched.sample_rate || 44100;
+
+    // Import Beatgrid (<TEMPO>) if present & track beatgrid is not locked
+    if (row.tempos.length > 0 && !matched.isBeatGridLocked) {
+      const durSec = matched.length > 1e5 ? matched.length / 1e7 : matched.length || 0;
+      const beatBlob = buildBeatDataFromXmlTempos(row.tempos, sr, durSec);
+      if (beatBlob) {
+        beatUpdates.set(matched.id, {
+          beatData: beatBlob,
+          bpm: Number.isFinite(bpmNum) && bpmNum > 20 ? bpmNum : row.tempos[0].bpm,
+        });
+      }
+    }
+
+    // Extract Hot Cues (Type != 4, Num 0..7) AND Saved Loops (Type == 4, End > Start)
     const cueSlots: QuickCueSlot[] = Array.from({ length: 8 }, (_, idx) => ({
       label: '',
       pos: -1,
       colour: new Uint8Array(DEFAULT_COLOURS[idx]),
     }));
+    const loopSlots: LoopSlot[] = Array.from({ length: 8 }, (_, idx) => ({
+      label: '',
+      startPos: -1,
+      endPos: -1,
+      isStartSet: false,
+      isEndSet: false,
+      isActiveOnLoad: false,
+      colour: new Uint8Array(DEFAULT_COLOURS[idx]),
+    }));
     let hasAnyCue = false;
-    const sr = matched.sample_rate || 44100;
-    while ((pm = pmRe.exec(inner)) !== null) {
-      const pAttrs = pm[1];
-      const num = parseInt(getXmlAttr(pAttrs, 'Num'), 10);
-      const start = parseFloat(getXmlAttr(pAttrs, 'Start'));
-      if (!Number.isInteger(num) || num < 0 || num > 7 || !Number.isFinite(start) || start < 0) {
-        continue;
-      }
-      const cName = getXmlAttr(pAttrs, 'Name') || `Cue ${num + 1}`;
-      const r = parseInt(getXmlAttr(pAttrs, 'Red'), 10);
-      const g = parseInt(getXmlAttr(pAttrs, 'Green'), 10);
-      const b = parseInt(getXmlAttr(pAttrs, 'Blue'), 10);
+    let hasAnyLoop = false;
+    let nextFreeLoopSlot = 0;
+
+    for (const mk of row.marks) {
       const col =
-        Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)
-          ? new Uint8Array([0xff, r & 0xff, g & 0xff, b & 0xff])
-          : new Uint8Array(DEFAULT_COLOURS[num]);
-      cueSlots[num] = {
-        label: cName,
-        pos: start * sr,
-        colour: col,
-      };
-      hasAnyCue = true;
+        Number.isFinite(mk.r) && Number.isFinite(mk.g) && Number.isFinite(mk.b)
+          ? new Uint8Array([0xff, mk.r & 0xff, mk.g & 0xff, mk.b & 0xff])
+          : new Uint8Array(DEFAULT_COLOURS[Math.max(0, mk.num) % DEFAULT_COLOURS.length]);
+
+      if (mk.type === 4 && Number.isFinite(mk.start) && Number.isFinite(mk.end) && mk.start >= 0 && mk.end > mk.start) {
+        const slotIdx = mk.num >= 0 && mk.num < 8 ? mk.num : nextFreeLoopSlot;
+        if (slotIdx >= 0 && slotIdx < 8) {
+          loopSlots[slotIdx] = {
+            label: mk.name || `Loop ${slotIdx + 1}`,
+            startPos: mk.start * sr,
+            endPos: mk.end * sr,
+            isStartSet: true,
+            isEndSet: true,
+            isActiveOnLoad: false,
+            colour: col,
+          };
+          hasAnyLoop = true;
+          nextFreeLoopSlot = Math.max(nextFreeLoopSlot, slotIdx + 1);
+        }
+      } else if (mk.type !== 4 && Number.isInteger(mk.num) && mk.num >= 0 && mk.num < 8 && Number.isFinite(mk.start) && mk.start >= 0) {
+        cueSlots[mk.num] = {
+          label: mk.name || `Cue ${mk.num + 1}`,
+          pos: mk.start * sr,
+          colour: col,
+        };
+        hasAnyCue = true;
+      }
     }
+
     if (hasAnyCue) {
       const firstPos = cueSlots.find((c) => c.pos >= 0)?.pos ?? -1;
       cueUpdates.set(matched.id, encodeQuickCues(cueSlots, firstPos));
     }
+    if (hasAnyLoop) {
+      const enc = encodeLoops(loopSlots);
+      loopUpdates.set(matched.id, {
+        loops: enc.blob,
+        activeOnLoadMask: enc.activeOnLoadMask,
+      });
+    }
   }
 
   let backup: string | null = null;
+  const ensureBackup = () => {
+    if (!backup) backup = lib.backup('Rekordbox XML Import');
+  };
+
   let updatedMetadata = 0;
   if (metaUpdates.size > 0) {
-    const res = lib.updateTracksMetadata(metaUpdates);
+    ensureBackup();
+    const res = lib.updateTracksMetadata(metaUpdates, { skipBackup: true });
     updatedMetadata = res.updated;
-    backup = res.backup;
   }
 
   let updatedCues = 0;
   if (cueUpdates.size > 0) {
-    if (!backup) backup = lib.backup();
+    ensureBackup();
     updatedCues = lib.writeQuickCues(cueUpdates);
   }
 
-  // Import leaf playlists if matched tracks exist
-  let createdPlaylists = 0;
-  const existingPlByTitle = new Map(
-    lib.playlists().map((p) => [p.title.toLowerCase().trim(), p.id])
-  );
-  const plNodeRe = /<NODE\b([^>]*?\bType="1"[^>]*)>([\s\S]*?)<\/NODE>/gi;
-  let plMatch: RegExpExecArray | null;
-  while ((plMatch = plNodeRe.exec(xmlText)) !== null) {
-    const plName = getXmlAttr(plMatch[1], 'Name');
-    if (!plName || plName === 'ROOT') continue;
-    const inner = plMatch[2] || '';
-    const keyRe = /<TRACK\b[^>]*?\bKey="([^"]+)"[^>]*\/>/gi;
-    const tids: number[] = [];
-    let km: RegExpExecArray | null;
-    while ((km = keyRe.exec(inner)) !== null) {
-      const mapped = xmlTrackIdToEngineId.get(km[1]);
-      if (mapped) tids.push(mapped);
-    }
-    if (!tids.length) continue;
-
-    let listId = existingPlByTitle.get(plName.toLowerCase().trim());
-    if (!listId) {
-      const created = lib.createPlaylist(plName, null);
-      listId = created.id;
-      existingPlByTitle.set(plName.toLowerCase().trim(), listId);
-      createdPlaylists++;
-      if (!backup) backup = created.backup;
-    }
-    lib.addTracksToPlaylist(listId, tids, true);
+  let updatedLoops = 0;
+  if (loopUpdates.size > 0) {
+    ensureBackup();
+    updatedLoops = lib.writeLoops(loopUpdates);
   }
+
+  let updatedBeatgrids = 0;
+  if (beatUpdates.size > 0) {
+    ensureBackup();
+    updatedBeatgrids = lib.writeBeatGrids(beatUpdates);
+  }
+
+  // Import nested folder & playlist hierarchy
+  let createdPlaylists = 0;
+  const existingByKey = new Map<string, number>();
+  for (const p of lib.playlists()) {
+    existingByKey.set(`${p.parent ?? 'root'}::${p.title.toLowerCase().trim()}`, p.id);
+  }
+
+  const importNodes = (nodes: ParsedXmlPlaylistNode[], parentId: number | null) => {
+    for (const node of nodes) {
+      const cleanName = node.name.trim();
+      if (!cleanName || cleanName === 'ROOT') continue;
+      const mapKey = `${parentId ?? 'root'}::${cleanName.toLowerCase()}`;
+
+      if (node.type === '0') {
+        // Folder node: create only if subtree has at least one matched track
+        const hasMatchedDescendant = (n: ParsedXmlPlaylistNode): boolean =>
+          n.trackKeys.some((k) => xmlTrackIdToEngineId.has(k)) ||
+          n.children.some(hasMatchedDescendant);
+        if (!hasMatchedDescendant(node)) continue;
+
+        let folderId = existingByKey.get(mapKey);
+        if (!folderId) {
+          ensureBackup();
+          const created = lib.createPlaylist(cleanName, parentId);
+          folderId = created.id;
+          existingByKey.set(mapKey, folderId);
+          createdPlaylists++;
+        }
+        importNodes(node.children, folderId);
+      } else {
+        const tids = node.trackKeys
+          .map((k) => xmlTrackIdToEngineId.get(k))
+          .filter((x): x is number => Boolean(x));
+        if (!tids.length) continue;
+
+        let listId = existingByKey.get(mapKey);
+        if (!listId) {
+          ensureBackup();
+          const created = lib.createPlaylist(cleanName, parentId);
+          listId = created.id;
+          existingByKey.set(mapKey, listId);
+          createdPlaylists++;
+        }
+        lib.addTracksToPlaylist(listId, tids, true);
+      }
+    }
+  };
+  importNodes(playlists, null);
 
   return {
     matchedTracks: xmlTrackIdToEngineId.size,
     updatedMetadata,
     updatedCues,
+    updatedLoops,
+    updatedBeatgrids,
     createdPlaylists,
     backup,
   };

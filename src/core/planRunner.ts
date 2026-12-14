@@ -20,6 +20,7 @@ import * as energy from './energy';
 import { AppSettings } from './settingsStore';
 import { styleCues } from './styleLearner';
 import { analyzeFluidBeatgridFromEnvelope, inspectBeatgrid } from './djayPro';
+import { resolveGenreCueProfile } from './genreCueProfiles';
 
 export const MODES = [
   'arrangement',
@@ -100,11 +101,18 @@ export function camelotRelation(
 export function trackEnergyRating(bands?: energy.BandCurves | null): number | null {
   if (!bands || !bands.full.length) return null;
   const n = bands.full.length;
-  const peak = Math.max(...bands.full);
+  const arrayMax = (arr: number[]): number => {
+    let m = 0;
+    for (let i = 0; i < arr.length; i++) {
+      if (arr[i] > m) m = arr[i];
+    }
+    return m;
+  };
+  const peak = arrayMax(bands.full);
   if (peak <= 0) return null;
   const normFull = bands.full.map((v) => v / peak);
-  const lowPeak = bands.low.length ? Math.max(...bands.low) : 0;
-  const highPeak = bands.high.length ? Math.max(...bands.high) : 0;
+  const lowPeak = bands.low.length ? arrayMax(bands.low) : 0;
+  const highPeak = bands.high.length ? arrayMax(bands.high) : 0;
   const normLow = lowPeak > 0 ? bands.low.map((v) => v / lowPeak) : [];
   const normHigh = highPeak > 0 ? bands.high.map((v) => v / highPeak) : [];
 
@@ -412,22 +420,35 @@ export async function buildPlan(
       cfg.use_style && cfg.learned_style && cfg.learned_style.pads && cfg.learned_style.pads.length
     );
 
+    const genreProfile =
+      !useLearnedStyle && cfg.genre_auto_profiles
+        ? resolveGenreCueProfile(t, mode, phraseBars)
+        : null;
+    const effectiveMode = genreProfile ? genreProfile.mode : mode;
+    const effectivePhraseBars = genreProfile ? genreProfile.phraseBars : phraseBars;
+    const effectiveMikOpts: autocue.GenOpts =
+      genreProfile?.cueLabels && !(cfg.cue_labels && cfg.cue_labels.length > 0)
+        ? { ...mikOpts, preset: effectiveMode, cue_labels: genreProfile.cueLabels }
+        : { ...mikOpts, preset: effectiveMode };
+
     const cues = useLearnedStyle
       ? styleCues(activeBeat, cfg.learned_style!, phraseBars, mikOpts.snap === 'beat' ? 'beat' : 'bar')
       : autocue.generateCues(
           activeBeat,
-          mode,
-          phraseBars,
+          effectiveMode,
+          effectivePhraseBars,
           8,
           0,
           1,
           samples,
-          mikOpts,
+          effectiveMikOpts,
           bands
         );
 
     if (useLearnedStyle) {
       audioNote = `my style (${cfg.learned_style!.tracksUsed} track profile)`;
+    } else if (genreProfile && genreProfile.profileId !== 'default') {
+      audioNote = `${audioNote} · ${genreProfile.profileLabel}`;
     }
 
     if (progress) progress(idx + 1, total, title);

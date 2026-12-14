@@ -15,6 +15,7 @@ interface CuePreviewDialogProps {
   isPlayingTrackId: number | null;
   waveformTheme?: WaveformTheme;
   showCueBars?: boolean;
+  cueFontSize?: number;
   onPlayCue: (trackId: number, seconds: number, label: string) => boolean | Promise<boolean>;
   onStopPlay: () => void;
   onApprove: (approvedIds: Set<number>) => void;
@@ -28,6 +29,7 @@ export const CuePreviewDialog: React.FC<CuePreviewDialogProps> = ({
   isPlayingTrackId,
   waveformTheme = 'club_rgb',
   showCueBars = true,
+  cueFontSize = 0,
   onPlayCue,
   onStopPlay,
   onApprove,
@@ -105,7 +107,7 @@ export const CuePreviewDialog: React.FC<CuePreviewDialogProps> = ({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 backdrop-blur-[1px] p-4">
       <div className="w-full max-w-[1160px] h-[660px] max-h-[92vh] bg-[#f4f6fa] dark:bg-[#111827] border border-[#d6deea] dark:border-slate-700 rounded-lg shadow-xl flex flex-col overflow-hidden">
         {/* Header */}
-        <div className="px-5 pt-4 pb-2.5 bg-[#ffffff] dark:bg-[#161f2e] border-b border-[#e2e8f0] dark:border-slate-700">
+        <div className="px-5 pt-4 pb-2.5 bg-[#ffffff] dark:bg-[#161f2e] border-b border-[#e2e8f0] dark:border-slate-700 shrink-0">
           <h2 className="text-[18px] font-bold text-[#141b26] dark:text-slate-100">Preview cues before writing</h2>
           <p className="text-[12px] text-[#4b586e] dark:text-slate-400 mt-0.5">
             {summary}. Nothing is written until you press Write - a backup of m.db is made first; close Engine DJ.
@@ -113,9 +115,9 @@ export const CuePreviewDialog: React.FC<CuePreviewDialogProps> = ({
         </div>
 
         {/* Body */}
-        <div className="flex-1 min-h-0 flex flex-col md:flex-row gap-4 px-5 py-3 overflow-hidden">
+        <div className="flex-1 min-h-0 flex flex-col md:flex-row gap-4 px-5 py-3 overflow-y-auto md:overflow-hidden">
           {/* Left: Track checklist */}
-          <div className="w-full md:w-[46%] md:min-w-[300px] max-h-[240px] md:max-h-none bg-[#ffffff] dark:bg-[#161f2e] border border-[#d6deea] dark:border-slate-700 rounded flex flex-col overflow-hidden">
+          <div className="w-full md:w-[46%] md:min-w-[300px] min-h-[160px] max-h-[240px] md:max-h-none shrink-0 md:shrink bg-[#ffffff] dark:bg-[#161f2e] border border-[#d6deea] dark:border-slate-700 rounded flex flex-col overflow-hidden">
             <div className="grid grid-cols-[54px_1fr_155px] bg-[#eef2f7] dark:bg-[#1e293b] text-[#4b586e] dark:text-slate-300 text-[12px] font-semibold border-b border-[#d6deea] dark:border-slate-700 px-2 py-1.5 select-none items-center">
               <button
                 type="button"
@@ -173,7 +175,7 @@ export const CuePreviewDialog: React.FC<CuePreviewDialogProps> = ({
           </div>
 
           {/* Right: Selected track cue strip & table */}
-          <div className="flex-1 min-w-0 flex flex-col gap-2.5 overflow-hidden">
+          <div className="flex-1 min-w-0 min-h-[240px] md:min-h-0 flex flex-col gap-2.5 overflow-hidden">
             <div className="text-[15px] font-bold text-[#141b26] dark:text-slate-100 truncate">
               {currentPreview
                 ? `${currentPreview.title}${currentPreview.artist ? `  -  ${currentPreview.artist}` : ''}`
@@ -187,8 +189,10 @@ export const CuePreviewDialog: React.FC<CuePreviewDialogProps> = ({
               beat={currentPreview?.beat || null}
               bands={currentPreview?.bands || null}
               fluidInfo={currentPreview?.beat ? inspectBeatgrid(currentPreview.beat) : null}
+              fontSize={cueFontSize}
               waveformTheme={waveformTheme}
               showCueBars={showCueBars}
+              loops={currentPreview?.loops}
               bgClass="bg-[#ffffff] dark:bg-[#0d1522]"
               onCueClick={(_secs, idx) => {
                 setSelectedCueIdx(idx);
@@ -197,7 +201,7 @@ export const CuePreviewDialog: React.FC<CuePreviewDialogProps> = ({
             />
 
             {/* Cue table */}
-            <div className="flex-1 min-h-0 bg-[#ffffff] dark:bg-[#161f2e] border border-[#d6deea] dark:border-slate-700 rounded flex flex-col overflow-hidden">
+            <div className="flex-1 min-h-[100px] bg-[#ffffff] dark:bg-[#161f2e] border border-[#d6deea] dark:border-slate-700 rounded flex flex-col overflow-hidden">
               <div className="grid grid-cols-[64px_1fr_80px_80px] bg-[#eef2f7] dark:bg-[#1e293b] text-[#4b586e] dark:text-slate-300 text-[12px] font-semibold border-b border-[#d6deea] dark:border-slate-700 px-2 py-1.5">
                 <div className="text-center">Pad 1-8</div>
                 <div>Cue</div>
@@ -254,7 +258,7 @@ export const CuePreviewDialog: React.FC<CuePreviewDialogProps> = ({
             </div>
 
             {/* Cue audition controls */}
-            <div className="flex items-center gap-2 pt-0.5">
+            <div className="flex items-center gap-2 pt-0.5 shrink-0">
               <button
                 type="button"
                 disabled={!currentPreview || !currentPreview.cues.length}
@@ -280,7 +284,7 @@ export const CuePreviewDialog: React.FC<CuePreviewDialogProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3 border-t border-[#e2e8f0] dark:border-slate-700 flex flex-wrap items-center justify-between gap-2 bg-[#ffffff] dark:bg-[#161f2e]">
+        <div className="px-5 py-3 border-t border-[#e2e8f0] dark:border-slate-700 flex flex-wrap items-center justify-between gap-2 bg-[#ffffff] dark:bg-[#161f2e] shrink-0">
           <div className="flex items-center gap-2">
             <button
               type="button"

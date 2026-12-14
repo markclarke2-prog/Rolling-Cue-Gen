@@ -1,9 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
+  Activity,
   ArrowDown,
   ArrowUp,
+  BarChart3,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Compass,
@@ -12,13 +15,20 @@ import {
   Download,
   Edit3,
   FileCode2,
+  Filter,
   Folder,
   FolderMinus,
   FolderOpen,
   FolderPlus,
+  Gauge,
+  HardDrive,
+  History,
+  Link2,
   ListMinus,
   ListMusic,
   Lock,
+  Music,
+  Palette,
   Pin,
   Play,
   Plus,
@@ -30,6 +40,7 @@ import {
   Trash2,
   Unlock,
   Upload,
+  Volume2,
   Wand2,
   Zap,
 } from 'lucide-react';
@@ -47,6 +58,7 @@ import {
   TrackRow,
   decodeQuickCues,
 } from '../core/engineLib';
+import { detectMusicalKeyFromAudio } from '../core/audioAnalysis';
 import {
   PLAYLIST_COLOR_SWATCHES,
   buildTrackPlaylistsIndex,
@@ -71,9 +83,35 @@ import {
   parseKeyToEngineIndex,
   previewFindAndReplace,
   previewDexiconRecipe,
+  previewRekordboxXmlImport,
+  previewSmartCleanupBundle,
 } from '../core/lexiconEngine';
 import { KEY_NAMES, existingCueCount, fmtTime, keyName } from '../core/planRunner';
 import { SmartlistDefinition } from '../core/settingsStore';
+import {
+  BackupHistoryModal,
+  PathRelocatorModal,
+  UsbDiffSyncModal,
+} from './DexiconToolsModals';
+import {
+  AudioQualityModal,
+  GigHistoryModal,
+  SetlistFlowModal,
+} from './ProDjToolsModals';
+import {
+  CueNormalizerModal,
+  GigPreflightModal,
+  LoudnessAuditModal,
+  SmartCrateBuilderModal,
+} from './ProDjUpgradesModals';
+import {
+  importSeratoCrateIntoLibrary,
+  previewSeratoCrateImport,
+} from '../core/seratoCrateImport';
+import {
+  importThirdPartyIntoLibrary,
+  previewThirdPartyImport,
+} from '../core/traktorVdjImport';
 import { infoTip } from './InfoTooltip';
 import { WorkspaceProgressBar } from './WorkspaceProgressBar';
 
@@ -114,15 +152,11 @@ interface DexiconWorkspaceProps {
   onPlayTrack: (track: TrackRow) => void;
   onDeleteTracks: (
     trackIds: number[],
-    opts?: { deleteDiskFiles?: boolean; skipConfirm?: boolean }
+    opts?: { skipConfirm?: boolean }
   ) => Promise<void>;
   onDeletePlaylists: (
     listIds: number[],
-    opts?: { removeTracksFromDb?: boolean; deleteDiskFiles?: boolean; skipConfirm?: boolean }
-  ) => Promise<void>;
-  onDeleteFolder: (
-    folderPath?: string,
-    opts?: { trashFolderOnDisk?: boolean }
+    opts?: { removeTracksFromDb?: boolean; skipConfirm?: boolean }
   ) => Promise<void>;
   plTicks: Set<number>;
   onTogglePlTick: (listId: number) => void;
@@ -142,6 +176,12 @@ interface DexiconWorkspaceProps {
   onImportAudioFiles: () => void;
   onImportDroppedFiles?: (files: FileList) => void;
   onSelectedIdsChange?: (ids: Set<number>) => void;
+  audioSources?: {
+    getAudioForTrack: (t: TrackRow) => { blob: Blob; url?: string; buffer?: AudioBuffer } | null;
+    resolveAudioForTrack?: (
+      t: TrackRow
+    ) => Promise<{ blob: Blob; url?: string; buffer?: AudioBuffer } | null>;
+  };
 }
 
 const ALL_EDITABLE_FIELDS: { key: EditableTagField; label: string }[] = [
@@ -175,7 +215,6 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
   onPlayTrack,
   onDeleteTracks,
   onDeletePlaylists,
-  onDeleteFolder,
   plTicks,
   onTogglePlTick,
   onSetPlTicks,
@@ -190,6 +229,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
   onImportAudioFiles,
   onImportDroppedFiles,
   onSelectedIdsChange,
+  audioSources,
 }) => {
   const [auditBucket, setAuditBucket] = useState<AuditBucket>(
     currentList !== null ? 'playlist' : 'all'
@@ -228,7 +268,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
     subCount: number;
     trackCount: number;
   } | null>(null);
-  const [deletePlaylistDiskFiles, setDeletePlaylistDiskFiles] = useState(false);
+  const [dupScannerTab, setDupScannerTab] = useState<'files' | 'folders' | null>(null);
 
   // Tag editor draft
   const [tagDraft, setTagDraft] = useState<{
@@ -265,6 +305,17 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
 
   // Cleanup / Find & Replace state
   const [selectedRecipe, setSelectedRecipe] = useState<DexiconRecipeId>('clean_whitespace');
+  const [bundleRecipes, setBundleRecipes] = useState<Set<DexiconRecipeId>>(
+    () =>
+      new Set<DexiconRecipeId>([
+        'clean_whitespace',
+        'strip_bitrate_clutter',
+        'strip_promo_junk',
+        'extract_remixer',
+        'fix_all_caps',
+        'normalize_genres',
+      ])
+  );
   const [findText, setFindText] = useState('');
   const [replaceText, setReplaceText] = useState('');
   const [findField, setFindField] = useState<'all' | EditableTagField>('all');
@@ -275,6 +326,17 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
     items: TagPatchPreview[];
   } | null>(null);
   const [cueShiftMs, setCueShiftMs] = useState<string>('0');
+  const [detectingKey, setDetectingKey] = useState(false);
+  const [showPathRelocator, setShowPathRelocator] = useState(false);
+  const [showBackupHistory, setShowBackupHistory] = useState(false);
+  const [showUsbDiff, setShowUsbDiff] = useState(false);
+  const [showSetlistFlow, setShowSetlistFlow] = useState(false);
+  const [showAudioQuality, setShowAudioQuality] = useState(false);
+  const [showGigHistory, setShowGigHistory] = useState(false);
+  const [showCueNormalizer, setShowCueNormalizer] = useState(false);
+  const [showGigPreflight, setShowGigPreflight] = useState(false);
+  const [showLoudnessAudit, setShowLoudnessAudit] = useState(false);
+  const [showSmartCrateBuilder, setShowSmartCrateBuilder] = useState(false);
   const [lexProgress, setLexProgress] = useState<{
     label: string;
     done: number;
@@ -283,8 +345,10 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
     tone?: 'cyan' | 'emerald';
   } | null>(null);
 
-  // Hidden XML / JSON import refs
+  // Hidden XML / JSON / Traktor NML / VirtualDJ XML / Serato .crate import refs
   const xmlImportRef = useRef<HTMLInputElement | null>(null);
+  const thirdPartyImportRef = useRef<HTMLInputElement | null>(null);
+  const seratoCrateImportRef = useRef<HTMLInputElement | null>(null);
   const jsonImportRef = useRef<HTMLInputElement | null>(null);
 
   // Keep playlist expanded tree updated
@@ -343,6 +407,14 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
     if (!lib) return [];
     return lib.findLibraryDuplicates();
   }, [lib, rows]);
+
+  const duplicateFolders = useMemo(() => {
+    if (!lib) return { trackFolderGroups: [], playlistFolderGroups: [] };
+    return lib.findLibraryDuplicateFolders();
+  }, [lib, rows, playlists]);
+
+  const duplicateFolderCount =
+    duplicateFolders.trackFolderGroups.length + duplicateFolders.playlistFolderGroups.length;
 
   const duplicateIdSet = useMemo(() => {
     const set = new Set<number>();
@@ -607,6 +679,49 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
     lastClickedRef.current = tid;
   };
 
+  const confirmAndSaveToDb = async (
+    reasonSummary?: string,
+    backupName?: string | null,
+    opts?: { quiet?: boolean }
+  ): Promise<boolean> => {
+    if (!lib) return false;
+    const targetPath = lib.dbPath || 'Engine DJ m.db';
+    const lines = [
+      'Dexicon is about to write your staged changes to the Engine DJ database:',
+      '',
+      `Target: ${targetPath}`,
+      ...(reasonSummary ? [`Changes: ${reasonSummary}`] : []),
+      ...(lib.backups.length > 0 ? [`Session undo snapshots: ${lib.backups.length}`] : []),
+      '',
+      'A full backup snapshot (.bak) is created automatically before writing.',
+      'Make sure Engine DJ desktop is closed before updating m.db.',
+      '',
+      'Update Engine DJ database (m.db) now?',
+    ];
+    const ok = await onConfirm('Update Engine DJ Database (m.db)?', lines.join('\n'), {
+      confirmLabel: 'Update Engine DJ m.db',
+    });
+    if (!ok) {
+      onStatus('Engine DJ database update cancelled — changes remain staged in session.');
+      return false;
+    }
+
+    setLexProgress({
+      label: 'Saving Database',
+      done: 1,
+      total: 1,
+      detail: 'Writing updated Engine DJ m.db to disk...',
+      tone: 'emerald',
+    });
+    await new Promise((r) => setTimeout(r, 12));
+    try {
+      await onSaveToDisk(backupName !== undefined ? backupName : lib.backups[0]?.filename || null, opts);
+      return true;
+    } finally {
+      setLexProgress(null);
+    }
+  };
+
   // ------------------------------------------------------------- Tag Editing & Quick Star Rating
 
   const handleSaveTagInspector = async (commitDisk: boolean) => {
@@ -656,6 +771,18 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
       updates.set(t.id, patch);
     }
 
+    if (commitDisk) {
+      const ok = await onConfirm(
+        'Apply Tags & Update Engine DJ m.db?',
+        `Apply metadata edits to ${updates.size} track(s) and immediately write your changes to Engine DJ database?\n\nTarget: ${lib.dbPath || 'Engine DJ m.db'}\n\nA backup snapshot (.bak) is created before writing. Make sure Engine DJ desktop is closed.`,
+        { confirmLabel: 'Apply & Update m.db' }
+      );
+      if (!ok) {
+        onStatus('Engine DJ database update cancelled — use "Apply tags" to stage edits in session.');
+        return;
+      }
+    }
+
     const showBar = commitDisk || updates.size > 5;
     let updated = 0;
     let backup: string | null = null;
@@ -687,57 +814,114 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
         }
         await onSaveToDisk(backup);
       } else {
-        onStatus(`Updated metadata for ${updated} track(s) in Engine DJ session (Backup: ${backup}).`);
+        onStatus(
+          `Staged metadata edits for ${updated} track(s) in session (Engine DJ m.db not updated yet — click Save changes to m.db to write).`
+        );
       }
     } finally {
       setLexProgress(null);
     }
   };
 
-  const handleQuickStarClick = async (track: TrackRow, starValue: number) => {
+  const handleQuickStarClick = (track: TrackRow, starValue: number) => {
     if (!lib) return;
     const nextRating = track.rating === starValue ? 0 : starValue;
     const map = new Map<number, Partial<TrackRow>>();
     map.set(track.id, { rating: nextRating });
-    const { backup } = lib.updateTracksMetadata(map);
+    lib.updateTracksMetadata(map);
     onRefreshLibrary(currentList);
-    await onSaveToDisk(backup, { quiet: true });
-    onStatus(`Set "${track.title}" rating to ${nextRating} star(s) and saved to m.db.`);
+    onStatus(
+      `Set "${track.title}" rating to ${nextRating} star(s) in session (click Save changes to m.db to update Engine DJ).`
+    );
+  };
+
+  const handleDetectKeyFromAudio = async (track: TrackRow) => {
+    if (!audioSources) return;
+    setDetectingKey(true);
+    try {
+      let src = audioSources.getAudioForTrack(track);
+      if (!src && audioSources.resolveAudioForTrack) {
+        src = await audioSources.resolveAudioForTrack(track);
+      }
+      if (!src?.blob) {
+        onAlert(
+          'Audio File Required',
+          `Attach the local audio folder containing "${track.filename || track.title}" first so Dexicon can decode its audio spectrum and detect the musical key.`,
+          'warning'
+        );
+        return;
+      }
+      onStatus(`Analyzing harmonic key for "${track.title || track.filename}"...`);
+      let decoded = src.buffer ?? null;
+      if (!decoded) {
+        const arrBuf = await src.blob.arrayBuffer();
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        const ctx = new AudioCtx();
+        try {
+          decoded = await ctx.decodeAudioData(arrBuf.slice(0));
+        } finally {
+          await ctx.close().catch(() => {});
+        }
+      }
+      const detected = detectMusicalKeyFromAudio(decoded);
+      if (!detected) {
+        onAlert(
+          'Key Detection Inconclusive',
+          'Audio signal was too quiet or short to detect a reliable musical key.',
+          'info'
+        );
+        return;
+      }
+      setTagDraft((d) => ({ ...d, keyStr: detected.camelot }));
+      onStatus(
+        `Detected key ${detected.camelot} (${detected.musicalName}, ${Math.round(detected.confidence * 100)}% confidence) for "${track.title || track.filename}" — click Apply tags to stage.`
+      );
+    } catch (err) {
+      onAlert(
+        'Key Detection Failed',
+        err instanceof Error ? err.message : String(err),
+        'error'
+      );
+    } finally {
+      setDetectingKey(false);
+    }
   };
 
   // ------------------------------------------------------------- Playlist Management
 
-  const handleConfirmPlaylistModal = async () => {
+  const handleConfirmPlaylistModal = () => {
     if (!lib || !playlistModal) return;
     const title = playlistInputVal.trim();
     if (!title) return;
 
     if (playlistModal.mode === 'rename' && playlistModal.targetListId) {
-      const { backup } = lib.renamePlaylist(playlistModal.targetListId, title);
+      lib.renamePlaylist(playlistModal.targetListId, title);
       onRefreshLibrary(playlistModal.targetListId);
       setPlaylistModal(null);
-      await onSaveToDisk(backup, { quiet: true });
-      onStatus(`Renamed playlist to "${title}" and saved to m.db.`);
+      onStatus(
+        `Renamed playlist to "${title}" in session (click Save changes to m.db to update Engine DJ).`
+      );
       return;
     }
 
     const parentId =
       playlistModal.targetListId !== undefined ? playlistModal.targetListId : null;
-    const { id, backup } = lib.createPlaylist(title, parentId);
-    let finalBackup = backup;
+    const { id } = lib.createPlaylist(title, parentId);
     if (playlistModal.mode === 'create-pl' && selectedIds.size > 0 && id > 0) {
-      const addRes = lib.addTracksToPlaylist(id, Array.from(selectedIds), true);
-      if (addRes.backup) finalBackup = addRes.backup;
+      lib.addTracksToPlaylist(id, Array.from(selectedIds), true);
     }
     onRefreshLibrary(id);
     setAuditBucket('playlist');
     onSelectPlaylist(id);
     setPlaylistModal(null);
-    await onSaveToDisk(finalBackup, { quiet: true });
-    onStatus(`Created Engine DJ ${playlistModal.mode === 'create-folder' ? 'folder' : 'playlist'} "${title}" and saved to m.db.`);
+    onStatus(
+      `Created ${playlistModal.mode === 'create-folder' ? 'folder' : 'playlist'} "${title}" in session (click Save changes to m.db to update Engine DJ).`
+    );
   };
 
-  const handleMovePlaylistTrack = async (direction: -1 | 1) => {
+  const handleMovePlaylistTrack = (direction: -1 | 1) => {
     if (!lib || currentList === null || auditBucket !== 'playlist' || selectedIds.size !== 1) {
       return;
     }
@@ -754,20 +938,20 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
 
     const nextOrder = orderedIds.slice();
     [nextOrder[idx], nextOrder[swapIdx]] = [nextOrder[swapIdx], nextOrder[idx]];
-    const { backup } = lib.reorderPlaylistTracks(currentList, nextOrder);
+    lib.reorderPlaylistTracks(currentList, nextOrder);
     onRefreshLibrary(currentList);
-    await onSaveToDisk(backup, { quiet: true });
-    onStatus(`Reordered track position in playlist and saved to m.db.`);
+    onStatus('Reordered track position in session (click Save changes to m.db to update Engine DJ).');
   };
 
-  const handleAddSelectedToPlaylist = async () => {
+  const handleAddSelectedToPlaylist = () => {
     if (!lib || !copyTargetListId || selectedIds.size === 0) return;
     const lid = Number(copyTargetListId);
-    const { added, skipped, backup } = lib.addTracksToPlaylist(lid, Array.from(selectedIds), true);
+    const { added, skipped } = lib.addTracksToPlaylist(lid, Array.from(selectedIds), true);
     const targetName = playlists.find((p) => p.id === lid)?.title || 'playlist';
     onRefreshLibrary(currentList);
-    await onSaveToDisk(backup, { quiet: true });
-    onStatus(`Added ${added} track(s) to "${targetName}"${skipped ? ` (${skipped} already present)` : ''} and saved to m.db.`);
+    onStatus(
+      `Added ${added} track(s) to "${targetName}" in session${skipped ? ` (${skipped} already present)` : ''} (click Save changes to m.db to update Engine DJ).`
+    );
   };
 
   const handleRemoveFromCurrentPlaylist = async () => {
@@ -777,15 +961,16 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
     const plTitle = playlists.find((p) => p.id === currentList)?.title || 'this playlist';
     const ok = await onConfirm(
       'Remove tracks from playlist?',
-      `Remove ${selectedIds.size} selected track(s) from "${plTitle}"?\n\nThe tracks stay in your Engine DJ collection and audio files on disk are NOT touched.`,
+      `Remove ${selectedIds.size} selected track(s) from "${plTitle}" in your Dexicon session?\n\nThe tracks stay in your Engine DJ collection, audio files on disk are NOT touched, and m.db on disk will not update until you click Save changes to m.db.`,
       { confirmLabel: 'Remove from playlist' }
     );
     if (!ok) return;
-    const { removed, backup } = lib.removeTracksFromPlaylist(currentList, Array.from(selectedIds));
+    const { removed } = lib.removeTracksFromPlaylist(currentList, Array.from(selectedIds));
     setSelectedIds(new Set());
     onRefreshLibrary(currentList);
-    await onSaveToDisk(backup, { quiet: true });
-    onStatus(`Removed ${removed} track(s) from "${plTitle}" and saved to m.db.`);
+    onStatus(
+      `Removed ${removed} track(s) from "${plTitle}" in session (click Save changes to m.db to update Engine DJ).`
+    );
   };
 
   // ------------------------------------------------------------- Recipes / Find & Replace / Cues / Dedup
@@ -799,6 +984,19 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
     const info = DEXICON_RECIPES.find((r) => r.id === recipeId);
     setDiffPreview({
       sourceLabel: `${info?.label || recipeId} (${recipeTargetTracks.length} track(s) scanned)`,
+      items,
+    });
+  };
+
+  const handlePreviewSmartBundle = () => {
+    const selected = Array.from(bundleRecipes);
+    if (!selected.length) {
+      onAlert('Smart Cleanup Bundle', 'Select at least one cleanup rule to preview.', 'warning');
+      return;
+    }
+    const items = previewSmartCleanupBundle(recipeTargetTracks, selected);
+    setDiffPreview({
+      sourceLabel: `Smart Cleanup Bundle (${selected.length} rule(s) · ${recipeTargetTracks.length} track(s) scanned)`,
       items,
     });
   };
@@ -827,16 +1025,23 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
     if (!lib || !diffPreview || !diffPreview.items.length) return;
     const items = diffPreview.items;
     const total = items.length;
+    const ok = await onConfirm(
+      'Apply Tag Cleanup to Session?',
+      `Apply ${total} tag update(s) from "${diffPreview.sourceLabel}"?\n\nEdits will be staged in your Dexicon session first — Engine DJ m.db on disk will NOT be modified until you review and click Save changes to m.db.`,
+      { confirmLabel: `Stage ${total} update(s)` }
+    );
+    if (!ok) return;
+
     const chunkSize = total <= 20 ? 4 : 25;
-    const backup = lib.backup();
+    lib.backup();
     let updated = 0;
     try {
       setLexProgress({
         label: 'Applying Cleanup',
         done: 0,
         total,
-        detail: `Applying 0/${total} tag fix(es)...`,
-        tone: 'emerald',
+        detail: `Staging 0/${total} tag fix(es)...`,
+        tone: 'cyan',
       });
       await new Promise((r) => setTimeout(r, 12));
 
@@ -851,23 +1056,17 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
           label: 'Applying Cleanup',
           done: doneCount,
           total,
-          detail: `Updated ${doneCount}/${total} track(s)...`,
-          tone: 'emerald',
+          detail: `Staged ${doneCount}/${total} track(s)...`,
+          tone: 'cyan',
         });
         await new Promise((r) => setTimeout(r, 10));
       }
 
       setDiffPreview(null);
       onRefreshLibrary(currentList);
-      setLexProgress({
-        label: 'Saving Database',
-        done: total,
-        total,
-        detail: 'Writing Engine DJ m.db to disk...',
-        tone: 'emerald',
-      });
-      await onSaveToDisk(backup, { quiet: true });
-      onStatus(`Applied ${updated} tag update(s) and saved to Engine DJ m.db.`);
+      onStatus(
+        `Staged ${updated} tag update(s) in session — Engine DJ m.db not updated yet (click Save changes to m.db when ready).`
+      );
     } finally {
       setLexProgress(null);
     }
@@ -883,8 +1082,15 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
     const ids = recipeTargetTracks.map((t) => t.id);
     if (!ids.length) return;
     const total = ids.length;
+    const ok = await onConfirm(
+      'Shift Hot Cues & Beatgrid in Session?',
+      `Shift hot cues & beatgrid markers by ${ms > 0 ? '+' : ''}${ms} ms across ${total} track(s)?\n\nChanges are staged in your Dexicon session first — Engine DJ m.db on disk will NOT be modified until you click Save changes to m.db.`,
+      { confirmLabel: `Shift ${total} track(s)` }
+    );
+    if (!ok) return;
+
     const chunkSize = total <= 20 ? 4 : 25;
-    const backup = lib.backup();
+    lib.backup();
     let updated = 0;
     try {
       setLexProgress({
@@ -892,7 +1098,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
         done: 0,
         total,
         detail: `Shifting ${ms > 0 ? '+' : ''}${ms} ms across ${total} track(s)...`,
-        tone: 'emerald',
+        tone: 'cyan',
       });
       await new Promise((r) => setTimeout(r, 12));
 
@@ -906,22 +1112,14 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
           done: doneCount,
           total,
           detail: `Shifted ${doneCount}/${total} track(s)...`,
-          tone: 'emerald',
+          tone: 'cyan',
         });
         await new Promise((r) => setTimeout(r, 10));
       }
 
       onRefreshLibrary(currentList);
-      setLexProgress({
-        label: 'Saving Database',
-        done: total,
-        total,
-        detail: 'Writing Engine DJ m.db to disk...',
-        tone: 'emerald',
-      });
-      await onSaveToDisk(backup, { quiet: true });
       onStatus(
-        `Shifted cues & beatgrids by ${ms > 0 ? '+' : ''}${ms} ms across ${updated} track(s) and saved to m.db.`
+        `Shifted cues & beatgrids by ${ms > 0 ? '+' : ''}${ms} ms across ${updated} track(s) in session (click Save changes to m.db to update Engine DJ).`
       );
     } finally {
       setLexProgress(null);
@@ -931,14 +1129,18 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
   const handleDeduplicateLibrary = async () => {
     if (!lib) return;
     if (!duplicateGroups.length) {
-      onAlert('Library Duplicates', 'No duplicate tracks detected across your Engine DJ library.', 'info');
+      onAlert(
+        'Engine DJ Duplicate Files',
+        'No duplicate file paths or filenames detected in your Engine DJ database (m.db).',
+        'info'
+      );
       return;
     }
 
-    // For each duplicate group, keep the best track (most cues, highest rating, or lowest id)
+    // For each duplicate file group in m.db, keep the best entry (most cues, highest rating, or lowest id)
     const doomedIds: number[] = [];
     const lines: string[] = [
-      `Found ${duplicateGroups.length} duplicate group(s) in your Engine DJ collection:`,
+      `Found ${duplicateGroups.length} duplicate file group(s) inside Engine DJ database (m.db):`,
       '',
     ];
     for (const g of duplicateGroups.slice(0, 10)) {
@@ -951,10 +1153,14 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
       });
       const keep = sorted[0];
       const drop = sorted.slice(1);
-      lines.push(`Keep: ${keep.artist || '?'} - ${keep.title || '?'} (#${keep.id})`);
+      lines.push(
+        `Keep: ${keep.filename || keep.title || '?'} (#${keep.id}) [${
+          g.reason === 'file-path' ? 'Same file path' : 'Same filename'
+        }]`
+      );
       for (const d of drop) {
         doomedIds.push(d.id);
-        lines.push(`  Remove duplicate: #${d.id} (${d.filename || d.path})`);
+        lines.push(`  Remove m.db entry #${d.id}: ${d.path || d.filename}`);
       }
     }
     if (duplicateGroups.length > 10) {
@@ -966,12 +1172,12 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
     }
     lines.push(
       '',
-      `Total duplicate track entries to remove from m.db: ${doomedIds.length}.`,
-      'Audio files on disk are NOT deleted. A full backup of m.db is made first.'
+      `Total duplicate track entries to remove from m.db session: ${doomedIds.length}.`,
+      'Local audio files and folders on disk are NEVER deleted. Engine DJ m.db on disk will NOT be modified until you click Save changes to m.db (or Undo to revert).'
     );
 
-    const ok = await onConfirm('Clean Library Duplicates?', lines.join('\n'), {
-      confirmLabel: `Remove ${doomedIds.length} duplicate(s)`,
+    const ok = await onConfirm('Clean Duplicate File Entries in Session?', lines.join('\n'), {
+      confirmLabel: `Remove ${doomedIds.length} DB entry(s)`,
       danger: true,
     });
     if (!ok) return;
@@ -982,10 +1188,10 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
     let deleted = 0;
     try {
       setLexProgress({
-        label: 'Removing Duplicates',
+        label: 'Removing Duplicate DB Entries',
         done: 0,
         total,
-        detail: `Cleaning ${total} duplicate entry(s)...`,
+        detail: `Cleaning ${total} duplicate m.db entry(s)...`,
         tone: 'cyan',
       });
       await new Promise((r) => setTimeout(r, 12));
@@ -996,28 +1202,55 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
         deleted += res.deleted;
         const doneCount = Math.min(total, i + chunk.length);
         setLexProgress({
-          label: 'Removing Duplicates',
+          label: 'Removing Duplicate DB Entries',
           done: doneCount,
           total,
-          detail: `Removed ${doneCount}/${total} duplicate(s)...`,
+          detail: `Removed ${doneCount}/${total} DB entry(s)...`,
           tone: 'cyan',
         });
         await new Promise((r) => setTimeout(r, 10));
       }
 
       onRefreshLibrary(currentList);
-      setLexProgress({
-        label: 'Saving Database',
-        done: total,
-        total,
-        detail: 'Writing updated Engine DJ m.db...',
-        tone: 'emerald',
-      });
-      await onSaveToDisk(backup, { quiet: true });
-      onStatus(`Removed ${deleted} library duplicate track(s) and saved to m.db (Backup: ${backup}).`);
+      onStatus(
+        `Removed ${deleted} duplicate track entry(s) from Engine DJ session — local files untouched (click Save changes to m.db to update Engine DJ; Backup: ${backup}).`
+      );
     } finally {
       setLexProgress(null);
     }
+  };
+
+  const handleRemoveDbFolderEntriesSession = async (
+    folderPath: string,
+    trackIds: number[]
+  ) => {
+    if (!lib || !trackIds.length) return;
+    const ok = await onConfirm(
+      'Remove Folder Entries from Engine DJ DB Session?',
+      `Remove ${trackIds.length} track record(s) under folder:\n${folderPath}\n\nfrom your Engine DJ database session?\n\nLocal files and folders on your computer are NEVER deleted, and m.db on disk will not update until you click Save changes to m.db.`,
+      { confirmLabel: `Remove ${trackIds.length} from DB session`, danger: true }
+    );
+    if (!ok) return;
+    const { deleted, backup } = lib.deleteTracks(trackIds);
+    onRefreshLibrary(currentList);
+    onStatus(
+      `Removed ${deleted} DB entry(s) for folder "${folderPath}" in session — local folder untouched (Backup: ${backup}).`
+    );
+  };
+
+  const handleRemoveDuplicatePlaylistSession = async (pl: PlaylistRow) => {
+    if (!lib) return;
+    const ok = await onConfirm(
+      'Remove Duplicate Playlist / Folder from DB Session?',
+      `Remove playlist/folder "${pl.title}" (#${pl.id}, ${pl.count} track link(s)) from your Engine DJ database session?\n\nTracks remain in your Engine DJ library, local files/folders on disk are NEVER deleted, and m.db on disk will not update until you click Save changes to m.db.`,
+      { confirmLabel: 'Remove from DB session', danger: true }
+    );
+    if (!ok) return;
+    lib.deletePlaylists([pl.id], { removeTracksFromDb: false });
+    onRefreshLibrary(currentList === pl.id ? null : currentList);
+    onStatus(
+      `Removed duplicate playlist "${pl.title}" in session (click Save changes to m.db to update Engine DJ).`
+    );
   };
 
   // ------------------------------------------------------------- Export / Import / Restore
@@ -1029,7 +1262,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
     a.href = url;
     a.download = filename;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
   };
 
   const handleRestoreLatestBackup = async () => {
@@ -1047,7 +1280,12 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
     reopened.libraryRoot = lib.libraryRoot;
     reopened.backups = lib.backups.slice(1);
     reopened.dirty = true;
-    // Update the underlying db instance cleanly in place
+    // Close previous WASM SQLite handle before replacing it in place
+    try {
+      lib.db.close();
+    } catch {
+      // ignore already-closed handle
+    }
     lib.db = reopened.db;
     lib.backups = reopened.backups;
     lib.dirty = true;
@@ -1063,7 +1301,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
     [playlists, favSet]
   );
 
-  const handleDropOnPlaylist = async (
+  const handleDropOnPlaylist = (
     e: React.DragEvent,
     targetListId: number | null,
     mode: 'into' | 'before' | 'root' | 'fav'
@@ -1077,16 +1315,15 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
 
     if (payload.kind === 'tracks') {
       if (targetListId === null) return;
-      const { added, skipped, backup } = lib.addTracksToPlaylist(
+      const { added, skipped } = lib.addTracksToPlaylist(
         targetListId,
         payload.trackIds,
         true
       );
       const targetName = playlists.find((p) => p.id === targetListId)?.title || 'playlist';
       onRefreshLibrary(currentList);
-      await onSaveToDisk(backup, { quiet: true });
       onStatus(
-        `Added ${added} track(s) to "${targetName}"${skipped ? ` (${skipped} already present)` : ''} and saved to m.db.`
+        `Added ${added} track(s) to "${targetName}" in session${skipped ? ` (${skipped} already present)` : ''} (click Save changes to m.db to update Engine DJ).`
       );
       return;
     }
@@ -1102,8 +1339,9 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
         const res = lib.movePlaylist(payload.playlistId, null, null);
         if (res.moved) {
           onRefreshLibrary(currentList);
-          await onSaveToDisk(res.backup, { quiet: true });
-          onStatus('Moved playlist to Top Level and saved to m.db.');
+          onStatus(
+            'Moved playlist to Top Level in session (click Save changes to m.db to update Engine DJ).'
+          );
         }
         return;
       }
@@ -1117,11 +1355,10 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
           setExpandedPl((prev) => new Set(prev).add(targetListId));
         }
         onRefreshLibrary(currentList);
-        await onSaveToDisk(res.backup, { quiet: true });
         onStatus(
           mode === 'before'
-            ? `Reordered playlist before "${targetPl?.title || 'target'}" and saved to m.db.`
-            : `Moved playlist inside "${targetPl?.title || 'folder'}" and saved to m.db.`
+            ? `Reordered playlist before "${targetPl?.title || 'target'}" in session (click Save changes to m.db to update Engine DJ).`
+            : `Moved playlist inside "${targetPl?.title || 'folder'}" in session (click Save changes to m.db to update Engine DJ).`
         );
       }
     }
@@ -1341,19 +1578,43 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
           if (!f) return;
           try {
             setLexProgress({
-              label: 'Importing Rekordbox XML',
+              label: 'Scanning Rekordbox XML',
               done: 1,
               total: 3,
-              detail: `Reading ${f.name}...`,
+              detail: `Parsing ${f.name}...`,
               tone: 'cyan',
             });
             await new Promise((r) => setTimeout(r, 12));
             const text = await f.text();
+            const plan = previewRekordboxXmlImport(lib, text);
+            setLexProgress(null);
+
+            const ok = await onConfirm(
+              'Import Rekordbox XML into Session?',
+              [
+                `File: ${f.name}`,
+                `• XML Tracks parsed: ${plan.totalXmlTracks}`,
+                `• Matched in Engine DJ m.db: ${plan.matchedTracks}`,
+                `• Metadata/tag updates: ${plan.metadataTracks}`,
+                `• Hot cue sets to import: ${plan.cueTracks}`,
+                `• Saved loop sets to import: ${plan.loopTracks}`,
+                `• Beatgrids to import (unlocked tracks): ${plan.beatgridTracks}`,
+                `• Playlists / folders to create: ${plan.playlistCount}`,
+                '',
+                'Edits stage in your Dexicon session first — Engine DJ m.db on disk is NOT overwritten until you click Save changes to m.db.',
+              ].join('\n'),
+              { confirmLabel: `Import ${plan.matchedTracks} Track(s)` }
+            );
+            if (!ok) {
+              onStatus('Rekordbox XML import cancelled.');
+              return;
+            }
+
             setLexProgress({
               label: 'Importing Rekordbox XML',
               done: 2,
               total: 3,
-              detail: 'Matching tracks, tags, cues, and playlists into Engine DJ...',
+              detail: 'Staging tags, hot cues, saved loops, beatgrids, and playlists...',
               tone: 'cyan',
             });
             await new Promise((r) => setTimeout(r, 12));
@@ -1367,17 +1628,141 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
             });
             onRefreshLibrary(currentList);
             onStatus(
-              `Imported Rekordbox XML: matched ${res.matchedTracks} track(s), updated ${res.updatedMetadata} tag(s), ${res.updatedCues} cue set(s), ${res.createdPlaylists} playlist(s).`
+              `Imported Rekordbox XML into session: ${res.matchedTracks} track(s), ${res.updatedMetadata} tag(s), ${res.updatedCues} cue set(s), ${res.updatedLoops} loop set(s), ${res.updatedBeatgrids} beatgrid(s), ${res.createdPlaylists} playlist(s).`
             );
             onAlert(
-              'Rekordbox XML Import',
-              `Matched ${res.matchedTracks} track(s) in Engine DJ.\n• Metadata updated: ${res.updatedMetadata}\n• Hot cue sets written: ${res.updatedCues}\n• Playlists created/updated: ${res.createdPlaylists}\n\nClick Save changes to m.db when ready.`,
+              'Rekordbox XML Staged in Session',
+              `Matched ${res.matchedTracks} track(s) in Engine DJ.\n• Metadata updated: ${res.updatedMetadata}\n• Hot cue sets written: ${res.updatedCues}\n• Saved loop sets written: ${res.updatedLoops}\n• Beatgrids written: ${res.updatedBeatgrids}\n• Playlists/folders created: ${res.createdPlaylists}\n\nClick Save changes to m.db when ready to update Engine DJ.`,
               'info'
             );
           } catch (err) {
             onAlert('XML Import failed', err instanceof Error ? err.message : String(err), 'error');
           } finally {
             setLexProgress(null);
+          }
+        }}
+      />
+      <input
+        ref={thirdPartyImportRef}
+        type="file"
+        accept=".nml,.xml,text/xml,application/xml"
+        className="hidden"
+        onChange={async (e) => {
+          const f = e.target.files?.[0];
+          e.target.value = '';
+          if (!f) return;
+          try {
+            setLexProgress({
+              label: 'Scanning Traktor / VirtualDJ Library',
+              done: 1,
+              total: 3,
+              detail: `Parsing ${f.name}...`,
+              tone: 'cyan',
+            });
+            await new Promise((r) => setTimeout(r, 12));
+            const text = await f.text();
+            const plan = previewThirdPartyImport(lib, text);
+            setLexProgress(null);
+
+            const ok = await onConfirm(
+              `Import ${plan.formatLabel} into Session?`,
+              [
+                `File: ${f.name}`,
+                `• Format detected: ${plan.formatLabel}`,
+                `• Source tracks parsed: ${plan.totalSourceTracks}`,
+                `• Matched in Engine DJ m.db: ${plan.matchedTracks}`,
+                `• Metadata / key / rating updates: ${plan.metadataTracks}`,
+                `• Hot cue sets to import: ${plan.cueTracks}`,
+                `• Saved loop sets to import: ${plan.loopTracks}`,
+                `• Beatgrids to import (unlocked tracks): ${plan.beatgridTracks}`,
+                `• Playlists / folders to create: ${plan.playlistCount}`,
+                '',
+                'All edits stage in your Dexicon session first — Engine DJ m.db on disk is NOT modified until you click Save changes to m.db.',
+              ].join('\n'),
+              { confirmLabel: `Import ${plan.matchedTracks} Track(s)` }
+            );
+            if (!ok) {
+              onStatus(`${plan.formatLabel} import cancelled.`);
+              return;
+            }
+
+            setLexProgress({
+              label: `Importing ${plan.formatLabel}`,
+              done: 2,
+              total: 3,
+              detail: 'Staging tags, hot cues, saved loops, beatgrids, and playlists...',
+              tone: 'cyan',
+            });
+            await new Promise((r) => setTimeout(r, 12));
+            const res = importThirdPartyIntoLibrary(lib, text);
+            setLexProgress({
+              label: `Importing ${plan.formatLabel}`,
+              done: 3,
+              total: 3,
+              detail: `Matched ${res.matchedTracks} track(s)`,
+              tone: 'emerald',
+            });
+            onRefreshLibrary(currentList);
+            onStatus(
+              `Imported ${plan.formatLabel} into session: ${res.matchedTracks} track(s), ${res.updatedMetadata} tag(s), ${res.updatedCues} cue set(s), ${res.updatedLoops} loop set(s), ${res.updatedBeatgrids} beatgrid(s), ${res.createdPlaylists} playlist(s).`
+            );
+            onAlert(
+              `${plan.formatLabel} Staged in Session`,
+              `Matched ${res.matchedTracks} track(s) in Engine DJ.\n• Metadata updated: ${res.updatedMetadata}\n• Hot cue sets written: ${res.updatedCues}\n• Saved loop sets written: ${res.updatedLoops}\n• Beatgrids written: ${res.updatedBeatgrids}\n• Playlists/folders created: ${res.createdPlaylists}\n\nClick Save changes to m.db when ready to commit.`,
+              'info'
+            );
+          } catch (err) {
+            onAlert('Third-Party Import failed', err instanceof Error ? err.message : String(err), 'error');
+          } finally {
+            setLexProgress(null);
+          }
+        }}
+      />
+      <input
+        ref={seratoCrateImportRef}
+        type="file"
+        accept=".crate"
+        className="hidden"
+        onChange={async (e) => {
+          const f = e.target.files?.[0];
+          e.target.value = '';
+          if (!f) return;
+          try {
+            const buf = await f.arrayBuffer();
+            const preview = previewSeratoCrateImport(lib, f.name, buf);
+            const ok = await onConfirm(
+              'Import Serato .crate into Session?',
+              [
+                `File: ${f.name}`,
+                `• Target Engine DJ Playlist: "${preview.crateName}"`,
+                `• Serato crate entries: ${preview.totalEntries}`,
+                `• Matched in Engine DJ m.db: ${preview.matchedTrackIds.length}`,
+                `• Unmatched entries skipped: ${preview.unmatchedPaths.length}`,
+                '',
+                'Creates the playlist inside your Dexicon session only — Engine DJ m.db on disk is NOT modified until you click Save changes to m.db.',
+              ].join('\n'),
+              { confirmLabel: `Import ${preview.matchedTrackIds.length} Track(s)` }
+            );
+            if (!ok) {
+              onStatus('Serato .crate import cancelled.');
+              return;
+            }
+            const res = importSeratoCrateIntoLibrary(lib, f.name, buf);
+            onRefreshLibrary(res.playlistId);
+            onStatus(
+              `Imported Serato crate "${res.crateName}" (${res.addedCount} matched track(s)) into session.`
+            );
+            onAlert(
+              'Serato Crate Staged in Session',
+              `Created playlist "${res.crateName}" with ${res.addedCount} matched track(s) (${res.unmatchedPaths.length} unmatched).\n\nClick Save changes to m.db when ready to update Engine DJ.`,
+              'info'
+            );
+          } catch (err) {
+            onAlert(
+              'Serato Crate Import Failed',
+              err instanceof Error ? err.message : String(err),
+              'error'
+            );
           }
         }}
       />
@@ -1434,9 +1819,9 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
       />
 
       {/* LEFT SIDEBAR: Engine DJ Playlists + Dexicon Smart Views */}
-      <aside className="w-[245px] shrink-0 flex flex-col gap-2 h-full overflow-hidden">
+      <aside className="w-[245px] shrink-0 flex flex-col gap-2 h-full overflow-y-auto pr-0.5">
         {/* Synced Playlists Box */}
-        <div className="flex-1 min-h-0 bg-[#ffffff] dark:bg-[#111927] border border-[#d6deea] dark:border-slate-700 rounded-md flex flex-col overflow-hidden shadow-2xs">
+        <div className="flex-1 min-h-[160px] bg-[#ffffff] dark:bg-[#111927] border border-[#d6deea] dark:border-slate-700 rounded-md flex flex-col overflow-hidden shadow-2xs">
           <div className="px-2.5 py-2 bg-[#eef2f7] dark:bg-[#0d1522] border-b border-[#d6deea] dark:border-slate-700 flex items-center justify-between gap-1 shrink-0">
             <span className="text-[11px] font-semibold tracking-wider text-[#0891b2] dark:text-cyan-400 uppercase whitespace-nowrap">
               Playlists ({playlists.length})
@@ -1444,7 +1829,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
             <div className="flex items-center gap-1">
               <button
                 type="button"
-                {...infoTip('New Engine DJ Playlist', 'Creates a new synced playlist in m.db. If tracks are currently selected, adds them automatically.')}
+                {...infoTip('New Engine DJ Playlist', 'Creates a new playlist in your Dexicon session (click Save changes to m.db when ready to write to Engine DJ).')}
                 onClick={() => {
                   setPlaylistInputVal('');
                   setPlaylistModal({ mode: 'create-pl', targetListId: null, initialValue: '' });
@@ -1455,7 +1840,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               </button>
               <button
                 type="button"
-                {...infoTip('New Sub-Playlist / Folder', 'Creates a child playlist or crate folder inside the currently selected Engine DJ playlist.')}
+                {...infoTip('New Sub-Playlist / Folder', 'Creates a child playlist or crate folder inside the selected playlist in your session.')}
                 onClick={() => {
                   setPlaylistInputVal('');
                   setPlaylistModal({
@@ -1471,7 +1856,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               <button
                 type="button"
                 disabled={!activePlaylist}
-                {...infoTip('Rename Playlist', 'Renames the active Engine DJ playlist or folder and writes the change to m.db.')}
+                {...infoTip('Rename Playlist', 'Renames the active playlist or folder in your Dexicon session until you confirm Save changes to m.db.')}
                 onClick={() => {
                   if (!activePlaylist) return;
                   setPlaylistInputVal(activePlaylist.title);
@@ -1488,7 +1873,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               <button
                 type="button"
                 disabled={!activePlaylist}
-                {...infoTip('Delete Playlist / Folder', 'Removes the selected playlist from m.db, with an option to also delete its tracks or audio files.')}
+                {...infoTip('Delete Playlist / Folder (m.db Only)', 'Removes the selected playlist or folder from Engine DJ m.db only, with an option to also remove its DB track entries (local files are never deleted).')}
                 onClick={() => {
                   if (!activePlaylist || !lib) return;
                   const stack = [activePlaylist.id];
@@ -1500,7 +1885,6 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                     for (const p of playlists) if (p.parent === lid) stack.push(p.id);
                   }
                   const trackCount = lib.playlistTrackIdsRecursive([activePlaylist.id]).length;
-                  setDeletePlaylistDiskFiles(false);
                   setDeletePlaylistModal({
                     playlist: activePlaylist,
                     subCount: Math.max(0, seen.size - 1),
@@ -1510,14 +1894,6 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 className="p-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#fee2e2] dark:hover:bg-red-950 border border-[#cbd5e1] dark:border-slate-600 text-[#b91c1c] dark:text-red-400 disabled:opacity-40 cursor-pointer"
               >
                 <Trash2 size={12} />
-              </button>
-              <button
-                type="button"
-                {...infoTip('Delete Folder from PC & m.db', 'Desktop helper to remove an audio folder from disk and purge all matching tracks from Engine DJ.')}
-                onClick={() => void onDeleteFolder()}
-                className="p-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#fee2e2] dark:hover:bg-red-950 border border-[#cbd5e1] dark:border-slate-600 text-[#b91c1c] dark:text-red-400 cursor-pointer"
-              >
-                <FolderMinus size={12} />
               </button>
             </div>
           </div>
@@ -1786,7 +2162,12 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                   rows.filter((t) => t.key === null || t.key === undefined).length,
                   'Filters tracks missing a musical / Camelot key.',
                 ],
-                ['duplicates', `Library Duplicates`, duplicateIdSet.size, 'Groups duplicate tracks matching the same title/artist or filename for safe cleanup.'],
+                [
+                  'duplicates',
+                  `Duplicate Files (m.db)`,
+                  duplicateIdSet.size,
+                  'Scans only the Engine DJ database (m.db) for duplicate file paths and filenames (never scans or deletes local files).',
+                ],
                 [
                   'unrated',
                   `Unrated Tracks`,
@@ -1819,6 +2200,17 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 </button>
               );
             })}
+            <button
+              type="button"
+              {...infoTip('Scan Duplicate Files & Folders (m.db)', 'Scans only the Engine DJ database (m.db) for duplicate file paths/filenames and duplicate folders without touching local files.')}
+              onClick={() => setDupScannerTab('folders')}
+              className="w-full px-2.5 py-1 flex items-center justify-between text-left cursor-pointer transition-colors hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/40 text-[#0c4a6e] dark:text-cyan-300 font-medium"
+            >
+              <span className="truncate">Duplicate Folders (m.db)</span>
+              <span className="font-mono-num text-[11px] text-[#0891b2] dark:text-cyan-400 ml-2 shrink-0">
+                {duplicateFolderCount}
+              </span>
+            </button>
           </div>
         </div>
       </aside>
@@ -1908,45 +2300,66 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               Add tracks...
             </button>
             {lib.backups.length > 0 && (
-              <button
-                type="button"
-                onClick={handleRestoreLatestBackup}
-                {...infoTip('Undo to Previous Backup', `Reverts recent session database changes back to snapshot "${lib.backups[0].filename}".`)}
-                className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 text-[12px] flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
-              >
-                <RotateCcw size={12} />
-                Undo
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={handleRestoreLatestBackup}
+                  {...infoTip('Undo to Previous Backup', `Reverts recent session database changes back to snapshot "${lib.backups[0].filename}".`)}
+                  className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 text-[12px] flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <RotateCcw size={12} />
+                  Undo
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowBackupHistory(true)}
+                  {...infoTip('Session Backup History & Rollback', `Browse all ${lib.backups.length} automatic m.db snapshots taken this session, inspect track/playlist deltas, download .bak, or roll back.`)}
+                  className="px-2 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 text-[12px] flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <History size={12} className="text-[#0891b2] dark:text-cyan-400" />
+                  ({lib.backups.length})
+                </button>
+              </>
             )}
             <button
               type="button"
-              {...infoTip('Save Engine DJ Database', 'Writes all session edits, playlist moves, cue shifts, and tag changes straight to m.db on disk.')}
-              onClick={async () => {
-                setLexProgress({
-                  label: 'Saving Database',
-                  done: 1,
-                  total: 1,
-                  detail: 'Writing updated Engine DJ m.db to disk...',
-                  tone: 'emerald',
-                });
-                await new Promise((r) => setTimeout(r, 12));
-                try {
-                  await onSaveToDisk(lib.backups[0]?.filename || null);
-                } finally {
-                  setLexProgress(null);
-                }
-              }}
+              {...infoTip('Save Engine DJ Database', 'Asks for confirmation, creates a backup snapshot, and writes all staged session edits to Engine DJ m.db on disk.')}
+              onClick={() =>
+                void confirmAndSaveToDb(
+                  'All staged Dexicon tags, ratings, playlists, track order, and cue edits'
+                )
+              }
               className={`px-3 py-1 rounded text-[12.5px] font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
                 lib.dirty
-                  ? 'bg-[#059669] hover:bg-[#047857] text-white shadow-xs'
+                  ? 'bg-[#059669] hover:bg-[#047857] text-white shadow-xs ring-2 ring-[#34d399]/50'
                   : 'bg-[#0891b2] hover:bg-[#0e7490] text-white'
               }`}
             >
               <Save size={13} />
-              {lib.dirty ? 'Save changes to m.db' : 'Save m.db'}
+              {lib.dirty ? 'Save changes to m.db...' : 'Save m.db...'}
             </button>
           </div>
         </div>
+
+        {lib.dirty && (
+          <div className="bg-[#fffbeb] dark:bg-amber-950/45 border border-[#fcd34d] dark:border-amber-700/80 rounded-md px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[12px] text-[#92400e] dark:text-amber-200 shrink-0">
+            <span>
+              <strong>Session edits staged:</strong> Engine DJ <span className="font-mono-num">m.db</span> on disk has not been updated yet — Dexicon will ask before writing.
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                void confirmAndSaveToDb(
+                  'All staged Dexicon tags, ratings, playlists, track order, and cue edits'
+                )
+              }
+              className="px-2.5 py-0.5 rounded bg-[#059669] hover:bg-[#047857] text-white font-semibold text-[11.5px] flex items-center gap-1 cursor-pointer shrink-0"
+            >
+              <Save size={11} />
+              Update m.db...
+            </button>
+          </div>
+        )}
 
         {lexProgress && (
           <WorkspaceProgressBar
@@ -2102,7 +2515,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                               setDndOver(null);
                             }
                           }}
-                          onDrop={async (e) => {
+                          onDrop={(e) => {
                             setDndOver(null);
                             if (hasExternalFiles(e) && onImportDroppedFiles) {
                               e.preventDefault();
@@ -2119,10 +2532,11 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                             const currentOrder = lib.playlistTracks(currentList);
                             const nextOrder = moveIdsInOrder(currentOrder, payload.trackIds, t.id);
                             if (!nextOrder) return;
-                            const { backup } = lib.reorderPlaylistTracks(currentList, nextOrder);
+                            lib.reorderPlaylistTracks(currentList, nextOrder);
                             onRefreshLibrary(currentList);
-                            await onSaveToDisk(backup, { quiet: true });
-                            onStatus('Reordered tracks in playlist and saved to m.db.');
+                            onStatus(
+                              'Reordered tracks in playlist in session (click Save changes to m.db to update Engine DJ).'
+                            );
                           }}
                           onClick={(e) => handleRowSelect(t.id, idx, e)}
                           onDoubleClick={() => onPlayTrack(t)}
@@ -2304,7 +2718,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 <button
                   type="button"
                   disabled={selectedIds.size === 0 || !copyTargetListId}
-                  {...infoTip('Add to Playlist', 'Appends the selected track(s) to the chosen playlist in m.db without duplicates.')}
+                  {...infoTip('Add to Playlist', 'Appends the selected track(s) to the chosen playlist in your Dexicon session (click Save changes to m.db to write to Engine DJ).')}
                   onClick={handleAddSelectedToPlaylist}
                   className="px-2.5 py-1 rounded bg-[#e0f2fe] dark:bg-cyan-950 hover:bg-[#bae6fd] dark:hover:bg-cyan-900 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-200 font-medium disabled:opacity-40 flex items-center gap-1 cursor-pointer whitespace-nowrap"
                 >
@@ -2330,26 +2744,12 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
             <button
               type="button"
               disabled={selectedIds.size === 0}
-              onClick={() =>
-                void onDeleteTracks(Array.from(selectedIds), { deleteDiskFiles: false })
-              }
-              {...infoTip('Remove from Engine DJ m.db', 'Removes selected tracks from your Engine DJ database while leaving audio files untouched on disk.')}
+              onClick={() => void onDeleteTracks(Array.from(selectedIds))}
+              {...infoTip('Remove from Engine DJ m.db Only', 'Removes selected entries from your Engine DJ database (m.db) only — local audio files and folders on your PC are NEVER deleted.')}
               className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#fee2e2] dark:hover:bg-red-950 border border-[#fca5a5] dark:border-red-800 text-[#b91c1c] dark:text-red-400 disabled:opacity-40 flex items-center gap-1 cursor-pointer whitespace-nowrap"
             >
               <Trash2 size={12} />
               Remove from m.db
-            </button>
-            <button
-              type="button"
-              disabled={selectedIds.size === 0}
-              onClick={() =>
-                void onDeleteTracks(Array.from(selectedIds), { deleteDiskFiles: true })
-              }
-              {...infoTip('Delete Files + m.db', 'Moves audio files on disk to Recycle Bin / Trash AND removes their entries from Engine DJ m.db.')}
-              className="px-2.5 py-1 rounded bg-[#fee2e2] dark:bg-red-950/60 hover:bg-[#fecaca] dark:hover:bg-red-900/70 border border-[#fca5a5] dark:border-red-700 text-[#b91c1c] dark:text-red-300 font-medium disabled:opacity-40 flex items-center gap-1 cursor-pointer whitespace-nowrap"
-            >
-              <Trash2 size={12} />
-              Delete Files + m.db
             </button>
           </div>
         </div>
@@ -2493,9 +2893,23 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                         />
                       </div>
                       <div className="space-y-0.5">
-                        <label className="text-[11px] font-medium text-[#4b586e] dark:text-slate-400">
-                          Key (1A–12B)
-                        </label>
+                        <div className="flex items-center justify-between gap-1">
+                          <label className="text-[11px] font-medium text-[#4b586e] dark:text-slate-400">
+                            Key (1A–12B)
+                          </label>
+                          {singleSelected && audioSources && (
+                            <button
+                              type="button"
+                              disabled={detectingKey}
+                              onClick={() => void handleDetectKeyFromAudio(singleSelected)}
+                              {...infoTip('Detect Musical Key from Audio', 'Analyzes the attached audio file’s harmonic chromagram to detect its Camelot key (1A–12B).')}
+                              className="text-[10px] font-semibold text-[#0891b2] dark:text-cyan-400 hover:underline inline-flex items-center gap-0.5 cursor-pointer disabled:opacity-50"
+                            >
+                              <Music size={10} />
+                              {detectingKey ? '...' : 'Detect'}
+                            </button>
+                          )}
+                        </div>
                         <input
                           type="text"
                           list="camelot-key-options"
@@ -2638,12 +3052,12 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                     </button>
                     <button
                       type="button"
-                      {...infoTip('Apply & Save to Engine DJ DB', 'Applies edited metadata and writes the updated Engine DJ m.db straight to disk.')}
+                      {...infoTip('Apply & Save to Engine DJ DB', 'Asks for confirmation first, then writes edited metadata directly to Engine DJ m.db on disk.')}
                       onClick={() => void handleSaveTagInspector(true)}
                       className="py-1.5 px-2.5 rounded bg-[#0891b2] hover:bg-[#0e7490] text-white font-semibold flex items-center justify-center gap-1 cursor-pointer"
                     >
                       <Save size={13} />
-                      Apply & Save DB
+                      Apply & Save DB...
                     </button>
                   </div>
                 </>
@@ -2662,10 +3076,65 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 </strong>
               </div>
 
+              {/* Multi-Rule Smart Cleanup Bundle */}
+              <div className="p-2.5 rounded bg-[#f0f9ff] dark:bg-cyan-950/30 border border-[#bae6fd] dark:border-cyan-800/70 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-[#0c4a6e] dark:text-cyan-300">
+                    Smart Cleanup Bundle
+                  </span>
+                  <span className="text-[10.5px] font-mono-num text-[#0891b2] dark:text-cyan-400">
+                    {bundleRecipes.size} selected
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 gap-1 text-[11.5px]">
+                  {(
+                    [
+                      ['clean_whitespace', 'Clean whitespace & underscores'],
+                      ['strip_bitrate_clutter', 'Strip [320kbps] / [FREE DL] clutter'],
+                      ['strip_promo_junk', 'Strip URLs & promo watermarks'],
+                      ['extract_remixer', 'Extract (Name Remix) → Remixer'],
+                      ['fix_all_caps', 'Fix ALL CAPS Titles & Artists'],
+                      ['normalize_genres', 'Standardize DJ Genre Names'],
+                      ['extract_year', 'Extract (Year) → Year column'],
+                    ] as [DexiconRecipeId, string][]
+                  ).map(([rid, lbl]) => (
+                    <label
+                      key={rid}
+                      className="flex items-center gap-1.5 cursor-pointer text-[#141b26] dark:text-slate-200"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={bundleRecipes.has(rid)}
+                        onChange={(e) => {
+                          setBundleRecipes((prev) => {
+                            const next = new Set(prev);
+                            if (e.target.checked) next.add(rid);
+                            else next.delete(rid);
+                            return next;
+                          });
+                        }}
+                        className="accent-[#0891b2]"
+                      />
+                      <span className="truncate">{lbl}</span>
+                    </label>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  disabled={bundleRecipes.size === 0}
+                  {...infoTip('Preview Smart Cleanup Bundle', 'Runs all checked cleanup rules together in one pass and opens a unified before/after diff preview.')}
+                  onClick={handlePreviewSmartBundle}
+                  className="w-full py-1.5 px-2.5 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:opacity-45 text-white font-semibold text-[12px] flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Sparkles size={12} />
+                  Preview Smart Bundle Diff
+                </button>
+              </div>
+
               {/* Dexicon Cleanup Recipes */}
               <div className="space-y-1.5">
                 <div className="text-[11px] font-semibold uppercase tracking-wider text-[#0891b2] dark:text-cyan-400">
-                  Dexicon Recipes
+                  Single Cleanup Recipes
                 </div>
                 <div className="space-y-1">
                   {DEXICON_RECIPES.map((r) => (
@@ -2778,8 +3247,8 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                   <span className="text-[11.5px] text-[#4b586e] dark:text-slate-400">ms</span>
                   <button
                     type="button"
-                    {...infoTip('Shift Hot Cues & Beatgrid', 'Offsets both hot cues and beatgrid markers on all target tracks by the entered milliseconds and saves m.db.')}
-                    onClick={handleShiftCues}
+                    {...infoTip('Shift Hot Cues & Beatgrid', 'Offsets both hot cues and beatgrid markers on all target tracks in your Dexicon session (asks first; does not write m.db until you save).')}
+                    onClick={() => void handleShiftCues()}
                     className="flex-1 py-1 px-2.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 font-medium cursor-pointer whitespace-nowrap"
                   >
                     Shift Cues
@@ -2833,7 +3302,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                         onClick={() => void handleApplyDiffPreview()}
                         className="w-full py-1.5 rounded bg-[#0891b2] hover:bg-[#0e7490] text-white font-semibold cursor-pointer"
                       >
-                        Apply {diffPreview.items.length} change(s) to m.db
+                        Apply {diffPreview.items.length} change(s) to session
                       </button>
                     </>
                   )}
@@ -2955,20 +3424,17 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                             {currentList !== null && auditBucket === 'playlist' && (
                               <button
                                 type="button"
-                                {...infoTip('Add to Active Playlist', 'Appends this compatible track to the currently selected Engine DJ playlist and saves m.db.')}
-                                onClick={async () => {
-                                  const { added, backup } = lib.addTracksToPlaylist(
+                                {...infoTip('Add to Active Playlist', 'Appends this compatible track to the currently selected playlist in your Dexicon session (click Save changes to m.db to write to Engine DJ).')}
+                                onClick={() => {
+                                  const { added } = lib.addTracksToPlaylist(
                                     currentList,
                                     [m.track.id],
                                     true
                                   );
                                   onRefreshLibrary(currentList);
-                                  if (added) {
-                                    await onSaveToDisk(backup, { quiet: true });
-                                  }
                                   onStatus(
                                     added
-                                      ? `Added "${m.track.title}" to active playlist and saved to m.db.`
+                                      ? `Added "${m.track.title}" to active playlist in session (click Save changes to m.db to update Engine DJ).`
                                       : `"${m.track.title}" is already in this playlist.`
                                   );
                                 }}
@@ -2995,48 +3461,65 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                   Engine DJ Database Sync
                 </div>
                 <p className="text-[11.5px] text-[#4b586e] dark:text-slate-400">
-                  Commits all edited tags, ratings, playlists, track order, and cue shifts straight to <span className="font-mono-num">m.db</span> (auto-creates a <span className="font-mono-num">.bak</span> snapshot first).
+                  Asks for confirmation, creates a <span className="font-mono-num">.bak</span> snapshot, and commits staged tags, ratings, playlists, track order, and cue shifts to <span className="font-mono-num">m.db</span>.
                 </p>
                 <button
                   type="button"
-                  {...infoTip('Write / Commit Engine DJ m.db', 'Saves all pending tag edits, playlists, cue shifts, and ordering to m.db with an automatic backup.')}
-                  onClick={async () => {
-                    setLexProgress({
-                      label: 'Saving Database',
-                      done: 1,
-                      total: 1,
-                      detail: 'Writing Engine DJ m.db to disk...',
-                      tone: 'emerald',
-                    });
-                    await new Promise((r) => setTimeout(r, 12));
-                    try {
-                      await onSaveToDisk(lib.backups[0]?.filename || null);
-                    } finally {
-                      setLexProgress(null);
-                    }
-                  }}
+                  {...infoTip('Write / Commit Engine DJ m.db', 'Prompts for confirmation, creates a backup, and writes all staged session changes to m.db.')}
+                  onClick={() =>
+                    void confirmAndSaveToDb(
+                      'All staged Dexicon tags, ratings, playlists, track order, cue shifts, and XML/JSON imports'
+                    )
+                  }
                   className="w-full py-1.5 px-3 rounded bg-[#0891b2] hover:bg-[#0e7490] text-white font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <Save size={13} />
-                  Write / Commit Engine DJ m.db
+                  Write / Commit Engine DJ m.db...
                 </button>
                 <button
                   type="button"
-                  {...infoTip('Clean Library Duplicates', 'Keeps the best copy (most hot cues / highest rating) of each duplicate song and cleans extra entries from m.db.')}
-                  onClick={handleDeduplicateLibrary}
+                  {...infoTip('Scan Duplicate Files & Folders in m.db', 'Scans only the Engine DJ database (m.db) for duplicate file paths/filenames and duplicate track/playlist folders. Never deletes local files or folders.')}
+                  onClick={() => setDupScannerTab('files')}
                   className="w-full py-1.5 px-3 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#eef2f7] dark:hover:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 font-medium flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <Sparkles size={13} className="text-[#0891b2] dark:text-cyan-400" />
-                  Find & Clean Library Duplicates ({duplicateGroups.length})
+                  Scan DB Duplicates ({duplicateGroups.length} files · {duplicateFolderCount} folders)
                 </button>
                 <button
                   type="button"
-                  {...infoTip('Delete Folder from PC & m.db', 'Picks a folder on desktop to trash its audio files and clean matching tracks from m.db.')}
-                  onClick={() => void onDeleteFolder()}
-                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#fee2e2] dark:hover:bg-red-950/60 border border-[#fca5a5] dark:border-red-800 text-[#b91c1c] dark:text-red-400 font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                  {...infoTip('Clean Duplicate Files in DB Session', 'Keeps the best entry (most hot cues / highest rating) for each duplicate file in m.db session without deleting any local files.')}
+                  onClick={handleDeduplicateLibrary}
+                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#eef2f7] dark:hover:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 font-medium flex items-center justify-center gap-1.5 cursor-pointer"
                 >
-                  <FolderMinus size={13} />
-                  Delete Folder from PC & m.db...
+                  <Trash2 size={13} className="text-[#0891b2] dark:text-cyan-400" />
+                  Clean Duplicate DB Files ({duplicateGroups.length})
+                </button>
+                <button
+                  type="button"
+                  {...infoTip('Broken-Path Relocator (m.db Only)', 'Re-link moved music folders or changed drive letters inside Engine DJ m.db without moving or deleting files on disk.')}
+                  onClick={() => setShowPathRelocator(true)}
+                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#eef2f7] dark:hover:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Link2 size={13} className="text-[#0891b2] dark:text-cyan-400" />
+                  Broken-Path Relocator (m.db Only)...
+                </button>
+                <button
+                  type="button"
+                  {...infoTip('Compare USB Drive m.db', 'Compare your open desktop m.db against a USB / performance drive m.db (read-only) to spot out-of-date playlists, cues, loops, beatgrids, or tags, and download a synced USB m.db.')}
+                  onClick={() => setShowUsbDiff(true)}
+                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#eef2f7] dark:hover:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <HardDrive size={13} className="text-[#0891b2] dark:text-cyan-400" />
+                  Compare USB Drive m.db...
+                </button>
+                <button
+                  type="button"
+                  {...infoTip('Backup History & Rollback', 'View every automatic session snapshot with track/playlist deltas, download .bak backups, or restore any prior snapshot.')}
+                  onClick={() => setShowBackupHistory(true)}
+                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#eef2f7] dark:hover:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <History size={13} className="text-[#0891b2] dark:text-cyan-400" />
+                  Backup History & Rollback ({lib.backups.length})
                 </button>
               </div>
 
@@ -3047,7 +3530,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 </div>
                 <button
                   type="button"
-                  {...infoTip('Export Rekordbox XML', 'Exports tracks, BPM, keys, hot cues, and playlists into a standard Rekordbox XML file.')}
+                  {...infoTip('Export Rekordbox XML', 'Exports tracks, BPM, keys, hot cues, saved loops, multi-anchor Fluid Beatgrids, and nested playlists into a standard Rekordbox XML file.')}
                   onClick={async () => {
                     setLexProgress({
                       label: 'Exporting XML',
@@ -3082,6 +3565,94 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 >
                   <Upload size={13} className="text-[#0891b2] dark:text-cyan-400" />
                   Import Rekordbox XML...
+                </button>
+                <button
+                  type="button"
+                  {...infoTip('Import Traktor NML / VirtualDJ XML', 'Imports metadata, Camelot keys, ratings, hot cues, saved loops, unlocked beatgrids, and nested playlists from Traktor Pro (collection.nml) or VirtualDJ (database.xml) into your Dexicon session.')}
+                  onClick={() => thirdPartyImportRef.current?.click()}
+                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Upload size={13} className="text-[#0284c7] dark:text-sky-400" />
+                  Import Traktor NML / VirtualDJ XML...
+                </button>
+                <button
+                  type="button"
+                  {...infoTip('Import Serato .crate', 'Imports a Serato DJ binary .crate file as a new Engine DJ playlist inside your Dexicon session.')}
+                  onClick={() => seratoCrateImportRef.current?.click()}
+                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Upload size={13} className="text-[#7c3aed] dark:text-violet-400" />
+                  Import Serato .crate...
+                </button>
+              </div>
+
+              {/* Pro DJ Set Planning & Library Analytics */}
+              <div className="p-2.5 rounded bg-[#f8fafc] dark:bg-slate-800/70 border border-[#e2e8f0] dark:border-slate-700 space-y-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#0891b2] dark:text-cyan-400">
+                  Set Planning &amp; Library Analytics
+                </div>
+                <button
+                  type="button"
+                  {...infoTip('Pre-Gig Crate Preflight Checklist', 'Runs a 7-point club-readiness check (beatgrids, cues, keys, bitrate, duplicates, paths, transitions) on your active playlist or selection before exporting to USB.')}
+                  onClick={() => setShowGigPreflight(true)}
+                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#dcfce7] dark:hover:bg-emerald-950/50 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <CheckCircle2 size={13} className="text-[#059669] dark:text-emerald-400" />
+                  Pre-Gig Crate Preflight...
+                </button>
+                <button
+                  type="button"
+                  {...infoTip('Setlist Energy & Harmonic Flow Planner', 'Visualizes BPM, Camelot key continuity, and energy arc for the active playlist or selection, auto-orders tracks, and suggests bridge tracks from your library.')}
+                  onClick={() => setShowSetlistFlow(true)}
+                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Activity size={13} className="text-[#0891b2] dark:text-cyan-400" />
+                  Setlist Flow &amp; Bridge Planner...
+                </button>
+                <button
+                  type="button"
+                  {...infoTip('Cue Normalizer, Colours & Outro Loop', 'Sorts hot cues chronologically, removes near-duplicate cues, cleans generic labels, remaps cue colour palettes (Denon/Rekordbox/Serato/Role), and adds an 8-bar Outro safety loop.')}
+                  onClick={() => setShowCueNormalizer(true)}
+                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#f3e8ff] dark:hover:bg-purple-950/50 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Palette size={13} className="text-[#7c3aed] dark:text-violet-400" />
+                  Cue Normalizer &amp; Colour Map...
+                </button>
+                <button
+                  type="button"
+                  {...infoTip('Visual Multi-Rule Smart Crate Builder', 'Build reusable Smart Crates by Genre, BPM, Camelot, Rating, Bitrate, Hot Cues, Comment & Recency and sync them all into Engine DJ playlists in one click.')}
+                  onClick={() => setShowSmartCrateBuilder(true)}
+                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Filter size={13} className="text-[#0284c7] dark:text-sky-400" />
+                  Visual Smart Crate Builder...
+                </button>
+                <button
+                  type="button"
+                  {...infoTip('Audio Quality & Bitrate Audit', 'Audits your library for low-bitrate MP3s (<256 kbps / <192 kbps), lossless vs lossy breakdown, and lets you build a "Low-Bitrate Replace" playlist in session.')}
+                  onClick={() => setShowAudioQuality(true)}
+                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#fef3c7] dark:hover:bg-amber-950/50 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Gauge size={13} className="text-[#d97706] dark:text-amber-400" />
+                  Audio Quality &amp; Bitrate Audit...
+                </button>
+                <button
+                  type="button"
+                  {...infoTip('Loudness (LUFS) & Clipping Audit', 'Measures integrated LUFS loudness, true-peak clipping, and recommended trim gain relative to -8.0 LUFS club target.')}
+                  onClick={() => setShowLoudnessAudit(true)}
+                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#fee2e2] dark:hover:bg-rose-950/50 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Volume2 size={13} className="text-[#dc2626] dark:text-rose-400" />
+                  Loudness (LUFS) &amp; Clipping Audit...
+                </button>
+                <button
+                  type="button"
+                  {...infoTip('Gig History & Unplayed Gems', 'Reads Engine DJ History sessions for Mixcloud/YouTube tracklist export, ranks Most-Played tracks, and surfaces Unplayed 4–5★ or hot-cued Gems.')}
+                  onClick={() => setShowGigHistory(true)}
+                  className="w-full py-1.5 px-3 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#dcfce7] dark:hover:bg-emerald-950/50 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <BarChart3 size={13} className="text-[#059669] dark:text-emerald-400" />
+                  Gig History &amp; Unplayed Gems...
                 </button>
               </div>
 
@@ -3160,15 +3731,15 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
       {/* Inline Playlist Name Modal */}
       {playlistModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 dark:bg-slate-950/75 backdrop-blur-[1px] p-4">
-          <div className="w-full max-w-sm rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 shadow-xl overflow-hidden">
-            <div className="px-4 py-3 border-b border-[#e2e8f0] dark:border-slate-800 font-semibold text-[14px] text-[#141b26] dark:text-slate-100">
+          <div className="w-full max-w-sm max-h-[90vh] rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 shadow-xl flex flex-col overflow-hidden">
+            <div className="px-4 py-3 border-b border-[#e2e8f0] dark:border-slate-800 font-semibold text-[14px] text-[#141b26] dark:text-slate-100 shrink-0">
               {playlistModal.mode === 'rename'
                 ? 'Rename Playlist'
                 : playlistModal.mode === 'create-folder'
                 ? 'New Sub-Playlist / Folder'
                 : 'New Engine DJ Playlist'}
             </div>
-            <div className="p-4 space-y-2">
+            <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-2">
               <input
                 type="text"
                 autoFocus
@@ -3187,7 +3758,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 </div>
               )}
             </div>
-            <div className="px-4 py-2.5 bg-[#f4f6fa] dark:bg-slate-950 border-t border-[#e2e8f0] dark:border-slate-800 flex justify-end gap-2">
+            <div className="px-4 py-2.5 bg-[#f4f6fa] dark:bg-slate-950 border-t border-[#e2e8f0] dark:border-slate-800 flex justify-end gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => setPlaylistModal(null)}
@@ -3210,35 +3781,22 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
       {/* Playlist / Folder Delete Choice Modal */}
       {deletePlaylistModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 dark:bg-slate-950/75 backdrop-blur-[1px] p-4">
-          <div className="w-full max-w-md rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 shadow-xl overflow-hidden">
-            <div className="px-4 py-3 border-b border-[#e2e8f0] dark:border-slate-800 font-semibold text-[14px] text-[#141b26] dark:text-slate-100 flex items-center gap-2">
+          <div className="w-full max-w-md max-h-[90vh] rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 shadow-xl flex flex-col overflow-hidden">
+            <div className="px-4 py-3 border-b border-[#e2e8f0] dark:border-slate-800 font-semibold text-[14px] text-[#141b26] dark:text-slate-100 flex items-center gap-2 shrink-0">
               <Trash2 size={15} className="text-[#b91c1c] dark:text-red-400" />
               Delete "{deletePlaylistModal.playlist.title}"?
             </div>
-            <div className="p-4 space-y-3 text-[13px] text-[#141b26] dark:text-slate-200">
+            <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3 text-[13px] text-[#141b26] dark:text-slate-200">
               <p className="text-[#4b586e] dark:text-slate-400">
                 {deletePlaylistModal.subCount > 0
                   ? `This folder contains ${deletePlaylistModal.subCount} nested sub-playlist(s) and ${deletePlaylistModal.trackCount} track(s).`
                   : `This playlist contains ${deletePlaylistModal.trackCount} track(s).`}
               </p>
               <p className="text-[12.5px] text-[#4b586e] dark:text-slate-400">
-                Choose whether to remove only the playlist/folder structure, or also remove its tracks from your Engine DJ database (<span className="font-mono-num">m.db</span>).
+                Choose whether to remove only the playlist/folder structure, or also remove its track entries from your Engine DJ database (<span className="font-mono-num">m.db</span>). Confirming below updates <span className="font-mono-num">m.db</span> (a backup is created first). Local audio files and folders on your computer are NEVER deleted.
               </p>
-              {deletePlaylistModal.trackCount > 0 && (
-                <label className="flex items-start gap-2 p-2.5 rounded bg-[#fef2f2] dark:bg-red-950/50 border border-[#fecaca] dark:border-red-800 text-[12.5px] text-[#7f1d1d] dark:text-red-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={deletePlaylistDiskFiles}
-                    onChange={(e) => setDeletePlaylistDiskFiles(e.target.checked)}
-                    className="mt-0.5 accent-[#b91c1c]"
-                  />
-                  <span>
-                    Also delete / move the {deletePlaylistModal.trackCount} audio file(s) on disk to Recycle Bin (when removing tracks from <span className="font-mono-num">m.db</span>)
-                  </span>
-                </label>
-              )}
             </div>
-            <div className="px-4 py-2.5 bg-[#f4f6fa] dark:bg-slate-950 border-t border-[#e2e8f0] dark:border-slate-800 flex flex-wrap justify-end gap-2">
+            <div className="px-4 py-2.5 bg-[#f4f6fa] dark:bg-slate-950 border-t border-[#e2e8f0] dark:border-slate-800 flex flex-wrap justify-end gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => setDeletePlaylistModal(null)}
@@ -3253,32 +3811,308 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                   setDeletePlaylistModal(null);
                   void onDeletePlaylists([lid], {
                     removeTracksFromDb: false,
-                    deleteDiskFiles: false,
                     skipConfirm: true,
                   });
                 }}
                 className="px-3 py-1.5 rounded text-[12.5px] font-medium bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer"
               >
-                Playlist Only
+                Delete Playlist &amp; Update m.db
               </button>
               {deletePlaylistModal.trackCount > 0 && (
                 <button
                   type="button"
                   onClick={() => {
                     const lid = deletePlaylistModal.playlist.id;
-                    const trashFiles = deletePlaylistDiskFiles;
                     setDeletePlaylistModal(null);
                     void onDeletePlaylists([lid], {
                       removeTracksFromDb: true,
-                      deleteDiskFiles: trashFiles,
                       skipConfirm: true,
                     });
                   }}
                   className="px-3.5 py-1.5 rounded text-[12.5px] font-semibold bg-[#dc2626] hover:bg-[#b91c1c] text-white cursor-pointer"
                 >
-                  Delete Playlist + {deletePlaylistModal.trackCount} Track(s)
+                  Delete Playlist + {deletePlaylistModal.trackCount} Track(s) &amp; Update m.db
                 </button>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Engine DJ Database Duplicate Files & Folders Scanner Modal */}
+      {dupScannerTab !== null && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 dark:bg-slate-950/75 backdrop-blur-[1px] p-4">
+          <div className="w-full max-w-3xl max-h-[90vh] rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 shadow-xl flex flex-col overflow-hidden">
+            <div className="px-4 py-3 border-b border-[#e2e8f0] dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
+              <div>
+                <div className="font-semibold text-[14px] text-[#141b26] dark:text-slate-100 flex items-center gap-2">
+                  <Sparkles size={15} className="text-[#0891b2] dark:text-cyan-400" />
+                  Engine DJ Database Duplicate Scanner (m.db Only)
+                </div>
+                <div className="text-[11.5px] text-[#4b586e] dark:text-slate-400 mt-0.5">
+                  Scans only your Engine DJ <span className="font-mono-num">m.db</span> database — never scans or deletes local files or folders on your PC.
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDupScannerTab(null)}
+                className="px-2 py-1 rounded text-[12px] text-[#4b586e] dark:text-slate-400 hover:text-[#141b26] dark:hover:text-white cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 bg-[#eef2f7] dark:bg-slate-950 border-b border-[#d6deea] dark:border-slate-800 text-[12px] font-semibold shrink-0">
+              <button
+                type="button"
+                onClick={() => setDupScannerTab('files')}
+                className={`py-2 px-3 border-b-2 cursor-pointer transition-colors ${
+                  dupScannerTab === 'files'
+                    ? 'bg-[#ffffff] dark:bg-slate-900 border-[#0891b2] dark:border-cyan-400 text-[#0c4a6e] dark:text-cyan-300'
+                    : 'border-transparent text-[#4b586e] dark:text-slate-400 hover:text-[#141b26] dark:hover:text-slate-100'
+                }`}
+              >
+                Duplicate Files in m.db ({duplicateGroups.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setDupScannerTab('folders')}
+                className={`py-2 px-3 border-b-2 cursor-pointer transition-colors ${
+                  dupScannerTab === 'folders'
+                    ? 'bg-[#ffffff] dark:bg-slate-900 border-[#0891b2] dark:border-cyan-400 text-[#0c4a6e] dark:text-cyan-300'
+                    : 'border-transparent text-[#4b586e] dark:text-slate-400 hover:text-[#141b26] dark:hover:text-slate-100'
+                }`}
+              >
+                Duplicate Folders in m.db ({duplicateFolderCount})
+              </button>
+            </div>
+
+            <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3 text-[12.5px]">
+              {dupScannerTab === 'files' ? (
+                duplicateGroups.length === 0 ? (
+                  <div className="py-10 text-center text-[#4b586e] dark:text-slate-400">
+                    No duplicate file paths or filenames found in Engine DJ <span className="font-mono-num">m.db</span>.
+                  </div>
+                ) : (
+                  duplicateGroups.map((g) => (
+                    <div
+                      key={`${g.reason}:${g.key}`}
+                      className="rounded border border-[#d6deea] dark:border-slate-700 bg-[#f8fafc] dark:bg-slate-800/70 p-2.5 space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-[#141b26] dark:text-slate-100 truncate">
+                          {g.key}
+                        </span>
+                        <span className="text-[11px] font-mono-num text-[#0891b2] dark:text-cyan-400 shrink-0">
+                          {g.reason === 'file-path' ? 'Exact file path' : 'Duplicate filename'} · {g.tracks.length} entries
+                        </span>
+                      </div>
+                      <div className="space-y-1">
+                        {g.tracks.map((tr) => (
+                          <div
+                            key={tr.id}
+                            className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[#ffffff] dark:bg-slate-900 border border-[#e2e8f0] dark:border-slate-700 text-[11.5px]"
+                          >
+                            <div className="min-w-0">
+                              <span className="font-mono-num text-[#64748b] dark:text-slate-400 mr-1.5">
+                                #{tr.id}
+                              </span>
+                              <span className="font-medium text-[#141b26] dark:text-slate-100">
+                                {tr.title || tr.filename}
+                              </span>
+                              <div className="font-mono-num text-[11px] text-[#4b586e] dark:text-slate-400 truncate">
+                                {tr.path}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => void onDeleteTracks([tr.id])}
+                              className="px-2 py-0.5 rounded border border-[#fca5a5] dark:border-red-800 text-[#b91c1c] dark:text-red-400 hover:bg-[#fee2e2] dark:hover:bg-red-950 text-[11px] cursor-pointer shrink-0"
+                            >
+                              Remove DB entry
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ))
+                )
+              ) : duplicateFolderCount === 0 ? (
+                <div className="py-10 text-center text-[#4b586e] dark:text-slate-400">
+                  No duplicate track folders or playlist folders found in Engine DJ <span className="font-mono-num">m.db</span>.
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {duplicateFolders.trackFolderGroups.length > 0 && (
+                    <div className="space-y-2">
+                      <div className="text-[11px] font-semibold uppercase tracking-wider text-[#0891b2] dark:text-cyan-400">
+                        Duplicate Track Folders in m.db ({duplicateFolders.trackFolderGroups.length})
+                      </div>
+                      {duplicateFolders.trackFolderGroups.map((grp) => (
+                        <div
+                          key={grp.key}
+                          className="rounded border border-[#d6deea] dark:border-slate-700 bg-[#f8fafc] dark:bg-slate-800/70 p-2.5 space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-[#141b26] dark:text-slate-100">
+                              Folder: {grp.folderName || '(root)'}
+                            </span>
+                            <span className="text-[11px] text-[#4b586e] dark:text-slate-400">
+                              {grp.reason === 'normalized-folder'
+                                ? 'Duplicate path variant in m.db'
+                                : 'Folders share duplicate files in m.db'}
+                            </span>
+                          </div>
+                          <div className="space-y-1">
+                            {grp.folders.map((f) => (
+                              <div
+                                key={f.folderPath}
+                                className="flex flex-wrap items-center justify-between gap-2 px-2 py-1.5 rounded bg-[#ffffff] dark:bg-slate-900 border border-[#e2e8f0] dark:border-slate-700 text-[11.5px]"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="font-mono-num text-[#141b26] dark:text-slate-100 break-all">
+                                    {f.folderPath}
+                                  </div>
+                                  <div className="text-[11px] text-[#4b586e] dark:text-slate-400">
+                                    {f.trackCount} track(s) in m.db · {f.sharedFileCount} shared filename(s)
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setActiveSmartlistId(null);
+                                      setAuditBucket('all');
+                                      setSearchQuery(f.folderPath);
+                                      setDupScannerTab(null);
+                                    }}
+                                    className="px-2 py-0.5 rounded bg-[#e0f2fe] dark:bg-cyan-950/60 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-300 text-[11px] cursor-pointer"
+                                  >
+                                    View in table
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleRemoveDbFolderEntriesSession(f.folderPath, f.trackIds)
+                                    }
+                                    className="px-2 py-0.5 rounded border border-[#fca5a5] dark:border-red-800 text-[#b91c1c] dark:text-red-400 hover:bg-[#fee2e2] dark:hover:bg-red-950 text-[11px] flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <FolderMinus size={11} />
+                                    Remove from DB session
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {duplicateFolders.playlistFolderGroups.length > 0 && (
+                    <div className="space-y-2">
+                      <div className="text-[11px] font-semibold uppercase tracking-wider text-[#0891b2] dark:text-cyan-400">
+                        Duplicate Playlist / Crate Folders in m.db ({duplicateFolders.playlistFolderGroups.length})
+                      </div>
+                      {duplicateFolders.playlistFolderGroups.map((pg) => (
+                        <div
+                          key={pg.key}
+                          className="rounded border border-[#d6deea] dark:border-slate-700 bg-[#f8fafc] dark:bg-slate-800/70 p-2.5 space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-[#141b26] dark:text-slate-100">
+                              "{pg.title}"
+                            </span>
+                            <span className="text-[11px] text-[#4b586e] dark:text-slate-400">
+                              {pg.reason === 'same-parent-name'
+                                ? 'Duplicate name in same parent folder'
+                                : 'Duplicate playlist/folder name in m.db'}
+                            </span>
+                          </div>
+                          <div className="space-y-1">
+                            {pg.playlists.map((pl) => (
+                              <div
+                                key={pl.id}
+                                className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[#ffffff] dark:bg-slate-900 border border-[#e2e8f0] dark:border-slate-700 text-[11.5px]"
+                              >
+                                <div className="min-w-0">
+                                  <span className="font-mono-num text-[#64748b] dark:text-slate-400 mr-1.5">
+                                    #{pl.id}
+                                  </span>
+                                  <span className="font-medium text-[#141b26] dark:text-slate-100">
+                                    {pl.title}
+                                  </span>
+                                  <span className="ml-2 text-[#4b586e] dark:text-slate-400">
+                                    ({pl.count} track{pl.count === 1 ? '' : 's'})
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setActiveSmartlistId(null);
+                                      setAuditBucket('playlist');
+                                      onSelectPlaylist(pl.id);
+                                      setDupScannerTab(null);
+                                    }}
+                                    className="px-2 py-0.5 rounded bg-[#e0f2fe] dark:bg-cyan-950/60 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-300 text-[11px] cursor-pointer"
+                                  >
+                                    Open
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleRemoveDuplicatePlaylistSession(pl)}
+                                    className="px-2 py-0.5 rounded border border-[#fca5a5] dark:border-red-800 text-[#b91c1c] dark:text-red-400 hover:bg-[#fee2e2] dark:hover:bg-red-950 text-[11px] cursor-pointer"
+                                  >
+                                    Remove from DB session
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="px-4 py-2.5 bg-[#f4f6fa] dark:bg-slate-950 border-t border-[#e2e8f0] dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-2">
+                {dupScannerTab === 'files' && duplicateGroups.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveSmartlistId(null);
+                        setAuditBucket('duplicates');
+                        setDupScannerTab(null);
+                      }}
+                      className="px-3 py-1.5 rounded text-[12px] font-medium bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer"
+                    >
+                      Show in Library Table
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDupScannerTab(null);
+                        void handleDeduplicateLibrary();
+                      }}
+                      className="px-3 py-1.5 rounded text-[12px] font-semibold bg-[#0891b2] hover:bg-[#0e7490] text-white cursor-pointer"
+                    >
+                      Stage Clean Duplicate DB Files...
+                    </button>
+                  </>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setDupScannerTab(null)}
+                className="px-3.5 py-1.5 rounded text-[12.5px] font-medium bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer ml-auto"
+              >
+                Close
+              </button>
             </div>
           </div>
         </div>
@@ -3287,12 +4121,12 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
       {/* Save Dynamic Smartlist Modal */}
       {smartlistModalName !== null && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 dark:bg-slate-950/75 backdrop-blur-[1px] p-4">
-          <div className="w-full max-w-sm rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 shadow-xl overflow-hidden">
-            <div className="px-4 py-3 border-b border-[#e2e8f0] dark:border-slate-800 font-semibold text-[14px] text-[#141b26] dark:text-slate-100 flex items-center gap-1.5">
+          <div className="w-full max-w-sm max-h-[90vh] rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 shadow-xl flex flex-col overflow-hidden">
+            <div className="px-4 py-3 border-b border-[#e2e8f0] dark:border-slate-800 font-semibold text-[14px] text-[#141b26] dark:text-slate-100 flex items-center gap-1.5 shrink-0">
               <Zap size={14} className="text-[#0891b2] dark:text-cyan-400" />
               Save Dynamic Smartlist
             </div>
-            <div className="p-4 space-y-2.5 text-[12.5px]">
+            <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-2.5 text-[12.5px]">
               <input
                 type="text"
                 autoFocus
@@ -3320,7 +4154,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                   .join(' ')}
               </div>
             </div>
-            <div className="px-4 py-2.5 bg-[#f4f6fa] dark:bg-slate-950 border-t border-[#e2e8f0] dark:border-slate-800 flex justify-end gap-2">
+            <div className="px-4 py-2.5 bg-[#f4f6fa] dark:bg-slate-950 border-t border-[#e2e8f0] dark:border-slate-800 flex justify-end gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => setSmartlistModalName(null)}
@@ -3365,6 +4199,310 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
           </div>
         </div>
       )}
+
+      {/* Broken-Path Relocator Modal (m.db Only) */}
+      {showPathRelocator && (
+        <PathRelocatorModal
+          lib={lib}
+          tracks={rows}
+          onClose={() => setShowPathRelocator(false)}
+          onConfirm={onConfirm}
+          onApplied={(updated, backup) => {
+            onRefreshLibrary(currentList);
+            onStatus(
+              `Relinked ${updated} track path(s) in Engine DJ session (click Save changes to m.db to update Engine DJ${backup ? `; Backup: ${backup}` : ''}).`
+            );
+          }}
+        />
+      )}
+
+      {/* Session Backup History & Rollback Modal */}
+      {showBackupHistory && (
+        <BackupHistoryModal
+          lib={lib}
+          currentTrackCount={rows.length}
+          currentPlaylistCount={playlists.length}
+          onClose={() => setShowBackupHistory(false)}
+          onConfirm={onConfirm}
+          onRestored={(entry) => {
+            onRefreshLibrary(currentList);
+            onStatus(
+              `Restored Engine DJ session to backup "${entry.filename}" (${entry.timestamp}). Click Save changes to m.db to commit.`
+            );
+          }}
+        />
+      )}
+
+      {/* USB / Performance Drive Diff & Sync Modal */}
+      {showUsbDiff && (
+        <UsbDiffSyncModal
+          lib={lib}
+          tracks={rows}
+          onClose={() => setShowUsbDiff(false)}
+          onStatus={onStatus}
+          onAlert={onAlert}
+          onConfirm={onConfirm}
+        />
+      )}
+
+      {/* Setlist Energy & Harmonic Flow Planner Modal */}
+      <SetlistFlowModal
+        open={showSetlistFlow}
+        onClose={() => setShowSetlistFlow(false)}
+        lib={lib}
+        sourceLabel={
+          selectedTrackList.length >= 2
+            ? `Selection (${selectedTrackList.length})`
+            : activePlaylist?.title || 'Visible Tracks'
+        }
+        initialTracks={
+          selectedTrackList.length >= 2
+            ? selectedTrackList
+            : displayedTracks.slice(0, 120)
+        }
+        allLibraryTracks={rows}
+        activePlaylistId={
+          selectedTrackList.length < 2 && currentList !== null ? currentList : null
+        }
+        onApplyPlaylistOrder={(orderedIds, createNewName) => {
+          if (!lib || orderedIds.length === 0) return;
+          if (createNewName) {
+            const created = lib.createPlaylist(createNewName, null);
+            lib.addTracksToPlaylist(created.id, orderedIds, false);
+            onRefreshLibrary(created.id);
+            onStatus(
+              `Created playlist "${createNewName}" (${orderedIds.length} tracks) in session. Click Save changes to m.db to commit.`
+            );
+          } else if (currentList !== null) {
+            // Ensure any inserted bridge tracks exist in the playlist before reordering
+            lib.addTracksToPlaylist(currentList, orderedIds, true);
+            lib.reorderPlaylistTracks(currentList, orderedIds);
+            onRefreshLibrary(currentList);
+            onStatus(
+              `Applied Setlist Flow order (${orderedIds.length} tracks) to "${activePlaylist?.title || 'Playlist'}" in session.`
+            );
+          }
+        }}
+      />
+
+      {/* Audio Quality & Bitrate Audit Modal */}
+      <AudioQualityModal
+        open={showAudioQuality}
+        onClose={() => setShowAudioQuality(false)}
+        tracks={selectedTrackList.length > 0 ? selectedTrackList : rows}
+        scopeLabel={
+          selectedTrackList.length > 0
+            ? `${selectedTrackList.length} Selected Tracks`
+            : 'Full Engine DJ Library'
+        }
+        onCreateReplacePlaylist={(trackIds) => {
+          if (!lib || trackIds.length === 0) return;
+          const created = lib.createPlaylist('Low-Bitrate Replace', null);
+          lib.addTracksToPlaylist(created.id, trackIds, true);
+          onRefreshLibrary(created.id);
+          onStatus(
+            `Created "Low-Bitrate Replace" playlist (${trackIds.length} tracks) in session. Click Save changes to m.db to commit.`
+          );
+        }}
+        onTagLowBitrateComment={async (trackIds) => {
+          if (!lib || trackIds.length === 0) return;
+          const ok = await onConfirm(
+            'Tag Low-Bitrate Tracks in Session?',
+            `Append "[LOW-BITRATE]" to the Engine DJ Comment field on ${trackIds.length} track(s) in your Dexicon session?\n\nLocal audio files on disk are NEVER modified; m.db is only updated when you click Save changes to m.db.`,
+            { confirmLabel: `Tag ${trackIds.length} Track(s)` }
+          );
+          if (!ok) return;
+          const patches = new Map<number, { comment: string }>();
+          const byId = new Map(rows.map((r) => [r.id, r]));
+          for (const id of trackIds) {
+            const t = byId.get(id);
+            const cur = (t?.comment || '').trim();
+            if (cur.includes('[LOW-BITRATE]')) continue;
+            patches.set(id, {
+              comment: cur ? `${cur} [LOW-BITRATE]` : '[LOW-BITRATE]',
+            });
+          }
+          if (patches.size === 0) {
+            onStatus('All flagged tracks already contain [LOW-BITRATE] in Comment.');
+            return;
+          }
+          const res = lib.updateTracksMetadata(patches);
+          onRefreshLibrary(currentList);
+          onStatus(
+            `Tagged ${res.updated} low-bitrate track(s) with [LOW-BITRATE] in session.`
+          );
+        }}
+      />
+
+      {/* Gig History, Most-Played & Unplayed Gems Modal */}
+      <GigHistoryModal
+        open={showGigHistory}
+        onClose={() => setShowGigHistory(false)}
+        lib={lib}
+        tracks={rows}
+        onCreateUnplayedGemsPlaylist={(trackIds) => {
+          if (!lib || trackIds.length === 0) return;
+          const created = lib.createPlaylist('Unplayed Gems', null);
+          lib.addTracksToPlaylist(created.id, trackIds, true);
+          onRefreshLibrary(created.id);
+          onStatus(
+            `Created "Unplayed Gems" playlist (${trackIds.length} tracks) in session. Click Save changes to m.db to commit.`
+          );
+        }}
+      />
+
+      {/* Cue-Point Normalizer, Colour Palette Remapper & Auto Outro Safety Loop */}
+      <CueNormalizerModal
+        open={showCueNormalizer}
+        onClose={() => setShowCueNormalizer(false)}
+        lib={lib}
+        tracks={selectedTrackList.length > 0 ? selectedTrackList : displayedTracks}
+        scopeLabel={
+          selectedTrackList.length > 0
+            ? `${selectedTrackList.length} Selected Tracks`
+            : activePlaylist?.title || 'Visible Tracks'
+        }
+        onConfirm={onConfirm}
+        onApplied={(summary) => {
+          onRefreshLibrary(currentList);
+          onStatus(summary);
+        }}
+      />
+
+      {/* Pre-Gig Crate Preflight Checklist */}
+      <GigPreflightModal
+        open={showGigPreflight}
+        onClose={() => setShowGigPreflight(false)}
+        lib={lib}
+        tracks={selectedTrackList.length > 0 ? selectedTrackList : displayedTracks}
+        crateName={
+          selectedTrackList.length > 0
+            ? `Selection (${selectedTrackList.length} tracks)`
+            : activePlaylist?.title || 'Visible Tracks'
+        }
+        onSelectTrackIds={(ids, label) => {
+          setSelectedIds(new Set(ids));
+          onStatus(`Selected ${ids.length} track(s) flagged by "${label}".`);
+        }}
+        onOpenTool={(tool) => {
+          if (tool === 'audio_quality') setShowAudioQuality(true);
+          else if (tool === 'setlist_flow') setShowSetlistFlow(true);
+          else if (tool === 'duplicates') setDupScannerTab('files');
+          else if (tool === 'relocator') setShowPathRelocator(true);
+        }}
+      />
+
+      {/* Loudness (LUFS) & True-Peak Clipping Audit */}
+      <LoudnessAuditModal
+        open={showLoudnessAudit}
+        onClose={() => setShowLoudnessAudit(false)}
+        lib={lib}
+        tracks={selectedTrackList.length > 0 ? selectedTrackList : displayedTracks}
+        scopeLabel={
+          selectedTrackList.length > 0
+            ? `${selectedTrackList.length} Selected Tracks`
+            : activePlaylist?.title || 'Visible Tracks'
+        }
+        resolveAudioForTrack={
+          audioSources?.resolveAudioForTrack
+            ? async (t) => {
+                const res = await audioSources.resolveAudioForTrack!(t);
+                if (!res) return null;
+                return {
+                  blob: res.blob,
+                  url: res.url || '',
+                  buffer: res.buffer,
+                };
+              }
+            : undefined
+        }
+        onCreateLevelCheckPlaylist={(trackIds) => {
+          if (!lib || trackIds.length === 0) return;
+          const created = lib.createPlaylist('Level Check (LUFS)', null);
+          lib.addTracksToPlaylist(created.id, trackIds, true);
+          onRefreshLibrary(created.id);
+          onStatus(
+            `Created "Level Check (LUFS)" playlist (${trackIds.length} tracks) in session.`
+          );
+        }}
+        onTagLoudnessComment={async (entries) => {
+          if (!lib || entries.length === 0) return;
+          const ok = await onConfirm(
+            'Tag LUFS Loudness & Trim in Session?',
+            `Append loudness & recommended trim gain tags to the Engine DJ Comment field on ${entries.length} track(s) in your Dexicon session?\n\nLocal audio files are never touched; m.db is only updated when you click Save changes to m.db.`,
+            { confirmLabel: `Tag ${entries.length} Track(s)` }
+          );
+          if (!ok) return;
+          const patches = new Map<number, { comment: string }>();
+          const byId = new Map(rows.map((r) => [r.id, r]));
+          for (const e of entries) {
+            const t = byId.get(e.trackId);
+            const cur = (t?.comment || '').replace(/\s*\[[-+]?\d+(?:\.\d+)?\s*LUFS[^\]]*\]/g, '').trim();
+            patches.set(e.trackId, {
+              comment: cur ? `${cur} ${e.tag}` : e.tag,
+            });
+          }
+          const res = lib.updateTracksMetadata(patches);
+          onRefreshLibrary(currentList);
+          onStatus(`Tagged ${res.updated} track(s) with LUFS loudness & trim gain in session.`);
+        }}
+      />
+
+      {/* Visual Multi-Rule Smart Crate Builder */}
+      <SmartCrateBuilderModal
+        open={showSmartCrateBuilder}
+        onClose={() => setShowSmartCrateBuilder(false)}
+        lib={lib}
+        tracks={rows}
+        smartlists={smartlists}
+        onSaveSmartlist={(def) => {
+          onSaveSmartlist(def);
+          onStatus(`Saved Smart Crate "${def.name}".`);
+        }}
+        onDeleteSmartlist={(id) => {
+          onDeleteSmartlist(id);
+          onStatus('Deleted Smart Crate.');
+        }}
+        onSyncAllToPlaylists={(defs) => {
+          if (!lib || defs.length === 0) return;
+          lib.backup('sync-smart-crates');
+          const existing = lib.playlists();
+          let folderId =
+            existing.find(
+              (p) => p.parent === null && p.title.trim().toLowerCase() === 'smart crates'
+            )?.id ?? null;
+          if (folderId === null) {
+            folderId = lib.createPlaylist('Smart Crates', null).id;
+          }
+          let syncedCount = 0;
+          let totalAdded = 0;
+          for (const def of defs) {
+            const matched = evaluateSmartlist(lib, rows, def);
+            if (matched.length === 0) continue;
+            const child = lib
+              .playlists()
+              .find(
+                (p) =>
+                  p.parent === folderId &&
+                  p.title.trim().toLowerCase() === def.name.trim().toLowerCase()
+              );
+            const plId = child
+              ? child.id
+              : lib.createPlaylist(def.name.trim(), folderId).id;
+            const { added } = lib.addTracksToPlaylist(
+              plId,
+              matched.map((t) => t.id),
+              true
+            );
+            syncedCount += 1;
+            totalAdded += added;
+          }
+          onRefreshLibrary(folderId);
+          onStatus(
+            `Synced ${syncedCount} Smart Crate(s) under "Smart Crates" folder in session (${totalAdded} track links added). Click Save changes to m.db to commit.`
+          );
+        }}
+      />
     </div>
   );
 };

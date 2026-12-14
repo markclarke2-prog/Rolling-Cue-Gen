@@ -4,18 +4,22 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Circle,
   Disc3,
+  Download,
+  FileText,
   Link2,
   Lock,
   Pause,
   Play,
+  Repeat,
+  RotateCcw,
   SlidersHorizontal,
   Square,
   X,
 } from 'lucide-react';
 import { argbHex } from '../core/autocue';
 import {
-  DeckBeatModel,
   PlaybackRatePlan,
   buildDeckBeatModel,
   computePhaseAlignedTime,
@@ -73,6 +77,85 @@ const EMPTY_RUNTIME: DeckRuntime = {
   error: '',
 };
 
+interface DeckEqState {
+  lowDb: number;
+  midDb: number;
+  highDb: number;
+  killLow: boolean;
+  killMid: boolean;
+  killHigh: boolean;
+  filter: number; // -100 (LP) .. 0 (OFF) .. +100 (HP)
+}
+
+const DEFAULT_EQ: DeckEqState = {
+  lowDb: 0,
+  midDb: 0,
+  highDb: 0,
+  killLow: false,
+  killMid: false,
+  killHigh: false,
+  filter: 0,
+};
+
+interface DeckAudioDsp {
+  source: MediaElementAudioSourceNode;
+  low: BiquadFilterNode;
+  mid: BiquadFilterNode;
+  high: BiquadFilterNode;
+  sweep: BiquadFilterNode;
+  xfade: GainNode;
+}
+
+interface DeckLoopState {
+  active: boolean;
+  bars: number;
+  startSec: number;
+  endSec: number;
+}
+
+const EMPTY_LOOP: DeckLoopState = {
+  active: false,
+  bars: 8,
+  startSec: 0,
+  endSec: 0,
+};
+
+interface MixTrackLogEntry {
+  elapsedMs: number;
+  deck: 'A' | 'B';
+  title: string;
+  artist: string;
+  bpm: number;
+  key: string;
+}
+
+function applyEqToDsp(dsp: DeckAudioDsp | null, eq: DeckEqState) {
+  if (!dsp) return;
+  dsp.low.gain.value = eq.killLow ? -42 : eq.lowDb;
+  dsp.mid.gain.value = eq.killMid ? -42 : eq.midDb;
+  dsp.high.gain.value = eq.killHigh ? -42 : eq.highDb;
+
+  if (Math.abs(eq.filter) < 3) {
+    dsp.sweep.type = 'allpass';
+    dsp.sweep.frequency.value = 1000;
+    dsp.sweep.Q.value = 0.7;
+  } else if (eq.filter < 0) {
+    // Low-pass sweep: -3 -> 16000 Hz, -100 -> 150 Hz (logarithmic)
+    const norm = Math.min(1, Math.max(0, -eq.filter / 100));
+    const freq = 16000 * Math.pow(150 / 16000, norm);
+    dsp.sweep.type = 'lowpass';
+    dsp.sweep.frequency.value = freq;
+    dsp.sweep.Q.value = 2.8;
+  } else {
+    // High-pass sweep: +3 -> 45 Hz, +100 -> 7200 Hz (logarithmic)
+    const norm = Math.min(1, Math.max(0, eq.filter / 100));
+    const freq = 45 * Math.pow(7200 / 45, norm);
+    dsp.sweep.type = 'highpass';
+    dsp.sweep.frequency.value = freq;
+    dsp.sweep.Q.value = 2.8;
+  }
+}
+
 function applyPitchLock(el: HTMLAudioElement, enabled: boolean) {
   const anyEl = el as HTMLAudioElement & {
     mozPreservesPitch?: boolean;
@@ -97,9 +180,32 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
 }) => {
   const audioARef = useRef<HTMLAudioElement | null>(null);
   const audioBRef = useRef<HTMLAudioElement | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const dspARef = useRef<DeckAudioDsp | null>(null);
+  const dspBRef = useRef<DeckAudioDsp | null>(null);
+  const masterGainRef = useRef<GainNode | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const mediaDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recChunksRef = useRef<Blob[]>([]);
+  const recStartMsRef = useRef<number>(0);
+  const recLoggedTracksRef = useRef<Set<string>>(new Set());
+
   const [crossfader, setCrossfader] = useState<number>(50);
   const [deckA, setDeckA] = useState<DeckRuntime>(EMPTY_RUNTIME);
   const [deckB, setDeckB] = useState<DeckRuntime>(EMPTY_RUNTIME);
+  const [eqA, setEqA] = useState<DeckEqState>(DEFAULT_EQ);
+  const [eqB, setEqB] = useState<DeckEqState>(DEFAULT_EQ);
+  const [loopA, setLoopA] = useState<DeckLoopState>(EMPTY_LOOP);
+  const [loopB, setLoopB] = useState<DeckLoopState>(EMPTY_LOOP);
+  const loopARef = useRef<DeckLoopState>(EMPTY_LOOP);
+  const loopBRef = useRef<DeckLoopState>(EMPTY_LOOP);
+  const [showEqMixer, setShowEqMixer] = useState<boolean>(true);
+  const [isRecording, setIsRecording] = useState<boolean>(false);
+  const [recElapsedMs, setRecElapsedMs] = useState<number>(0);
+  const [recAudioUrl, setRecAudioUrl] = useState<string | null>(null);
+  const [recTrackLog, setRecTrackLog] = useState<MixTrackLogEntry[]>([]);
+  const [vuLevel, setVuLevel] = useState<number>(0);
 
   // Auto-Beatmatch mixer controls
   const [autoBeatmatch, setAutoBeatmatch] = useState<boolean>(true);
@@ -107,6 +213,225 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
   const [dragOverSlot, setDragOverSlot] = useState<'A' | 'B' | null>(null);
   const [activeCueDeck, setActiveCueDeck] = useState<'A' | 'B'>('A');
   const [lastCueHit, setLastCueHit] = useState<{ slot: 'A' | 'B'; idx: number } | null>(null);
+
+  useEffect(() => {
+    loopARef.current = loopA;
+  }, [loopA]);
+
+  useEffect(() => {
+    loopBRef.current = loopB;
+  }, [loopB]);
+
+  const applyCrossfaderGains = useCallback((xfadeVal: number) => {
+    const x = Math.min(1, Math.max(0, xfadeVal / 100));
+    const gainA = Math.cos(x * Math.PI * 0.5);
+    const gainB = Math.sin(x * Math.PI * 0.5);
+    if (dspARef.current && dspBRef.current) {
+      dspARef.current.xfade.gain.value = gainA;
+      dspBRef.current.xfade.gain.value = gainB;
+      if (audioARef.current) audioARef.current.volume = 1;
+      if (audioBRef.current) audioBRef.current.volume = 1;
+    } else {
+      if (audioARef.current) audioARef.current.volume = gainA;
+      if (audioBRef.current) audioBRef.current.volume = gainB;
+    }
+  }, []);
+
+  const ensureEqGraph = useCallback(() => {
+    const elA = audioARef.current;
+    const elB = audioBRef.current;
+    if (!elA || !elB) return;
+    try {
+      if (!audioCtxRef.current) {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (!AudioCtx) return;
+        audioCtxRef.current = new AudioCtx();
+      }
+      const ctx = audioCtxRef.current;
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+      if (!masterGainRef.current) {
+        const master = ctx.createGain();
+        master.gain.value = 1;
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.72;
+        master.connect(analyser);
+        analyser.connect(ctx.destination);
+        if (typeof ctx.createMediaStreamDestination === 'function') {
+          const dest = ctx.createMediaStreamDestination();
+          master.connect(dest);
+          mediaDestRef.current = dest;
+        }
+        masterGainRef.current = master;
+        analyserRef.current = analyser;
+      }
+      const masterNode = masterGainRef.current;
+      const buildChain = (el: HTMLAudioElement): DeckAudioDsp => {
+        const source = ctx.createMediaElementSource(el);
+        const low = ctx.createBiquadFilter();
+        low.type = 'lowshelf';
+        low.frequency.value = 250;
+        const mid = ctx.createBiquadFilter();
+        mid.type = 'peaking';
+        mid.frequency.value = 1100;
+        mid.Q.value = 0.9;
+        const high = ctx.createBiquadFilter();
+        high.type = 'highshelf';
+        high.frequency.value = 4200;
+        const sweep = ctx.createBiquadFilter();
+        sweep.type = 'allpass';
+        const xfade = ctx.createGain();
+        xfade.gain.value = 1;
+        source.connect(low);
+        low.connect(mid);
+        mid.connect(high);
+        high.connect(sweep);
+        sweep.connect(xfade);
+        xfade.connect(masterNode);
+        return { source, low, mid, high, sweep, xfade };
+      };
+      if (!dspARef.current) {
+        dspARef.current = buildChain(elA);
+        applyEqToDsp(dspARef.current, eqA);
+      }
+      if (!dspBRef.current) {
+        dspBRef.current = buildChain(elB);
+        applyEqToDsp(dspBRef.current, eqB);
+      }
+      applyCrossfaderGains(crossfader);
+    } catch {
+      // Fallback gracefully to direct HTMLAudioElement output if Web Audio cannot attach
+    }
+  }, [eqA, eqB, crossfader, applyCrossfaderGains]);
+
+  useEffect(() => {
+    applyEqToDsp(dspARef.current, eqA);
+  }, [eqA]);
+
+  useEffect(() => {
+    applyEqToDsp(dspBRef.current, eqB);
+  }, [eqB]);
+
+  useEffect(() => {
+    return () => {
+      if (recAudioUrl) URL.revokeObjectURL(recAudioUrl);
+    };
+  }, [recAudioUrl]);
+
+  // Log audible playing tracks into timestamped mix tracklist while recording
+  useEffect(() => {
+    if (!isRecording) return;
+    const maybeLog = (slot: 'A' | 'B', rt: DeckRuntime, audible: boolean) => {
+      if (!rt.playing || !rt.track || !audible) return;
+      const keySig = `${slot}:${rt.track.id}`;
+      if (recLoggedTracksRef.current.has(keySig)) return;
+      recLoggedTracksRef.current.add(keySig);
+      setRecTrackLog((prev) => [
+        ...prev,
+        {
+          elapsedMs: Math.max(0, Date.now() - recStartMsRef.current),
+          deck: slot,
+          title: rt.track!.title || rt.track!.filename || `Track ${rt.track!.id}`,
+          artist: rt.track!.artist || 'Unknown Artist',
+          bpm: Number(rt.track!.bpmAnalyzed || 0),
+          key: keyName(rt.track!.key),
+        },
+      ]);
+    };
+    maybeLog('A', deckA, crossfader < 95);
+    maybeLog('B', deckB, crossfader > 5);
+  }, [isRecording, deckA, deckB, crossfader]);
+
+  const toggleMixRecording = useCallback(() => {
+    if (isRecording) {
+      try {
+        mediaRecorderRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      setIsRecording(false);
+      onStatus('Stopped Dual Deck mix recording — ready to download audio & tracklist.');
+      return;
+    }
+
+    ensureEqGraph();
+    const dest = mediaDestRef.current;
+    if (!dest || typeof MediaRecorder === 'undefined') {
+      onStatus('Mix Recorder requires Web Audio MediaRecorder support in this browser.');
+      return;
+    }
+
+    if (recAudioUrl) {
+      URL.revokeObjectURL(recAudioUrl);
+      setRecAudioUrl(null);
+    }
+
+    recChunksRef.current = [];
+    recLoggedTracksRef.current = new Set();
+    setRecTrackLog([]);
+    recStartMsRef.current = Date.now();
+    setRecElapsedMs(0);
+
+    try {
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/webm')
+          ? 'audio/webm'
+          : '';
+      const recorder = mimeType
+        ? new MediaRecorder(dest.stream, { mimeType, audioBitsPerSecond: 192000 })
+        : new MediaRecorder(dest.stream);
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) recChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = () => {
+        const blob = new Blob(recChunksRef.current, {
+          type: mimeType || 'audio/webm',
+        });
+        if (blob.size > 0) {
+          setRecAudioUrl(URL.createObjectURL(blob));
+        }
+      };
+      recorder.start(500);
+      mediaRecorderRef.current = recorder;
+      setIsRecording(true);
+      onStatus('Recording Dual Deck master mix (including EQ kills, filters & crossfader)...');
+    } catch (err) {
+      onStatus(
+        `Could not start mix recorder: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }, [isRecording, ensureEqGraph, recAudioUrl, onStatus]);
+
+  const downloadMixTracklist = useCallback(() => {
+    const lines = [
+      `Rollin Cue Generator — Dual Deck Practice Mix Tracklist`,
+      `Recorded: ${new Date().toLocaleString()}`,
+      '------------------------------------------------------------',
+      ...recTrackLog.map((entry, idx) => {
+        const ts = fmtTime(entry.elapsedMs);
+        const meta: string[] = [];
+        if (entry.bpm > 0) meta.push(`${entry.bpm.toFixed(1)} BPM`);
+        if (entry.key) meta.push(entry.key);
+        const extra = meta.length ? ` [${meta.join(' | ')}]` : '';
+        return `${String(idx + 1).padStart(2, '0')}. [${ts}] (Deck ${entry.deck}) ${entry.artist} - ${entry.title}${extra}`;
+      }),
+      '',
+    ];
+    const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `rollin-mix-tracklist-${new Date().toISOString().slice(0, 10)}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }, [recTrackLog]);
 
   const handleDropOnDeck = (e: React.DragEvent, slot: 'A' | 'B') => {
     setDragOverSlot(null);
@@ -216,19 +541,31 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
     const cleanA = bind(elA, setDeckA);
     const cleanB = bind(elB, setDeckB);
     return () => {
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
       cleanA();
       cleanB();
+      dspARef.current = null;
+      dspBRef.current = null;
+      masterGainRef.current = null;
+      analyserRef.current = null;
+      mediaDestRef.current = null;
+      if (audioCtxRef.current) {
+        void audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
+      }
     };
   }, []);
 
   // Apply equal-power crossfader gains whenever slider changes
   useEffect(() => {
-    const x = Math.min(1, Math.max(0, crossfader / 100));
-    const gainA = Math.cos(x * Math.PI * 0.5);
-    const gainB = Math.sin(x * Math.PI * 0.5);
-    if (audioARef.current) audioARef.current.volume = gainA;
-    if (audioBRef.current) audioBRef.current.volume = gainB;
-  }, [crossfader]);
+    applyCrossfaderGains(crossfader);
+  }, [crossfader, applyCrossfaderGains]);
 
   // Apply keyLock & target playbackRate whenever sync settings change
   useEffect(() => {
@@ -254,12 +591,40 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
     }
   }, [autoBeatmatch, keyLock, masterSlot, ratePlan.targetRate, beatModelA, beatModelB]);
 
-  // Real-time Beat LED + Auto-Beatmatch Phase Drift Monitor
+  // Real-time Beat LED + Auto-Beatmatch Phase Drift Monitor + Seamless Auto-Loops + Master VU
   useEffect(() => {
+    const vuBuf = new Uint8Array(128);
     const timer = window.setInterval(() => {
       const elA = audioARef.current;
       const elB = audioBRef.current;
       if (!elA || !elB) return;
+
+      // Seamless Auto-Loop wrap check on both decks
+      const lpA = loopARef.current;
+      if (lpA.active && !elA.paused && lpA.endSec > lpA.startSec + 0.1 && elA.currentTime >= lpA.endSec - 0.025) {
+        elA.currentTime = lpA.startSec;
+      }
+      const lpB = loopBRef.current;
+      if (lpB.active && !elB.paused && lpB.endSec > lpB.startSec + 0.1 && elB.currentTime >= lpB.endSec - 0.025) {
+        elB.currentTime = lpB.startSec;
+      }
+
+      // Live Master VU meter & Recording timer
+      if (analyserRef.current && (!elA.paused || !elB.paused)) {
+        analyserRef.current.getByteTimeDomainData(vuBuf);
+        let peak = 0;
+        for (let i = 0; i < vuBuf.length; i++) {
+          const d = Math.abs(vuBuf[i] - 128) / 128;
+          if (d > peak) peak = d;
+        }
+        setVuLevel(Math.min(100, Math.round(peak * 135)));
+      } else {
+        setVuLevel((v) => (v > 2 ? Math.round(v * 0.5) : 0));
+      }
+
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+        setRecElapsedMs(Math.max(0, Date.now() - recStartMsRef.current));
+      }
 
       const secA = elA.currentTime || 0;
       const secB = elB.currentTime || 0;
@@ -288,7 +653,6 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
       );
       const locked = Math.abs(deltaMs) <= 18;
 
-      // Gentle pitch-bend drift hold while both decks play in Auto Beatmatch
       if (autoBeatmatch && !masterEl.paused && !followerEl.paused) {
         if (Math.abs(deltaMs) > 20 && Math.abs(deltaMs) <= 180) {
           const trim = deltaMs > 0 ? 0.018 : -0.018;
@@ -306,10 +670,92 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
         deltaMs,
         locked,
       });
-    }, 90);
+    }, 45);
 
     return () => window.clearInterval(timer);
   }, [autoBeatmatch, beatModelA, beatModelB, masterSlot, ratePlan]);
+
+  // Clear deck loop when track changes
+  useEffect(() => {
+    setLoopA(EMPTY_LOOP);
+  }, [deckATrack?.id]);
+
+  useEffect(() => {
+    setLoopB(EMPTY_LOOP);
+  }, [deckBTrack?.id]);
+
+  const beatJumpDeck = useCallback(
+    (slot: 'A' | 'B', deltaBars: number) => {
+      const el = slot === 'A' ? audioARef.current : audioBRef.current;
+      const rt = slot === 'A' ? deckA : deckB;
+      const bm = slot === 'A' ? beatModelA : beatModelB;
+      const setter = slot === 'A' ? setDeckA : setDeckB;
+      const setLoop = slot === 'A' ? setLoopA : setLoopB;
+      if (!el || !rt.track) return;
+      const bpm = bm?.bpm || rt.track.bpmAnalyzed || 128;
+      const barSec = (60 / Math.max(40, bpm)) * 4;
+      const deltaSec = deltaBars * barSec;
+      const maxSec = el.duration && !Number.isNaN(el.duration) ? el.duration : rt.lenMs / 1000;
+      const nextSec = Math.max(0, Math.min(Math.max(0, maxSec - 0.1), el.currentTime + deltaSec));
+      el.currentTime = nextSec;
+      setter((p) => ({ ...p, posMs: nextSec * 1000 }));
+      setLoop((lp) =>
+        lp.active
+          ? {
+              ...lp,
+              startSec: Math.max(0, lp.startSec + deltaSec),
+              endSec: Math.max(0.25, lp.endSec + deltaSec),
+            }
+          : lp
+      );
+      onStatus(
+        `Deck ${slot} Beat-Jump ${deltaBars > 0 ? `+${deltaBars}` : deltaBars} bars → ${fmtTime(nextSec * 1000)}`
+      );
+    },
+    [deckA, deckB, beatModelA, beatModelB, onStatus]
+  );
+
+  const toggleAutoLoopDeck = useCallback(
+    (slot: 'A' | 'B', bars: number) => {
+      const el = slot === 'A' ? audioARef.current : audioBRef.current;
+      const rt = slot === 'A' ? deckA : deckB;
+      const bm = slot === 'A' ? beatModelA : beatModelB;
+      const curLoop = slot === 'A' ? loopA : loopB;
+      const setLoop = slot === 'A' ? setLoopA : setLoopB;
+      if (!el || !rt.track) return;
+
+      if (curLoop.active && curLoop.bars === bars) {
+        setLoop(EMPTY_LOOP);
+        onStatus(`Deck ${slot} Loop OFF.`);
+        return;
+      }
+
+      const bpm = bm?.bpm || rt.track.bpmAnalyzed || 128;
+      const barSec = (60 / Math.max(40, bpm)) * 4;
+      const startSec = Math.max(0, el.currentTime || 0);
+      const endSec = startSec + bars * barSec;
+      setLoop({ active: true, bars, startSec, endSec });
+      onStatus(`Deck ${slot} Auto-Loop ${bars} bars active (${fmtTime(startSec * 1000)} – ${fmtTime(endSec * 1000)}).`);
+    },
+    [deckA, deckB, beatModelA, beatModelB, loopA, loopB, onStatus]
+  );
+
+  const scaleLoopDeck = useCallback(
+    (slot: 'A' | 'B', factor: 0.5 | 2) => {
+      const curLoop = slot === 'A' ? loopA : loopB;
+      const setLoop = slot === 'A' ? setLoopA : setLoopB;
+      if (!curLoop.active) return;
+      const nextBars = Math.max(0.25, Math.min(32, curLoop.bars * factor));
+      const len = (curLoop.endSec - curLoop.startSec) * (nextBars / curLoop.bars);
+      setLoop({
+        ...curLoop,
+        bars: nextBars,
+        endSec: curLoop.startSec + Math.max(0.15, len),
+      });
+      onStatus(`Deck ${slot} Loop resized to ${nextBars} bars.`);
+    },
+    [loopA, loopB, onStatus]
+  );
 
   const loadTrackIntoAudio = useCallback(
     async (
@@ -384,6 +830,7 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
 
       if (autoPlay) {
         try {
+          ensureEqGraph();
           await el.play();
           setter((prev) => ({
             ...prev,
@@ -399,7 +846,16 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
         }
       }
     },
-    [resolveAudioForTrack, keyLock, autoBeatmatch, masterSlot, beatModelA, beatModelB, ratePlan.targetRate]
+    [
+      resolveAudioForTrack,
+      keyLock,
+      autoBeatmatch,
+      masterSlot,
+      beatModelA,
+      beatModelB,
+      ratePlan.targetRate,
+      ensureEqGraph,
+    ]
   );
 
   // Sync external deck assignments
@@ -500,6 +956,7 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
     }
 
     try {
+      ensureEqGraph();
       await el.play();
       setter((p) => ({ ...p, playing: true, error: '' }));
     } catch (e) {
@@ -600,7 +1057,6 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
       const primary = ctx.activeCueDeck;
       const primaryCues = primary === 'A' ? ctx.cuesA : ctx.cuesB;
       const fallback: 'A' | 'B' = primary === 'A' ? 'B' : 'A';
-      const fallbackCues = fallback === 'A' ? ctx.cuesA : ctx.cuesB;
       const targetSlot = primaryCues.length > 0 ? primary : fallback;
       const targetCues = targetSlot === 'A' ? ctx.cuesA : ctx.cuesB;
       if (targetCues.length === 0 || padIdx >= targetCues.length) return;
@@ -916,6 +1372,191 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
             })
           )}
         </div>
+
+        {/* Auto-Loop & Beat-Jump Performance Strip */}
+        {(() => {
+          const lp = isA ? loopA : loopB;
+          const setLp = isA ? setLoopA : setLoopB;
+          return (
+            <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] font-mono-num">
+              <div className="flex items-center gap-1">
+                <span className="text-[#64748b] dark:text-slate-400 flex items-center gap-0.5 mr-0.5">
+                  <Repeat size={10} />
+                  LOOP
+                </span>
+                {[4, 8, 16].map((bars) => {
+                  const active = lp.active && lp.bars === bars;
+                  return (
+                    <button
+                      key={bars}
+                      type="button"
+                      disabled={!rt.track}
+                      onClick={() => toggleAutoLoopDeck(slot, bars)}
+                      {...infoTip(
+                        `Deck ${slot} ${bars}-Bar Auto-Loop`,
+                        `Starts or exits a seamless ${bars}-bar rehearsal loop at the current playhead using this deck's BPM.`
+                      )}
+                      className={`px-1.5 py-0.5 rounded border cursor-pointer disabled:opacity-40 transition-colors ${
+                        active
+                          ? 'bg-[#d97706] border-[#b45309] text-white font-bold'
+                          : 'bg-[#ffffff] dark:bg-slate-800 border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-200 hover:bg-[#fef3c7] dark:hover:bg-amber-950/50'
+                      }`}
+                    >
+                      {bars}b
+                    </button>
+                  );
+                })}
+                {lp.active && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => scaleLoopDeck(slot, 0.5)}
+                      className="px-1 py-0.5 rounded border border-[#cbd5e1] dark:border-slate-600 bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 cursor-pointer"
+                      title="Halve loop length"
+                    >
+                      ÷2
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => scaleLoopDeck(slot, 2)}
+                      className="px-1 py-0.5 rounded border border-[#cbd5e1] dark:border-slate-600 bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 cursor-pointer"
+                      title="Double loop length"
+                    >
+                      ×2
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLp(EMPTY_LOOP)}
+                      className="px-1.5 py-0.5 rounded bg-rose-600 text-white font-semibold cursor-pointer"
+                      title="Exit active loop"
+                    >
+                      OFF
+                    </button>
+                  </>
+                )}
+              </div>
+
+              <div className="flex items-center gap-0.5">
+                <span className="text-[#64748b] dark:text-slate-400 mr-0.5">JUMP</span>
+                {([-8, -4, 4, 8] as const).map((delta) => (
+                  <button
+                    key={delta}
+                    type="button"
+                    disabled={!rt.track}
+                    onClick={() => beatJumpDeck(slot, delta)}
+                    {...infoTip(
+                      `Beat-Jump ${delta > 0 ? `+${delta}` : delta} Bars`,
+                      `Jumps Deck ${slot} ${Math.abs(delta)} musical bars ${delta > 0 ? 'forward' : 'backward'} in tempo.`
+                    )}
+                    className="px-1 py-0.5 rounded border border-[#cbd5e1] dark:border-slate-600 bg-[#ffffff] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/50 text-[#141b26] dark:text-slate-200 disabled:opacity-40 cursor-pointer"
+                  >
+                    {delta > 0 ? `+${delta}` : delta}
+                  </button>
+                ))}
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* 3-Band Isolator EQ + Kill Switches + Resonant Filter Sweep */}
+        {showEqMixer && (() => {
+          const eq = isA ? eqA : eqB;
+          const setEq = isA ? setEqA : setEqB;
+          const isDirty =
+            eq.lowDb !== 0 ||
+            eq.midDb !== 0 ||
+            eq.highDb !== 0 ||
+            eq.killLow ||
+            eq.killMid ||
+            eq.killHigh ||
+            eq.filter !== 0;
+          return (
+            <div className="pt-1 border-t border-[#e2e8f0] dark:border-slate-800 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px]">
+              {(
+                [
+                  ['LO', 'lowDb', 'killLow'],
+                  ['MID', 'midDb', 'killMid'],
+                  ['HI', 'highDb', 'killHigh'],
+                ] as const
+              ).map(([lbl, dbKey, killKey]) => {
+                const killed = eq[killKey];
+                return (
+                  <div key={lbl} className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setEq((prev) => ({ ...prev, [killKey]: !prev[killKey] }))}
+                      {...infoTip(
+                        `Deck ${slot} ${lbl} Kill`,
+                        `Instantly cuts the ${lbl} frequency band (-42 dB isolator kill) for live bass-swap / vocal auditioning.`
+                      )}
+                      className={`px-1 py-0.5 rounded border font-mono-num font-bold cursor-pointer transition-colors ${
+                        killed
+                          ? 'bg-[#dc2626] border-[#b91c1c] text-white'
+                          : 'bg-[#ffffff] dark:bg-slate-800 border-[#cbd5e1] dark:border-slate-600 text-[#4b586e] dark:text-slate-300 hover:bg-[#fee2e2] dark:hover:bg-red-950/60'
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                    <input
+                      type="range"
+                      min={-18}
+                      max={6}
+                      step={1}
+                      value={eq[dbKey]}
+                      onDoubleClick={() => setEq((prev) => ({ ...prev, [dbKey]: 0 }))}
+                      onChange={(e) =>
+                        setEq((prev) => ({ ...prev, [dbKey]: Number(e.target.value) }))
+                      }
+                      aria-label={`Deck ${slot} ${lbl} EQ`}
+                      className="rcg-slider w-12"
+                    />
+                  </div>
+                );
+              })}
+
+              <div className="flex items-center gap-1 ml-auto">
+                <span
+                  {...infoTip(
+                    `Deck ${slot} Resonant Filter`,
+                    'Sweep left for Low-Pass (muffle highs), right for High-Pass (cut bass), double-click to center.'
+                  )}
+                  className={`font-mono-num font-semibold ${
+                    eq.filter < -3
+                      ? 'text-[#0891b2] dark:text-cyan-400'
+                      : eq.filter > 3
+                      ? 'text-[#d97706] dark:text-amber-400'
+                      : 'text-[#64748b] dark:text-slate-400'
+                  }`}
+                >
+                  {eq.filter < -3 ? 'LPF' : eq.filter > 3 ? 'HPF' : 'FLT'}
+                </span>
+                <input
+                  type="range"
+                  min={-100}
+                  max={100}
+                  step={2}
+                  value={eq.filter}
+                  onDoubleClick={() => setEq((prev) => ({ ...prev, filter: 0 }))}
+                  onChange={(e) =>
+                    setEq((prev) => ({ ...prev, filter: Number(e.target.value) }))
+                  }
+                  aria-label={`Deck ${slot} Filter sweep`}
+                  className="rcg-slider w-16"
+                />
+                {isDirty && (
+                  <button
+                    type="button"
+                    onClick={() => setEq(DEFAULT_EQ)}
+                    title={`Reset Deck ${slot} EQ & Filter`}
+                    className="p-0.5 rounded text-[#4b586e] dark:text-slate-400 hover:text-[#0891b2] cursor-pointer"
+                  >
+                    <RotateCcw size={10} />
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })()}
       </div>
     );
   };
@@ -1020,6 +1661,22 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
           ) : null}
           <button
             type="button"
+            onClick={() => setShowEqMixer((v) => !v)}
+            {...infoTip(
+              '3-Band EQ & Filter Strip',
+              'Shows or hides per-deck Low/Mid/High EQ controls, kill switches, and resonant LP/HP filter sweeps.'
+            )}
+            className={`px-2 py-0.5 rounded border text-[11px] font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+              showEqMixer
+                ? 'bg-[#e0f2fe] dark:bg-cyan-950/70 border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-200'
+                : 'bg-[#f8fafc] dark:bg-slate-800 border-[#cbd5e1] dark:border-slate-600 text-[#4b586e] dark:text-slate-300 hover:bg-[#eef2f7] dark:hover:bg-slate-700'
+            }`}
+          >
+            <SlidersHorizontal size={10} />
+            EQ / Filter: {showEqMixer ? 'ON' : 'OFF'}
+          </button>
+          <button
+            type="button"
             onClick={() => setActiveCueDeck((d) => (d === 'A' ? 'B' : 'A'))}
             {...infoTip(
               'Keyboard Cue Pad Target',
@@ -1033,8 +1690,44 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
           >
             Keys 1–8 → Deck {activeCueDeck}
           </button>
-          {!collapsed && (
-            <span className="text-[#4b586e] dark:text-slate-400 hidden lg:inline">
+          <button
+            type="button"
+            onClick={toggleMixRecording}
+            {...infoTip(
+              isRecording ? 'Stop Mix Recording' : 'Record Dual Deck Mix',
+              'Records your live Dual Deck A/B master blend (EQ kills, filters, crossfader, loops, cues) plus an automatic timestamped tracklist.'
+            )}
+            className={`px-2 py-0.5 rounded border text-[11px] font-semibold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+              isRecording
+                ? 'bg-[#dc2626] border-[#b91c1c] text-white animate-pulse'
+                : 'bg-[#f8fafc] dark:bg-slate-800 border-[#cbd5e1] dark:border-slate-600 text-[#b91c1c] dark:text-rose-400 hover:bg-[#fee2e2] dark:hover:bg-rose-950/60'
+            }`}
+          >
+            <Circle size={9} className={isRecording ? 'fill-white' : 'fill-current'} />
+            {isRecording ? `REC ${fmtTime(recElapsedMs)}` : 'Record Mix'}
+          </button>
+          {recAudioUrl && !isRecording && (
+            <div className="flex items-center gap-1">
+              <a
+                href={recAudioUrl}
+                download={`rollin-practice-mix-${new Date().toISOString().slice(0, 10)}.webm`}
+                className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10.5px] font-semibold flex items-center gap-1 whitespace-nowrap"
+              >
+                <Download size={10} />
+                Mix Audio
+              </a>
+              <button
+                type="button"
+                onClick={downloadMixTracklist}
+                className="px-2 py-0.5 rounded border border-[#cbd5e1] dark:border-slate-600 bg-white dark:bg-slate-800 hover:bg-[#f1f5f9] dark:hover:bg-slate-700 text-[10.5px] font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer"
+              >
+                <FileText size={10} />
+                Tracklist ({recTrackLog.length})
+              </button>
+            </div>
+          )}
+          {!collapsed && !recAudioUrl && (
+            <span className="text-[#4b586e] dark:text-slate-400 hidden xl:inline">
               Click deck or badge to focus · Hot cues quantize in phase
             </span>
           )}
@@ -1093,6 +1786,23 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
             </button>
           </div>
 
+          {/* Master VU Meter */}
+          <div
+            className="w-full h-1.5 rounded-full bg-[#e2e8f0] dark:bg-slate-800 overflow-hidden"
+            {...infoTip('Master Output VU Meter', 'Real-time master bus level across Deck A & Deck B.')}
+          >
+            <div
+              className={`h-full transition-all duration-75 ${
+                vuLevel > 88
+                  ? 'bg-rose-500'
+                  : vuLevel > 68
+                    ? 'bg-amber-400'
+                    : 'bg-emerald-500'
+              }`}
+              style={{ width: `${vuLevel}%` }}
+            />
+          </div>
+
           <input
             type="range"
             min={0}
@@ -1146,6 +1856,35 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
             <Link2 size={11} />
             {bothLoaded && livePhase.locked ? 'Phase Locked · Re-Sync' : 'Sync Beat Phase'}
           </button>
+
+          {showEqMixer && (
+            <button
+              type="button"
+              onClick={() => {
+                // Classic DJ bass swap: if A bass is active & B killed, flip; otherwise kill A bass & restore B bass
+                if (!eqA.killLow && eqB.killLow) {
+                  setEqA((p) => ({ ...p, killLow: true }));
+                  setEqB((p) => ({ ...p, killLow: false }));
+                  onStatus('Bass Swap: Deck B bass IN, Deck A bass KILLED.');
+                } else if (eqA.killLow && !eqB.killLow) {
+                  setEqA((p) => ({ ...p, killLow: false }));
+                  setEqB((p) => ({ ...p, killLow: true }));
+                  onStatus('Bass Swap: Deck A bass IN, Deck B bass KILLED.');
+                } else {
+                  setEqA((p) => ({ ...p, killLow: true }));
+                  setEqB((p) => ({ ...p, killLow: false }));
+                  onStatus('Bass Swap: Deck B bass IN, Deck A bass KILLED.');
+                }
+              }}
+              {...infoTip(
+                'One-Click Bass Swap (A ↔ B)',
+                'Instantly swaps the Low EQ kill between Deck A and Deck B to audition clean club bass-swap drops.'
+              )}
+              className="w-full py-0.5 px-2 rounded border border-[#cbd5e1] dark:border-slate-600 bg-[#ffffff] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 text-[10.5px] font-semibold text-[#0c4a6e] dark:text-cyan-300 cursor-pointer whitespace-nowrap"
+            >
+              Swap Bass A ↔ B
+            </button>
+          )}
 
           {bridgeSummary ? (
             <div className="text-center text-[10.5px] font-mono-num leading-tight">

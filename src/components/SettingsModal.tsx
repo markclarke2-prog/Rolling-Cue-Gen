@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import * as autocue from '../core/autocue';
 import {
   AppSettings,
@@ -133,8 +133,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onUsbUpdate,
   onNotify,
 }) => {
-  const initial = loadSettings();
-  const initialMik = { ...autocue.DEFAULTS, ...(initial.mik || {}) };
+  const initial = useMemo(() => loadSettings(), []);
+  const initialMik = useMemo(() => ({ ...autocue.DEFAULTS, ...(initial.mik || {}) }), [initial]);
 
   const [dbPath, setDbPath] = useState(initial.db_path || '');
   const [rememberDb, setRememberDb] = useState(Boolean(initial.remember_db));
@@ -220,7 +220,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     Boolean(initial.respect_beatgrid_lock ?? true)
   );
   const [autoLoops, setAutoLoops] = useState<boolean>(
-    Boolean(initial.auto_loops ?? false)
+    Boolean(initial.auto_loops ?? DEFAULTS.auto_loops)
   );
   const [watchFolder, setWatchFolder] = useState<string>(initial.watch_folder || '');
 
@@ -459,6 +459,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       return;
     }
 
+    const safeInt = (val: number, lo: number, hi: number, fallback: number) => {
+      const n = Math.round(Number(val));
+      if (!Number.isFinite(n)) return fallback;
+      return Math.max(lo, Math.min(hi, n));
+    };
+
     const cfg = loadSettings();
     cfg.db_path = dbPath.trim();
     cfg.remember_db = rememberDb;
@@ -471,17 +477,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     cfg.import_exts = Array.from(importExts);
     cfg.mik = {
       ...(cfg.mik || {}),
-      max_cues: maxCues,
-      phrase_bars: mikBars,
-      start_bar: startBar,
+      max_cues: safeInt(maxCues, 1, 8, 8),
+      phrase_bars: safeInt(mikBars, 1, 64, 8),
+      start_bar: safeInt(startBar, 1, 64, 1),
       snap,
-      min_gap_bars: minGapBars,
+      min_gap_bars: safeInt(minGapBars, 1, 64, 4),
       naming,
       colour_by: colourBy as AppSettings['mik']['colour_by'],
       main_cue: mainCue,
       energy_weighted: energyWeighted,
       template: parsedTpl.template,
-      breakdown_min_bars: brkMinBars,
+      breakdown_min_bars: safeInt(brkMinBars, 2, 128, 16),
     };
     cfg.read_audio = readAudio;
     cfg.preview_before_write = previewBeforeWrite;
@@ -498,7 +504,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     cfg.cue_labels = labels.slice(0, 8);
     const isDefaultColors = cueColours.every((c, i) => c.toLowerCase() === defaultHexes[i].toLowerCase());
     cfg.cue_colours = isDefaultColors ? [] : cueColours;
-    cfg.cue_font_size = cueFontSize >= 0 && cueFontSize <= 18 ? cueFontSize : 0;
+    cfg.cue_font_size = safeInt(cueFontSize, 0, 18, 0);
     cfg.preset = preset in autocue.PRESETS ? preset : 'custom';
     cfg.theme = theme;
     cfg.waveform_theme = waveformTheme;
@@ -526,7 +532,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 backdrop-blur-[1px] p-4">
       <div className="w-full max-w-[900px] max-h-[90vh] bg-[#f4f6fa] dark:bg-[#111827] border border-[#d6deea] dark:border-slate-700 rounded-lg shadow-xl flex flex-col overflow-hidden">
-        <div className="px-5 py-3 bg-[#ffffff] dark:bg-[#161f2e] border-b border-[#e2e8f0] dark:border-slate-700 flex items-center justify-between">
+        <div className="px-5 py-3 bg-[#ffffff] dark:bg-[#161f2e] border-b border-[#e2e8f0] dark:border-slate-700 flex items-center justify-between shrink-0">
           <h2 className="text-[16px] font-semibold text-[#141b26] dark:text-slate-100">
             Rollin Cue Generator settings
           </h2>
@@ -540,14 +546,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         {/* Customise cues pinned at top */}
-        <div className="px-5 pt-3 pb-2 bg-[#ffffff] dark:bg-[#161f2e] border-b border-[#e2e8f0] dark:border-slate-700">
+        <div className="px-5 pt-3 pb-2 bg-[#ffffff] dark:bg-[#161f2e] border-b border-[#e2e8f0] dark:border-slate-700 shrink-0 max-h-[34vh] overflow-y-auto">
           <fieldset className="border border-[#d6deea] dark:border-slate-700 bg-[#f8fafc] dark:bg-[#0d1522] rounded p-3">
             <legend className="px-1.5 text-[13px] font-semibold text-[#0891b2] dark:text-cyan-400">
               Customise cues
             </legend>
             <div className="grid grid-cols-1 sm:grid-cols-[150px_1fr] gap-y-2.5 gap-x-3 items-center text-[13px]">
               <label className="text-[#141b26] dark:text-slate-200">Cue names:</label>
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2 sm:gap-3">
                 <input
                   type="text"
                   value={cuePrefix}
@@ -606,7 +612,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               <label className="text-[#141b26] dark:text-slate-200">Text size:</label>
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2 sm:gap-3">
                 <input
                   type="number"
                   min={0}
@@ -623,7 +629,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   type="button"
                   onClick={resetCustom}
                   {...infoTip('Reset Custom Cue Styling', 'Resets cue prefix, pad labels, colours, and text size to factory defaults.')}
-                  className="ml-auto px-2.5 py-1 text-[12px] rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 cursor-pointer"
+                  className="ml-auto px-2.5 py-1 text-[12px] rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 cursor-pointer whitespace-nowrap"
                 >
                   Back to the default cues
                 </button>
@@ -821,13 +827,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
 
             {/* Learn my style... & Use my style */}
-            <div className="pt-2 mt-2 border-t border-[#e2e8f0] space-y-1.5">
+            <div className="pt-2 mt-2 border-t border-[#e2e8f0] dark:border-slate-700 space-y-1.5">
               <div className="flex flex-wrap items-center gap-3">
                 <button
                   type="button"
                   onClick={handleLearnStyleClick}
                   {...infoTip('Learn My Style', 'Scans your hand-cued Engine DJ tracks (ignoring * auto-cues) to learn where you personally drop hot cues.')}
-                  className="px-3 py-1 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] border border-[#7dd3fc] text-[#0c4a6e] font-semibold cursor-pointer transition-colors"
+                  className="px-3 py-1 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] dark:bg-cyan-950/60 dark:hover:bg-cyan-900/70 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-200 font-semibold cursor-pointer transition-colors"
                 >
                   Learn my style...
                 </button>
@@ -1015,6 +1021,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               />
               <span>Also save analysed hot cues &amp; Fluid Beatgrids into m.db when creating playlist</span>
             </label>
+            <label
+              {...infoTip('Mark Mix Order in Engine DJ DB', 'Writes [Mix #01] sequence tags into Track Comments and sets playOrder = 1..N while keeping original playlist track order intact.')}
+              className="flex items-center gap-2 cursor-pointer"
+            >
+              <input
+                type="checkbox"
+                checked={mixSettings.markMixOrderInDb !== false}
+                onChange={(e) =>
+                  setMixSettings((p) => ({ ...p, markMixOrderInDb: e.target.checked }))
+                }
+                className="accent-[#0891b2]"
+              />
+              <span>Mark created mix order in Engine DJ DB ([Mix #01] Comment &amp; playOrder)</span>
+            </label>
           </fieldset>
 
           {/* Mixed In Key 11 style cues */}
@@ -1086,26 +1106,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <label>Name cues:</label>
               <select
                 value={naming}
-                onChange={(e) => setNaming(e.target.value as 'energy' | 'cue')}
-                {...infoTip('MIK Cue Naming Style', 'Choose between energy-numbered labels (Energy 1–8) or generic Cue 1–8 pad labels.')}
-                className={`w-24 ${inputCls}`}
+                onChange={(e) => setNaming(e.target.value as 'energy' | 'cue' | 'labels')}
+                {...infoTip('MIK Cue Naming Style', 'Choose between energy-numbered labels (Energy 1–8), generic Cue 1–8 pad labels, or preset section labels.')}
+                className={`w-28 ${inputCls}`}
               >
                 <option value="energy">energy</option>
                 <option value="cue">cue</option>
+                <option value="labels">labels</option>
               </select>
               <span className="text-[12px] text-[#4b586e] dark:text-slate-400">
-                &quot;energy&quot; = Energy 1-8, &quot;cue&quot; = Cue 1-8
+                &quot;energy&quot; = Energy 1-8, &quot;cue&quot; = Cue 1-8, &quot;labels&quot; = preset names
               </span>
 
               <label>Colour cues by:</label>
               <select
                 value={colourBy}
                 onChange={(e) => setColourBy(e.target.value)}
-                {...infoTip('MIK Colour Mapping', 'Maps pad LED colours either to each cue\'s energy intensity or sequential pad slot.')}
-                className={`w-24 ${inputCls}`}
+                {...infoTip('MIK Colour Mapping', 'Maps pad LED colours to energy intensity, pad slot, song section, or preset palette.')}
+                className={`w-28 ${inputCls}`}
               >
                 <option value="energy">energy</option>
                 <option value="cue">cue</option>
+                <option value="section">section</option>
+                <option value="group">group</option>
+                <option value="fixed">fixed</option>
               </select>
               <span />
 
@@ -1282,7 +1306,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     setUpdateFolder(created);
                   }
                 }}
-                className="px-3 py-1 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] border border-[#7dd3fc] text-[#0c4a6e] font-medium cursor-pointer whitespace-nowrap transition-colors"
+                className="px-3 py-1 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] dark:bg-cyan-950/60 dark:hover:bg-cyan-900/70 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-200 font-medium cursor-pointer whitespace-nowrap transition-colors"
               >
                 Create folder...
               </button>
@@ -1380,7 +1404,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         {/* Bottom action bar */}
-        <div className="px-5 py-2.5 border-t border-[#e2e8f0] dark:border-slate-700 bg-[#ffffff] dark:bg-[#161f2e] space-y-2">
+        <div className="px-5 py-2.5 border-t border-[#e2e8f0] dark:border-slate-700 bg-[#ffffff] dark:bg-[#161f2e] space-y-2 shrink-0">
           {modalProgress && (
             <WorkspaceProgressBar
               compact

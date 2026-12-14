@@ -676,9 +676,11 @@ export async function analyzeTracksForMixPlaylist(
       : durSec * 0.8;
 
     const mixInSec = clamp(rawMixInSec, 0, Math.max(0, durSec - barSec * 2));
+    const maxMixOut = Math.max(0, durSec - barSec * 4);
+    const minMixOut = Math.min(durSec * 0.55, maxMixOut);
     const mixOutSec = sense
-      ? clamp(rawMixOutSec, durSec * 0.55, Math.max(0, durSec - barSec * 4))
-      : clamp(rawMixOutSec, 0, durSec);
+      ? clamp(rawMixOutSec, minMixOut, maxMixOut)
+      : clamp(rawMixOutSec, 0, Math.max(0, durSec));
 
     items.push({
       track: t,

@@ -264,7 +264,7 @@ export const PlaylistPickerModal: React.FC<PlaylistPickerModalProps> = ({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 backdrop-blur-[1px] p-4">
       <div className="w-full max-w-[1040px] h-[640px] max-h-[92vh] bg-[#f4f6fa] dark:bg-[#111827] border border-[#d6deea] dark:border-slate-700 rounded-lg shadow-xl flex flex-col overflow-hidden">
         {/* Header */}
-        <div className="px-5 py-3 bg-[#ffffff] dark:bg-[#161f2e] border-b border-[#e2e8f0] dark:border-slate-700 flex items-center justify-between gap-3">
+        <div className="px-5 py-3 bg-[#ffffff] dark:bg-[#161f2e] border-b border-[#e2e8f0] dark:border-slate-700 flex items-center justify-between gap-3 shrink-0">
           <div>
             <h2 className="text-[16px] font-bold text-[#141b26] dark:text-slate-100">
               Choose Playlists to Mix
@@ -284,9 +284,9 @@ export const PlaylistPickerModal: React.FC<PlaylistPickerModalProps> = ({
         </div>
 
         {/* Body */}
-        <div className="flex-1 min-h-0 flex flex-col md:flex-row gap-3 p-4 overflow-hidden">
+        <div className="flex-1 min-h-0 flex flex-col md:flex-row gap-3 p-4 overflow-y-auto md:overflow-hidden">
           {/* Left Pane: Playlists Tree */}
-          <div className="w-full md:w-[44%] md:min-w-[290px] max-h-[260px] md:max-h-none bg-[#ffffff] dark:bg-[#161f2e] border border-[#d6deea] dark:border-slate-700 rounded flex flex-col overflow-hidden">
+          <div className="w-full md:w-[44%] md:min-w-[290px] min-h-[160px] max-h-[260px] md:max-h-none shrink-0 md:shrink bg-[#ffffff] dark:bg-[#161f2e] border border-[#d6deea] dark:border-slate-700 rounded flex flex-col overflow-hidden">
             <div className="p-2 border-b border-[#e2e8f0] dark:border-slate-700 bg-[#f8fafc] dark:bg-[#0d1522] space-y-1.5">
               <input
                 type="text"
@@ -392,10 +392,15 @@ export const PlaylistPickerModal: React.FC<PlaylistPickerModalProps> = ({
               if (payload?.kind === 'playlist') {
                 e.preventDefault();
                 setFocusedPlId(payload.playlistId);
-                setTickedPlaylists((prev) => new Set(prev).add(payload.playlistId));
+                const branch = getDescendantIds(payload.playlistId);
+                setTickedPlaylists((prev) => {
+                  const next = new Set(prev);
+                  for (const id of branch) next.add(id);
+                  return next;
+                });
               }
             }}
-            className="flex-1 min-w-0 bg-[#ffffff] dark:bg-[#161f2e] border border-[#d6deea] dark:border-slate-700 rounded flex flex-col overflow-hidden"
+            className="flex-1 min-w-0 min-h-[220px] md:min-h-0 bg-[#ffffff] dark:bg-[#161f2e] border border-[#d6deea] dark:border-slate-700 rounded flex flex-col overflow-hidden"
           >
             <div className="px-3 py-2 bg-[#f8fafc] dark:bg-[#0d1522] border-b border-[#e2e8f0] dark:border-slate-700 flex items-center justify-between gap-2">
               <div className="min-w-0">
@@ -414,7 +419,12 @@ export const PlaylistPickerModal: React.FC<PlaylistPickerModalProps> = ({
                   type="button"
                   onClick={() => {
                     if (!tickedPlaylists.has(focusedPlaylist.id)) {
-                      setTickedPlaylists((prev) => new Set(prev).add(focusedPlaylist.id));
+                      const branch = getDescendantIds(focusedPlaylist.id);
+                      setTickedPlaylists((prev) => {
+                        const next = new Set(prev);
+                        for (const id of branch) next.add(id);
+                        return next;
+                      });
                     }
                   }}
                   className="px-2.5 py-1 rounded bg-[#e0f2fe] hover:bg-[#bae6fd] dark:bg-cyan-950/60 dark:hover:bg-cyan-900/70 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-200 text-[11px] font-semibold cursor-pointer whitespace-nowrap shrink-0"
@@ -491,7 +501,7 @@ export const PlaylistPickerModal: React.FC<PlaylistPickerModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3 bg-[#ffffff] dark:bg-[#161f2e] border-t border-[#e2e8f0] dark:border-slate-700 flex flex-wrap items-center justify-between gap-2">
+        <div className="px-5 py-3 bg-[#ffffff] dark:bg-[#161f2e] border-t border-[#e2e8f0] dark:border-slate-700 flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div className="text-[12.5px] font-mono-num text-[#4b586e] dark:text-slate-400">
             Selected: <strong className="text-[#141b26] dark:text-slate-100">{tickedPlaylists.size}</strong> playlist(s) ·{' '}
             <strong className="text-[#0891b2] dark:text-cyan-400">{collectedTrackIds.length}</strong> unique track(s)

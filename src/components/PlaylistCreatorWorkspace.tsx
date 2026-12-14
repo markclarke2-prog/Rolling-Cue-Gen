@@ -596,9 +596,13 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
       }
     }
 
+    const validOverwriteId =
+      overwritePlaylistId !== null && playlists.some((p) => p.id === overwritePlaylistId)
+        ? overwritePlaylistId
+        : null;
     const targetId =
       saveTargetMode === 'overwrite'
-        ? overwritePlaylistId ?? selectedPlaylistIds[0] ?? playlists[0]?.id ?? null
+        ? validOverwriteId ?? selectedPlaylistIds[0] ?? playlists[0]?.id ?? null
         : null;
 
     setCommitting(true);
@@ -637,7 +641,7 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
     a.href = url;
     a.download = `${safeName}.m3u8`;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
     onStatus(`Exported ${orderedTracks.length} track(s) in mix order to ${safeName}.m3u8`);
   };
 
@@ -675,9 +679,9 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
     MIX_CURVE_OPTIONS.find((o) => o.id === mixCfg.curve)?.label || mixCfg.curve;
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-3 px-4 py-1.5 overflow-hidden">
+    <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-3 px-4 py-1.5 overflow-y-auto lg:overflow-hidden">
       {/* LEFT PANEL: Selected Playlist & Track Selector + Collapsible Settings */}
-      <div className="w-full lg:w-[420px] min-h-0 flex-1 lg:flex-none shrink-0 bg-[#ffffff] dark:bg-[#161f2e] border border-[#d6deea] dark:border-slate-700 rounded-md flex flex-col overflow-hidden shadow-2xs">
+      <div className="w-full lg:w-[420px] min-h-[280px] lg:min-h-0 flex-1 lg:flex-none shrink-0 bg-[#ffffff] dark:bg-[#161f2e] border border-[#d6deea] dark:border-slate-700 rounded-md flex flex-col overflow-hidden shadow-2xs">
         <div className="px-3 py-1.5 bg-[#f8fafc] dark:bg-[#1e293b] border-b border-[#e2e8f0] dark:border-slate-700 flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-1.5 min-w-0">
             <ListOrdered size={14} className="text-[#0891b2] dark:text-cyan-400 shrink-0" />
@@ -827,7 +831,7 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
         </div>
 
         {/* Virtualized Scrollable Track Checklist */}
-        <div ref={poolScrollRef} className="flex-1 min-h-[150px] overflow-y-auto">
+        <div ref={poolScrollRef} className="flex-1 min-h-[56px] overflow-y-auto">
           {filteredPoolRows.length === 0 ? (
             <div className="p-4 text-center text-[12px] text-[#64748b] dark:text-slate-400">
               {rows.length === 0
@@ -1005,7 +1009,7 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
           </div>
 
           {showMixRules && (
-            <div className="px-2.5 pb-2 space-y-1.5 max-h-[220px] overflow-y-auto border-t border-[#e2e8f0] dark:border-slate-700 pt-1.5">
+            <div className="px-2.5 pb-2 space-y-1.5 max-h-[175px] overflow-y-auto border-t border-[#e2e8f0] dark:border-slate-700 pt-1.5">
               <div className="grid grid-cols-2 gap-1.5">
                 <div
                   {...infoTip(
@@ -1213,8 +1217,8 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
       </div>
 
       {/* RIGHT PANEL: Ordered Mix Preview & Commit */}
-      <div className="flex-1 min-w-0 bg-[#ffffff] dark:bg-[#111927] border border-[#d6deea] dark:border-slate-700 rounded-md flex flex-col overflow-hidden shadow-2xs">
-        <div className="px-3 py-2 bg-[#f8fafc] dark:bg-[#0d1522] border-b border-[#e2e8f0] dark:border-slate-700 flex flex-wrap items-center justify-between gap-2">
+      <div className="flex-1 min-w-0 min-h-[280px] lg:min-h-0 bg-[#ffffff] dark:bg-[#111927] border border-[#d6deea] dark:border-slate-700 rounded-md flex flex-col overflow-hidden shadow-2xs">
+        <div className="px-3 py-2 bg-[#f8fafc] dark:bg-[#0d1522] border-b border-[#e2e8f0] dark:border-slate-700 flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <Sparkles size={14} className="text-[#0891b2] dark:text-cyan-400 shrink-0" />
             <span className="text-[12.5px] font-semibold text-[#141b26] dark:text-slate-100">

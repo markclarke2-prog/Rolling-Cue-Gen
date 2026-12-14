@@ -461,5 +461,41 @@ export function evaluateSmartlist(
   if (def.camelotKeys && def.camelotKeys.length > 0) parsed.camelotKeys = def.camelotKeys;
   if (def.requireCues) parsed.requireCues = def.requireCues;
 
-  return tracks.filter((t) => matchesParsedQuery(t, parsed, lib));
+  const genreNeedles = (def.genreContains || '')
+    .split(/[,|/]/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const commentNeedle = (def.commentContains || '').trim().toLowerCase();
+  const minBr = def.minBitrate && def.minBitrate > 0 ? def.minBitrate : null;
+  const cutoffSec =
+    def.addedWithinDays && def.addedWithinDays > 0
+      ? Math.floor(Date.now() / 1000) - def.addedWithinDays * 86400
+      : null;
+
+  return tracks.filter((t) => {
+    if (!matchesParsedQuery(t, parsed, lib)) return false;
+    if (genreNeedles.length > 0) {
+      const g = (t.genre || '').toLowerCase();
+      if (!genreNeedles.some((needle) => g.includes(needle))) return false;
+    }
+    if (commentNeedle) {
+      const c = (t.comment || '').toLowerCase();
+      if (!c.includes(commentNeedle)) return false;
+    }
+    if (minBr !== null) {
+      const ext = (t.filename || t.path || '').split('.').pop()?.toLowerCase() || '';
+      const isLossless = ['flac', 'wav', 'aif', 'aiff', 'alac'].includes(ext);
+      if (!isLossless) {
+        const raw = Number(t.bitrate || 0);
+        const kbps = raw > 10000 ? Math.round(raw / 1000) : Math.round(raw);
+        if (kbps < minBr) return false;
+      }
+    }
+    if (cutoffSec !== null) {
+      const added = Number(t.dateAdded || 0);
+      const addedSec = added > 1e12 ? Math.floor(added / 1000) : added;
+      if (!addedSec || addedSec < cutoffSec) return false;
+    }
+    return true;
+  });
 }

@@ -1,5 +1,5 @@
-import React, { useMemo, useRef, useState } from 'react';
-import { Lock, ZoomIn, ZoomOut } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Lock, Pencil, Plus, Repeat, Trash2, ZoomIn, ZoomOut } from 'lucide-react';
 import { argbHex } from '../core/autocue';
 import type { BandCurves } from '../core/energy';
 import {
@@ -9,7 +9,12 @@ import {
   SongSectionSpan,
   TrackSenseProfile,
 } from '../core/djayPro';
-import type { BeatData } from '../core/engineLib';
+import {
+  BeatData,
+  DEFAULT_COLOURS,
+  LoopSlot,
+  QuickCueSlot,
+} from '../core/engineLib';
 import { CuePreviewTuple, fmtTime, LoopPreviewItem } from '../core/planRunner';
 import type { WaveformTheme } from '../core/settingsStore';
 import { infoTip } from './InfoTooltip';
@@ -39,11 +44,16 @@ interface CueCanvasProps {
   waveformTheme?: WaveformTheme;
   showCueBars?: boolean;
   loops?: LoopPreviewItem[];
+  rawCueSlots?: QuickCueSlot[];
+  rawLoopSlots?: LoopSlot[];
+  sampleRate?: number;
   gridLocked?: boolean;
   onCueClick?: (seconds: number, index: number) => void;
   onSeek?: (seconds: number) => void;
   onMoveCue?: (index: number, newSeconds: number) => void;
   onAdjustBeatgrid?: (action: BeatgridAdjustAction) => void;
+  onUpdateCues?: (slots: QuickCueSlot[]) => void;
+  onUpdateLoops?: (slots: LoopSlot[]) => void;
 }
 
 const ZOOM_STEPS = [1, 2, 4, 8, 16] as const;
@@ -109,11 +119,16 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
   waveformTheme = 'club_rgb',
   showCueBars = true,
   loops = [],
+  rawCueSlots,
+  rawLoopSlots,
+  sampleRate = 44100,
   gridLocked = false,
   onCueClick,
   onSeek,
   onMoveCue,
   onAdjustBeatgrid,
+  onUpdateCues,
+  onUpdateLoops,
 }) => {
   const ts = Math.max(10, fontSize || 11);
   const shown = cues.slice(0, 8);
@@ -124,9 +139,154 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
   const [viewStartRatio, setViewStartRatio] = useState<number>(0);
   const [hoverCueIdx, setHoverCueIdx] = useState<number | null>(null);
   const [draggingCue, setDraggingCue] = useState<{ idx: number; sec: number } | null>(null);
+  const [showPadEditor, setShowPadEditor] = useState(false);
+  const [editorTab, setEditorTab] = useState<'cues' | 'loops'>('cues');
+  const [cueLabelDrafts, setCueLabelDrafts] = useState<Record<number, string>>({});
+  const [loopLabelDrafts, setLoopLabelDrafts] = useState<Record<number, string>>({});
 
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const suppressClickRef = useRef(false);
+
+  // Sync inline label drafts whenever the underlying track cue/loop slots change
+  useEffect(() => {
+    setCueLabelDrafts({});
+  }, [rawCueSlots]);
+
+  useEffect(() => {
+    setLoopLabelDrafts({});
+  }, [rawLoopSlots]);
+
+  const effectiveSr = beat?.sample_rate && beat.sample_rate > 0 ? beat.sample_rate : sampleRate || 44100;
+  const effectiveBpm = fluidInfo?.avgBpm && fluidInfo.avgBpm > 30 ? fluidInfo.avgBpm : 128;
+  const secPerBeat = 60 / effectiveBpm;
+
+  const snapSecToBeat = (sec: number): number => {
+    const clamped = Math.min(Math.max(0, sec), Math.max(0, total));
+    if (!beat || !beat.grid || beat.grid.length < 2) return clamped;
+    const bt = fluidBeatTimes(beat);
+    if (!bt.length) return clamped;
+    let bestSec = clamped;
+    let bestDist = Infinity;
+    for (let i = 0; i < bt.length; i++) {
+      const s = bt[i][0] / effectiveSr;
+      const d = Math.abs(s - clamped);
+      if (d < bestDist) {
+        bestDist = d;
+        bestSec = s;
+      } else if (s > clamped && d > bestDist) {
+        break;
+      }
+    }
+    return bestDist <= secPerBeat * 0.6 ? Math.max(0, bestSec) : clamped;
+  };
+
+  const normalizedCueSlots: QuickCueSlot[] = useMemo(() => {
+    const base = rawCueSlots ?? [];
+    return Array.from({ length: 8 }, (_, i) => {
+      const slot = base[i];
+      if (slot) {
+        return {
+          label: slot.label || '',
+          pos: Number.isFinite(slot.pos) ? slot.pos : -1,
+          colour:
+            slot.colour && slot.colour.length === 4
+              ? new Uint8Array(slot.colour)
+              : new Uint8Array(DEFAULT_COLOURS[i % DEFAULT_COLOURS.length]),
+        };
+      }
+      return {
+        label: '',
+        pos: -1,
+        colour: new Uint8Array(DEFAULT_COLOURS[i % DEFAULT_COLOURS.length]),
+      };
+    });
+  }, [rawCueSlots]);
+
+  const normalizedLoopSlots: LoopSlot[] = useMemo(() => {
+    const base = rawLoopSlots ?? [];
+    return Array.from({ length: 8 }, (_, i) => {
+      const slot = base[i];
+      if (slot) {
+        return {
+          label: slot.label || '',
+          startPos: Number.isFinite(slot.startPos) ? slot.startPos : -1,
+          endPos: Number.isFinite(slot.endPos) ? slot.endPos : -1,
+          isStartSet: Boolean(slot.isStartSet && slot.startPos >= 0),
+          isEndSet: Boolean(slot.isEndSet && slot.endPos > slot.startPos),
+          isActiveOnLoad: Boolean(slot.isActiveOnLoad),
+          colour:
+            slot.colour && slot.colour.length === 4
+              ? new Uint8Array(slot.colour)
+              : new Uint8Array(DEFAULT_COLOURS[i % DEFAULT_COLOURS.length]),
+        };
+      }
+      return {
+        label: '',
+        startPos: -1,
+        endPos: -1,
+        isStartSet: false,
+        isEndSet: false,
+        isActiveOnLoad: false,
+        colour: new Uint8Array(DEFAULT_COLOURS[i % DEFAULT_COLOURS.length]),
+      };
+    });
+  }, [rawLoopSlots]);
+
+  const commitCueSlot = (idx: number, patch: Partial<QuickCueSlot>) => {
+    if (!onUpdateCues) return;
+    const next = normalizedCueSlots.map((slot, i) =>
+      i === idx
+        ? {
+            ...slot,
+            ...patch,
+            colour:
+              patch.colour && patch.colour.length === 4
+                ? new Uint8Array(patch.colour)
+                : slot.colour && slot.colour.length === 4 && (slot.colour[0] || slot.colour[1] || slot.colour[2] || slot.colour[3])
+                ? new Uint8Array(slot.colour)
+                : new Uint8Array(DEFAULT_COLOURS[i % DEFAULT_COLOURS.length]),
+          }
+        : slot
+    );
+    onUpdateCues(next);
+  };
+
+  const commitLoopSlot = (idx: number, patch: Partial<LoopSlot>) => {
+    if (!onUpdateLoops) return;
+    const next = normalizedLoopSlots.map((slot, i) =>
+      i === idx
+        ? {
+            ...slot,
+            ...patch,
+            colour:
+              patch.colour && patch.colour.length === 4
+                ? new Uint8Array(patch.colour)
+                : new Uint8Array(slot.colour),
+          }
+        : slot
+    );
+    onUpdateLoops(next);
+  };
+
+  const addLoopAtPlayhead = (barsCount: number) => {
+    if (!onUpdateLoops || total <= 0) return;
+    const emptyIdx = normalizedLoopSlots.findIndex((s) => !(s.isStartSet && s.isEndSet && s.endPos > s.startPos));
+    const targetIdx = emptyIdx >= 0 ? emptyIdx : 7;
+    const rawStart = playheadSec !== null && playheadSec >= 0 ? playheadSec : 0;
+    const startSec = snapSecToBeat(rawStart);
+    const durSec = barsCount * 4 * secPerBeat;
+    const endSec = Math.min(total, startSec + durSec);
+    if (endSec <= startSec + 0.1) return;
+    commitLoopSlot(targetIdx, {
+      label: `${barsCount} Bar Loop`,
+      startPos: startSec * effectiveSr,
+      endPos: endSec * effectiveSr,
+      isStartSet: true,
+      isEndSet: true,
+      isActiveOnLoad: targetIdx === 0 && !normalizedLoopSlots.some((l) => l.isActiveOnLoad),
+      colour: new Uint8Array(DEFAULT_COLOURS[targetIdx % DEFAULT_COLOURS.length]),
+    });
+  };
 
   const windowSpanRatio = 1 / Math.max(1, zoomLevel);
   const maxStartRatio = Math.max(0, 1 - windowSpanRatio);
@@ -281,11 +441,21 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
     };
   }, [hoverCueIdx, shown, total, viewStartSec, viewDurSec]);
 
-  const handleCuePointerDown = (e: React.PointerEvent<HTMLButtonElement>, idx: number, initialSec: number) => {
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+
+  const handleCuePointerDown = (e: React.PointerEvent<HTMLButtonElement>, idx: number) => {
     if (!onMoveCue || total <= 0 || e.button !== 0) return;
     e.stopPropagation();
     const container = timelineRef.current;
     if (!container) return;
+    dragCleanupRef.current?.();
     const startX = e.clientX;
     let moved = false;
 
@@ -301,9 +471,14 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
       setDraggingCue({ idx, sec: clientXToSec(mv.clientX) });
     };
 
-    const handleUp = (up: PointerEvent) => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', handleMove);
       window.removeEventListener('pointerup', handleUp);
+      dragCleanupRef.current = null;
+    };
+
+    const handleUp = (up: PointerEvent) => {
+      cleanup();
       if (moved) {
         suppressClickRef.current = true;
         setTimeout(() => {
@@ -317,6 +492,7 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
       }
     };
 
+    dragCleanupRef.current = cleanup;
     window.addEventListener('pointermove', handleMove);
     window.addEventListener('pointerup', handleUp);
   };
@@ -412,6 +588,24 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
           >
             Keys 1–8 · [/] Phrase · M Mix
           </span>
+        )}
+        {total > 0 && (onUpdateCues || onUpdateLoops) && (
+          <button
+            type="button"
+            onClick={() => setShowPadEditor((v) => !v)}
+            {...infoTip(
+              'Inline Cue & Loop Pad Editor',
+              'Edit hot-cue labels, pad colors, beat nudges, clear/set pads, or create & resize 4/8/16/32-bar saved loops directly in session.'
+            )}
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10.5px] font-medium cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+              showPadEditor
+                ? 'bg-[#0891b2] border-[#0891b2] text-white'
+                : 'bg-[#f8fafc] dark:bg-[#1e293b] border-[#cbd5e1] dark:border-[#334155] text-[#0c4a6e] dark:text-[#38bdf8] hover:bg-[#e0f2fe] dark:hover:bg-[#164e63]'
+            }`}
+          >
+            <Pencil className="w-3 h-3" />
+            {showPadEditor ? 'Hide Pad Editor' : 'Edit Pads & Loops'}
+          </button>
         )}
         {total > 0 && (
           <span className="text-[11px] font-mono-num text-[#4b586e] dark:text-[#94a3b8] whitespace-nowrap shrink-0">
@@ -691,7 +885,7 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
                   />
                   <button
                     type="button"
-                    onPointerDown={(e) => handleCuePointerDown(e, idx, seconds)}
+                    onPointerDown={(e) => handleCuePointerDown(e, idx)}
                     onMouseEnter={() => setHoverCueIdx(idx)}
                     onMouseLeave={() => setHoverCueIdx((cur) => (cur === idx ? null : cur))}
                     onClick={(e) => {
@@ -845,6 +1039,295 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
           ) : (
             <div className="text-[12px] text-[#5c687d] dark:text-[#94a3b8] py-1">
               {message || 'No hot cues written yet — press Generate cues'}
+            </div>
+          )}
+          {/* Collapsible Inline Cue & Loop Pad Editor */}
+          {showPadEditor && total > 0 && (onUpdateCues || onUpdateLoops) && (
+            <div className="mt-2 pt-2 border-t border-[#d6deea] dark:border-[#334155] flex flex-col gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1">
+                  {onUpdateCues && (
+                    <button
+                      type="button"
+                      onClick={() => setEditorTab('cues')}
+                      className={`px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer ${
+                        editorTab === 'cues'
+                          ? 'bg-[#0891b2] text-white'
+                          : 'bg-[#f1f5f9] dark:bg-[#1e293b] text-[#475569] dark:text-[#cbd5e1] hover:bg-[#e2e8f0] dark:hover:bg-[#334155]'
+                      }`}
+                    >
+                      Hot Cues ({normalizedCueSlots.filter((s) => s.pos >= 0).length}/8)
+                    </button>
+                  )}
+                  {onUpdateLoops && (
+                    <button
+                      type="button"
+                      onClick={() => setEditorTab('loops')}
+                      className={`px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer inline-flex items-center gap-1 ${
+                        editorTab === 'loops'
+                          ? 'bg-[#0f766e] text-white'
+                          : 'bg-[#f1f5f9] dark:bg-[#1e293b] text-[#475569] dark:text-[#cbd5e1] hover:bg-[#e2e8f0] dark:hover:bg-[#334155]'
+                      }`}
+                    >
+                      <Repeat className="w-3 h-3" />
+                      Saved Loops ({normalizedLoopSlots.filter((l) => l.isStartSet && l.isEndSet && l.endPos > l.startPos).length}/8)
+                    </button>
+                  )}
+                </div>
+                <span className="text-[10.5px] text-[#64748b] dark:text-[#94a3b8]">
+                  Edits stage safely in session — press Save m.db when ready.
+                </span>
+              </div>
+
+              {editorTab === 'cues' && onUpdateCues && (
+                <div className="max-h-[210px] overflow-y-auto pr-1 grid grid-cols-1 lg:grid-cols-2 gap-1.5">
+                  {normalizedCueSlots.map((slot, idx) => {
+                    const isSet = slot.pos >= 0;
+                    const sec = isSet ? slot.pos / effectiveSr : 0;
+                    const colourHex = argbHex(slot.colour);
+                    const ink = padTextInk(colourHex);
+                    const draftVal = cueLabelDrafts[idx] ?? slot.label;
+                    return (
+                      <div
+                        key={`edit-cue-${idx}`}
+                        className="flex items-center gap-1.5 px-2 py-1 rounded border border-[#e2e8f0] dark:border-[#334155] bg-[#f8fafc] dark:bg-[#0f172a] text-[11px]"
+                      >
+                        <span
+                          className="w-5 h-5 rounded flex items-center justify-center text-[10px] font-bold shrink-0 border border-black/20"
+                          style={{ backgroundColor: isSet ? colourHex : '#cbd5e1', color: isSet ? ink : '#475569' }}
+                        >
+                          {idx + 1}
+                        </span>
+                        {/* Color swatch cycle */}
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          {DEFAULT_COLOURS.map((col, ci) => {
+                            const hex = argbHex(new Uint8Array(col));
+                            const selected =
+                              slot.colour &&
+                              slot.colour[1] === col[1] &&
+                              slot.colour[2] === col[2] &&
+                              slot.colour[3] === col[3];
+                            return (
+                              <button
+                                key={ci}
+                                type="button"
+                                disabled={!isSet}
+                                onClick={() =>
+                                  commitCueSlot(idx, { colour: new Uint8Array(col) })
+                                }
+                                title={`Set pad ${idx + 1} color`}
+                                className={`w-2.5 h-2.5 rounded-full cursor-pointer disabled:opacity-25 ${
+                                  selected ? 'ring-1 ring-offset-1 ring-[#0f172a] dark:ring-white' : ''
+                                }`}
+                                style={{ backgroundColor: hex }}
+                              />
+                            );
+                          })}
+                        </div>
+                        <input
+                          type="text"
+                          value={draftVal}
+                          disabled={!isSet}
+                          placeholder={isSet ? `Cue ${idx + 1}` : 'Empty pad'}
+                          onChange={(e) =>
+                            setCueLabelDrafts((prev) => ({ ...prev, [idx]: e.target.value }))
+                          }
+                          onBlur={() => {
+                            if (isSet && draftVal !== slot.label) {
+                              commitCueSlot(idx, { label: draftVal.trim() });
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && isSet) {
+                              (e.currentTarget as HTMLInputElement).blur();
+                            }
+                          }}
+                          className="flex-1 min-w-[70px] px-1.5 py-0.5 rounded border border-[#cbd5e1] dark:border-[#334155] bg-white dark:bg-[#1e293b] text-[#141b26] dark:text-[#f1f5f9] text-[11px] disabled:opacity-45"
+                        />
+                        <span className="font-mono-num text-[10px] text-[#4b586e] dark:text-[#94a3b8] w-10 text-right shrink-0">
+                          {isSet ? fmtTime(sec * 1000) : '—'}
+                        </span>
+                        {isSet && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const nextSec = Math.max(0, sec - secPerBeat);
+                                commitCueSlot(idx, { pos: snapSecToBeat(nextSec) * effectiveSr });
+                              }}
+                              title="Nudge cue back 1 beat"
+                              className="px-1 py-0.5 rounded border border-[#cbd5e1] dark:border-[#334155] hover:bg-[#e2e8f0] dark:hover:bg-[#334155] font-mono-num text-[10px] cursor-pointer"
+                            >
+                              -1b
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const nextSec = Math.min(total, sec + secPerBeat);
+                                commitCueSlot(idx, { pos: snapSecToBeat(nextSec) * effectiveSr });
+                              }}
+                              title="Nudge cue forward 1 beat"
+                              className="px-1 py-0.5 rounded border border-[#cbd5e1] dark:border-[#334155] hover:bg-[#e2e8f0] dark:hover:bg-[#334155] font-mono-num text-[10px] cursor-pointer"
+                            >
+                              +1b
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const targetSec = snapSecToBeat(
+                              playheadSec !== null && playheadSec >= 0 ? playheadSec : 0
+                            );
+                            commitCueSlot(idx, {
+                              label: slot.label || `Cue ${idx + 1}`,
+                              pos: targetSec * effectiveSr,
+                              colour:
+                                slot.pos >= 0 && slot.colour?.length === 4
+                                  ? slot.colour
+                                  : new Uint8Array(DEFAULT_COLOURS[idx % DEFAULT_COLOURS.length]),
+                            });
+                          }}
+                          title="Set pad at current playhead (snapped to beat)"
+                          className="px-1.5 py-0.5 rounded border border-[#bae6fd] dark:border-[#0e7490] bg-[#e0f2fe] dark:bg-[#164e63] text-[#0c4a6e] dark:text-[#e0f2fe] text-[10px] font-medium cursor-pointer whitespace-nowrap"
+                        >
+                          Set
+                        </button>
+                        {isSet && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              commitCueSlot(idx, {
+                                label: '',
+                                pos: -1,
+                                colour: new Uint8Array([0, 0, 0, 0]),
+                              })
+                            }
+                            title={`Clear Hot Cue ${idx + 1}`}
+                            className="p-0.5 rounded text-[#dc2626] dark:text-[#f87171] hover:bg-[#fee2e2] dark:hover:bg-red-950/50 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {editorTab === 'loops' && onUpdateLoops && (
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span className="text-[#4b586e] dark:text-[#94a3b8] font-medium inline-flex items-center gap-1">
+                      <Plus className="w-3 h-3" /> Add Loop at Playhead ({fmtTime((playheadSec ?? 0) * 1000)}):
+                    </span>
+                    {[4, 8, 16, 32].map((bCount) => (
+                      <button
+                        key={bCount}
+                        type="button"
+                        onClick={() => addLoopAtPlayhead(bCount)}
+                        className="px-2 py-0.5 rounded border border-[#99f6e4] dark:border-[#115e59] bg-[#f0fdfa] dark:bg-[#042f2e] text-[#0f766e] dark:text-[#5eead4] hover:brightness-95 font-mono-num cursor-pointer"
+                      >
+                        +{bCount} Bars
+                      </button>
+                    ))}
+                  </div>
+                  <div className="max-h-[175px] overflow-y-auto pr-1 space-y-1">
+                    {normalizedLoopSlots.map((slot, idx) => {
+                      const active = slot.isStartSet && slot.isEndSet && slot.endPos > slot.startPos;
+                      if (!active) return null;
+                      const startSec = slot.startPos / effectiveSr;
+                      const endSec = slot.endPos / effectiveSr;
+                      const draftVal = loopLabelDrafts[idx] ?? slot.label;
+                      return (
+                        <div
+                          key={`edit-loop-${idx}`}
+                          className="flex flex-wrap items-center gap-1.5 px-2 py-1 rounded border border-[#cbd5e1] dark:border-[#334155] bg-[#f8fafc] dark:bg-[#0f172a] text-[11px]"
+                        >
+                          <span className="px-1.5 py-0.5 rounded bg-[#0f766e] text-white font-mono-num text-[10px] font-bold">
+                            L{idx + 1}
+                          </span>
+                          <input
+                            type="text"
+                            value={draftVal}
+                            onChange={(e) =>
+                              setLoopLabelDrafts((prev) => ({ ...prev, [idx]: e.target.value }))
+                            }
+                            onBlur={() => {
+                              if (draftVal !== slot.label) {
+                                commitLoopSlot(idx, { label: draftVal.trim() || `Loop ${idx + 1}` });
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur();
+                            }}
+                            className="w-36 px-1.5 py-0.5 rounded border border-[#cbd5e1] dark:border-[#334155] bg-white dark:bg-[#1e293b] text-[#141b26] dark:text-[#f1f5f9] text-[11px]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => onSeek && onSeek(startSec)}
+                            className="font-mono-num text-[10.5px] text-[#0891b2] dark:text-[#22d3ee] hover:underline cursor-pointer"
+                            title="Seek to loop start"
+                          >
+                            {fmtTime(startSec * 1000)} → {fmtTime(endSec * 1000)}
+                          </button>
+                          <div className="flex items-center gap-0.5 ml-auto">
+                            {[4, 8, 16, 32].map((bLen) => (
+                              <button
+                                key={bLen}
+                                type="button"
+                                onClick={() => {
+                                  const nextEnd = Math.min(total, startSec + bLen * 4 * secPerBeat);
+                                  if (nextEnd > startSec + 0.1) {
+                                    commitLoopSlot(idx, { endPos: nextEnd * effectiveSr });
+                                  }
+                                }}
+                                title={`Resize loop to ${bLen} bars`}
+                                className="px-1 py-0.5 rounded border border-[#cbd5e1] dark:border-[#334155] hover:bg-[#e2e8f0] dark:hover:bg-[#334155] font-mono-num text-[10px] cursor-pointer"
+                              >
+                                {bLen}b
+                              </button>
+                            ))}
+                          </div>
+                          <label className="inline-flex items-center gap-1 text-[10.5px] text-[#334155] dark:text-[#cbd5e1] cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={slot.isActiveOnLoad}
+                              onChange={(e) =>
+                                commitLoopSlot(idx, { isActiveOnLoad: e.target.checked })
+                              }
+                              className="accent-[#0f766e]"
+                            />
+                            Active on Load
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              commitLoopSlot(idx, {
+                                label: '',
+                                startPos: -1,
+                                endPos: -1,
+                                isStartSet: false,
+                                isEndSet: false,
+                                isActiveOnLoad: false,
+                              })
+                            }
+                            title={`Delete Loop ${idx + 1}`}
+                            className="p-0.5 rounded text-[#dc2626] dark:text-[#f87171] hover:bg-[#fee2e2] dark:hover:bg-red-950/50 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                    {normalizedLoopSlots.every((l) => !(l.isStartSet && l.isEndSet && l.endPos > l.startPos)) && (
+                      <div className="text-[11px] text-[#64748b] dark:text-[#94a3b8] py-1">
+                        No saved loops on this track yet. Click +4/+8/+16/+32 Bars above to create one at the current playhead.
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </>

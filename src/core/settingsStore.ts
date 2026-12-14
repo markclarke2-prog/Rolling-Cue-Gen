@@ -6,7 +6,7 @@
 
 export const APP_NAME = 'Rollin Cue Generator';
 export const APP_VERSION =
-  typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '2.0.0';
+  typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '2.1.0';
 export const SETTINGS_KEY = 'AutoCueEngineDJ_settings_v1';
 
 export interface TemplateItem {
@@ -58,6 +58,10 @@ export interface SmartlistDefinition {
   minRating?: number | null;
   camelotKeys?: string[];
   requireCues?: 'any' | 'cued' | 'uncued';
+  genreContains?: string;
+  commentContains?: string;
+  minBitrate?: number | null;
+  addedWithinDays?: number | null;
   isDefault?: boolean;
 }
 
@@ -111,6 +115,7 @@ export interface AppSettings {
   show_cue_bars: boolean;
   respect_beatgrid_lock: boolean;
   auto_loops: boolean;
+  genre_auto_profiles: boolean;
   watch_folder: string;
   favorite_playlists: number[];
   playlist_colors: Record<string, string>;
@@ -186,6 +191,7 @@ export const DEFAULTS: AppSettings = {
   show_cue_bars: true,
   respect_beatgrid_lock: true,
   auto_loops: true,
+  genre_auto_profiles: false,
   watch_folder: '',
   favorite_playlists: [],
   playlist_colors: {},
@@ -263,6 +269,29 @@ export function loadSettings(): AppSettings {
   if (!KNOWN_WAVEFORM_THEMES.has(data.waveform_theme)) {
     data.waveform_theme = 'club_rgb';
   }
+  const pb = Number(data.phrase_bars);
+  data.phrase_bars = Number.isFinite(pb) ? Math.max(1, Math.min(64, Math.round(pb))) : DEFAULTS.phrase_bars;
+  const dbpm = Number(data.default_bpm);
+  data.default_bpm = Number.isFinite(dbpm) ? Math.max(40, Math.min(250, Math.round(dbpm))) : DEFAULTS.default_bpm;
+  const cfs = Number(data.cue_font_size);
+  data.cue_font_size = Number.isFinite(cfs) ? Math.max(0, Math.min(18, Math.round(cfs))) : 0;
+
+  if (!data.mik || typeof data.mik !== 'object' || Array.isArray(data.mik)) {
+    data.mik = { ...DEFAULTS.mik };
+  } else {
+    data.mik = { ...DEFAULTS.mik, ...data.mik };
+  }
+  data.import_exts = Array.isArray(data.import_exts) && data.import_exts.length ? data.import_exts : [];
+  data.cue_labels = Array.isArray(data.cue_labels) ? data.cue_labels : [];
+  data.cue_colours = Array.isArray(data.cue_colours) ? data.cue_colours : [];
+  data.favorite_playlists = Array.isArray(data.favorite_playlists) ? data.favorite_playlists : [];
+  data.smartlists = Array.isArray(data.smartlists) ? data.smartlists : [];
+  data.recent_locations = Array.isArray(data.recent_locations) ? data.recent_locations : [];
+  data.playlist_colors =
+    data.playlist_colors && typeof data.playlist_colors === 'object' && !Array.isArray(data.playlist_colors)
+      ? data.playlist_colors
+      : {};
+
   data.show_cue_bars = data.show_cue_bars !== false;
   data.respect_beatgrid_lock = data.respect_beatgrid_lock !== false;
   data.auto_loops = data.auto_loops !== false;
@@ -270,10 +299,22 @@ export function loadSettings(): AppSettings {
   if (!data.learned_style || !Array.isArray(data.learned_style.pads) || !data.learned_style.pads.length) {
     data.use_style = false;
   }
-  data.playlist_creator = {
+  const rawMix =
+    data.playlist_creator && typeof data.playlist_creator === 'object' && !Array.isArray(data.playlist_creator)
+      ? data.playlist_creator
+      : {};
+  const mergedMix: PlaylistCreatorSettings = {
     ...DEFAULT_PLAYLIST_CREATOR_SETTINGS,
-    ...(data.playlist_creator || {}),
+    ...rawMix,
   };
+  mergedMix.maxBpmJumpPct = Number.isFinite(Number(mergedMix.maxBpmJumpPct))
+    ? Math.max(1.5, Math.min(20, Number(mergedMix.maxBpmJumpPct)))
+    : DEFAULT_PLAYLIST_CREATOR_SETTINGS.maxBpmJumpPct;
+  mergedMix.maxEnergyStep = Number.isFinite(Number(mergedMix.maxEnergyStep))
+    ? Math.max(1, Math.min(9, Math.round(Number(mergedMix.maxEnergyStep))))
+    : DEFAULT_PLAYLIST_CREATOR_SETTINGS.maxEnergyStep;
+  mergedMix.markMixOrderInDb = mergedMix.markMixOrderInDb !== false;
+  data.playlist_creator = mergedMix;
   return data;
 }
 

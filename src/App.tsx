@@ -17,6 +17,7 @@ import {
   Pause,
   Pin,
   Play,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Sun,
@@ -56,14 +57,21 @@ import {
   readRcgDrop,
   startRcgDrag,
 } from './core/dragDrop';
+import { argbHex } from './core/autocue';
 import {
   BeatData,
   EngineLibrary,
+  LoopSlot,
   PlaylistRow,
+  QuickCueSlot,
   TrackRow,
   decodeBeatData,
+  decodeLoops,
   decodeOverviewWaveformData,
+  decodeQuickCues,
   encodeBeatData,
+  encodeLoops,
+  encodeQuickCues,
 } from './core/engineLib';
 import {
   getCuePadNumberFromKeyEvent,
@@ -87,7 +95,6 @@ import {
   isDesktopApp,
   loadUpdateFolderHandle,
   locateFromFileList,
-  pickDesktopFolder,
   readDesktopDb,
   readDesktopTrackAudio,
   saveLocatedHandles,
@@ -99,6 +106,7 @@ import {
   tryAutoReconnectBrowserDb,
 } from './core/libraryLocator';
 import {
+  LoopPreviewItem,
   MODE_LABELS,
   MODES,
   PreviewPlanItem,
@@ -145,16 +153,30 @@ import {
   triggerOnlinePackageDownload,
 } from './core/updater';
 import { ConfirmModal, DialogState } from './components/ConfirmModal';
-import { CueCanvas } from './components/CueCanvas';
+import { BeatgridAdjustAction, CueCanvas } from './components/CueCanvas';
 import { BeatgridWaveformAuditWorkspace } from './components/BeatgridWaveformAuditWorkspace';
 import { CuePreviewDialog } from './components/CuePreviewDialog';
 import { DualDeckPlayer } from './components/DualDeckPlayer';
 import { InfoTooltipLayer, infoTip } from './components/InfoTooltip';
 import { DexiconWorkspace } from './components/LexiconWorkspace';
+import { MidiMapperModal } from './components/MidiMapperModal';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { PlaylistCreatorWorkspace } from './components/PlaylistCreatorWorkspace';
 import { AUDIO_TYPES, SettingsModal } from './components/SettingsModal';
 import { WorkspaceProgressBar } from './components/WorkspaceProgressBar';
+import { GENRE_CUE_PROFILE_SUMMARY } from './core/genreCueProfiles';
+import {
+  IncomingMidiTrigger,
+  MidiActionId,
+  MidiBindingMap,
+  MidiConnectionHandle,
+  MidiInputInfo,
+  clearMidiBindings,
+  connectWebMidi,
+  findActionForTrigger,
+  loadMidiBindings,
+  saveMidiBindings,
+} from './core/midiController';
 
 interface TrackViewState {
   cueCount?: number;
@@ -245,6 +267,7 @@ export default function App() {
   const seekDraggingRef = useRef<boolean>(false);
   const [phraseSyncDeckId, setPhraseSyncDeckId] = useState<number | null>(null);
   const [showDualDeck, setShowDualDeck] = useState<boolean>(false);
+  const [showCueStripWithDualDeck, setShowCueStripWithDualDeck] = useState<boolean>(false);
   const [deckATrackId, setDeckATrackId] = useState<number | null>(null);
   const [deckBTrackId, setDeckBTrackId] = useState<number | null>(null);
   const [showRadarDrawer, setShowRadarDrawer] = useState<boolean>(false);
@@ -254,6 +277,16 @@ export default function App() {
   // Dialogs & Menus
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const [showSettings, setShowSettings] = useState<boolean>(false);
+  const [showMidiMapper, setShowMidiMapper] = useState<boolean>(false);
+  const [midiConnected, setMidiConnected] = useState<boolean>(false);
+  const [midiDevices, setMidiDevices] = useState<MidiInputInfo[]>([]);
+  const [midiError, setMidiError] = useState<string | null>(null);
+  const [midiBindings, setMidiBindings] = useState<MidiBindingMap>(() => loadMidiBindings());
+  const [midiLearningAction, setMidiLearningAction] = useState<MidiActionId | null>(null);
+  const [lastMidiTrigger, setLastMidiTrigger] = useState<IncomingMidiTrigger | null>(null);
+  const midiHandleRef = useRef<MidiConnectionHandle | null>(null);
+  const midiBindingsRef = useRef<MidiBindingMap>(midiBindings);
+  const midiLearningRef = useRef<MidiActionId | null>(midiLearningAction);
   const [showUpdateMenu, setShowUpdateMenu] = useState<boolean>(false);
   const [plContextMenu, setPlContextMenu] = useState<{
     x: number;
@@ -1281,6 +1314,10 @@ export default function App() {
       fluidInfo: null as FluidBeatgridInfo | null,
       trackSense: null as TrackSenseProfile | null,
       phraseSyncMatch: null as PhraseSyncMatch | null,
+      loops: [] as LoopPreviewItem[],
+      rawCueSlots: [] as QuickCueSlot[],
+      rawLoopSlots: [] as LoopSlot[],
+      sampleRate: 44100,
       message: 'Select a track to see its cue points',
     };
     const tid = Array.from(selectedTracks)[0] ?? playingTrackId ?? null;
@@ -1291,6 +1328,17 @@ export default function App() {
     const pd = lib.performanceData(tid);
     const beat = pd?.beatData ? decodeBeatData(pd.beatData) : null;
     const sr = beat?.sample_rate || track?.sample_rate || 44100;
+    const rawCueSlots = decodeQuickCues(pd?.quickCues).cues;
+    const rawLoopSlots = decodeLoops(pd?.loops, pd?.activeOnLoadLoops ?? 0);
+    const loops: LoopPreviewItem[] = rawLoopSlots
+      .filter((lp) => lp.isStartSet && lp.isEndSet && lp.startPos >= 0 && lp.endPos > lp.startPos)
+      .map((lp, i) => ({
+        label: lp.label || `Loop ${i + 1}`,
+        startSec: lp.startPos / sr,
+        endSec: lp.endPos / sr,
+        active: lp.isActiveOnLoad,
+        colorHex: argbHex(lp.colour),
+      }));
     const cachedBands = cacheKey ? energy.bandsForTrack(cacheKey) || null : null;
     const bands =
       cachedBands ||
@@ -1357,6 +1405,10 @@ export default function App() {
         fluidInfo,
         trackSense,
         phraseSyncMatch,
+        loops,
+        rawCueSlots,
+        rawLoopSlots,
+        sampleRate: sr,
         message: msg,
       };
     }
@@ -1371,6 +1423,10 @@ export default function App() {
       fluidInfo,
       trackSense,
       phraseSyncMatch,
+      loops,
+      rawCueSlots,
+      rawLoopSlots,
+      sampleRate: sr,
       message: '',
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2230,7 +2286,7 @@ export default function App() {
       a.href = url;
       a.download = 'm.db';
       a.click();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
       lib.dirty = false;
       setStatus('Exported updated m.db - replace your Engine Library/Database2/m.db (with Engine DJ closed).');
       return { ...diskRes, downloaded: true };
@@ -2275,7 +2331,7 @@ export default function App() {
     a.href = url;
     a.download = b.filename;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
   };
 
   // ------------------------------------------------------------- Mode & Options
@@ -2422,11 +2478,10 @@ export default function App() {
       return { written: 0, skipped: 0 };
     }
 
-    let skipped = 0;
+    const skipped = report.filter((r) => r.status.startsWith('skipped')).length;
     setTrackViewMap((prev) => {
       const next = new Map(prev);
       for (const r of report) {
-        if (r.status.startsWith('skipped')) skipped++;
         next.set(r.trackId, {
           cueCount: r.cueCount || r.existingCount || undefined,
           status: r.status,
@@ -2683,6 +2738,7 @@ export default function App() {
     waveformsFixed: number;
     lengthsSynced: number;
     cuesRealigned: number;
+    keysFixed?: number;
     backup: string | null;
     fixedTrackKeys: string[];
   }) => {
@@ -2705,9 +2761,117 @@ export default function App() {
       : `Updated in session (click Save m.db... to export)`;
 
     setStatus(
-      `Applied beatgrid/waveform fixes to ${summary.updatedTracks} track(s) ` +
+      `Applied audit fixes to ${summary.updatedTracks} track(s) ` +
         `(${summary.beatGridsFixed} beatgrids, ${summary.waveformsFixed} waveforms` +
-        `${summary.cuesRealigned > 0 ? `, ${summary.cuesRealigned} cue sets re-aligned` : ''}). ${diskNote}`
+        `${summary.cuesRealigned > 0 ? `, ${summary.cuesRealigned} cue sets re-aligned` : ''}` +
+        `${summary.keysFixed && summary.keysFixed > 0 ? `, ${summary.keysFixed} musical keys repaired` : ''}). ${diskNote}`
+    );
+  };
+
+  const handleUpdateSelectedCues = (slots: QuickCueSlot[]) => {
+    if (!lib || !primarySelectedTrack) return;
+    const tid = primarySelectedTrack.id;
+    const existing = decodeQuickCues(lib.performanceData(tid)?.quickCues);
+    const firstPos = slots.find((s) => s.pos >= 0)?.pos ?? -1;
+    const mainPos = existing.main >= 0 ? existing.main : firstPos;
+    lib.backup(`Edit hot cues (${primarySelectedTrack.title || primarySelectedTrack.filename})`);
+    const blob = encodeQuickCues(slots, mainPos, existing.overridden);
+    lib.writeQuickCues(new Map([[tid, blob]]));
+    refreshLibraryState(lib, currentList);
+    setBandVersion((v) => v + 1);
+    setStatus(
+      `Updated hot cues for "${primarySelectedTrack.title || primarySelectedTrack.filename}" in session (click Save m.db to write).`
+    );
+  };
+
+  const handleUpdateSelectedLoops = (slots: LoopSlot[]) => {
+    if (!lib || !primarySelectedTrack) return;
+    const tid = primarySelectedTrack.id;
+    lib.backup(`Edit saved loops (${primarySelectedTrack.title || primarySelectedTrack.filename})`);
+    const enc = encodeLoops(slots);
+    lib.writeLoops(
+      new Map([[tid, { loops: enc.blob, activeOnLoadMask: enc.activeOnLoadMask }]])
+    );
+    refreshLibraryState(lib, currentList);
+    setBandVersion((v) => v + 1);
+    setStatus(
+      `Updated saved loops for "${primarySelectedTrack.title || primarySelectedTrack.filename}" in session (click Save m.db to write).`
+    );
+  };
+
+  const handleMoveSelectedCue = (shownIdx: number, newSec: number) => {
+    if (!lib || !primarySelectedTrack) return;
+    const slots = selectedTrackCuePreview.rawCueSlots.slice();
+    const populatedIndices: number[] = [];
+    slots.forEach((s, i) => {
+      if (s.pos >= 0) populatedIndices.push(i);
+    });
+    const slotIdx = populatedIndices[shownIdx];
+    if (slotIdx === undefined) return;
+    const sr = selectedTrackCuePreview.sampleRate || 44100;
+    const nextSlots = slots.map((s, i) =>
+      i === slotIdx ? { ...s, pos: Math.max(0, newSec) * sr } : s
+    );
+    handleUpdateSelectedCues(nextSlots);
+  };
+
+  const handleAdjustSelectedBeatgrid = (action: BeatgridAdjustAction) => {
+    if (!lib || !primarySelectedTrack) return;
+    if (primarySelectedTrack.isBeatGridLocked) {
+      setStatus('Beatgrid is locked in Engine DJ m.db — unlock before adjusting.');
+      return;
+    }
+    const beat = selectedTrackCuePreview.beat;
+    if (!beat || !beat.grid || beat.grid.length < 2) {
+      setStatus('Track has no beatgrid to adjust yet — analyze or run Beatgrid Audit first.');
+      return;
+    }
+    const sr = beat.sample_rate > 0 ? beat.sample_rate : selectedTrackCuePreview.sampleRate || 44100;
+    let nextGrid = beat.grid.map((m) => ({ ...m }));
+    let nextBpm = selectedTrackCuePreview.fluidInfo?.avgBpm || primarySelectedTrack.bpmAnalyzed || 0;
+
+    if (action.type === 'shift') {
+      const deltaSamples = (action.deltaMs / 1000) * sr;
+      nextGrid = nextGrid.map((m) => ({ ...m, pos: m.pos + deltaSamples }));
+    } else if (action.type === 'set_downbeat') {
+      const curSec =
+        playingTrackId === primarySelectedTrack.id ? playPosMs / 1000 : 0;
+      const targetSample = curSec * sr;
+      const first = nextGrid[0];
+      const last = nextGrid[nextGrid.length - 1];
+      const spb =
+        last.beat > first.beat ? (last.pos - first.pos) / (last.beat - first.beat) : (sr * 60) / Math.max(60, nextBpm || 128);
+      const curBeat0Pos = first.pos - first.beat * spb;
+      const shift = targetSample - curBeat0Pos;
+      nextGrid = nextGrid.map((m) => ({ ...m, pos: m.pos + shift }));
+    } else if (action.type === 'double_bpm' || action.type === 'halve_bpm') {
+      const factor = action.type === 'double_bpm' ? 2 : 0.5;
+      const originBeat = nextGrid[0].beat;
+      nextGrid = nextGrid.map((m) => ({
+        pos: m.pos,
+        beat: Math.round(originBeat + (m.beat - originBeat) * factor),
+      }));
+      if (nextBpm > 0) nextBpm = nextBpm * factor;
+    }
+
+    const updatedBeat: BeatData = {
+      ...beat,
+      grid: nextGrid,
+    };
+    const blob = encodeBeatData(updatedBeat);
+    lib.backup(`Adjust beatgrid (${primarySelectedTrack.title || primarySelectedTrack.filename})`);
+    lib.writeBeatGrids(
+      new Map([
+        [
+          primarySelectedTrack.id,
+          { beatData: blob, bpm: nextBpm > 30 && nextBpm < 300 ? nextBpm : undefined },
+        ],
+      ])
+    );
+    refreshLibraryState(lib, currentList);
+    setBandVersion((v) => v + 1);
+    setStatus(
+      `Adjusted beatgrid for "${primarySelectedTrack.title || primarySelectedTrack.filename}" in session (click Save m.db to write).`
     );
   };
 
@@ -2732,6 +2896,141 @@ export default function App() {
       setStatus(`Unlocked Engine DJ beatgrid on ${updated} track(s).`);
     }
   };
+
+  const executeMidiAction = (actionId: MidiActionId) => {
+    if (actionId.startsWith('cue_')) {
+      const idx = Number(actionId.slice(4)) - 1;
+      if (!Number.isNaN(idx) && idx >= 0 && idx < 8) {
+        if (!triggerCuePreviewPad(idx)) {
+          setStatus(`MIDI ${actionId.toUpperCase()}: select a cued track first.`);
+        }
+      }
+      return;
+    }
+    if (actionId === 'play_pause') {
+      void togglePlay();
+      return;
+    }
+    if (actionId === 'stop') {
+      stopPlay();
+      setStatus('MIDI Stop: playback stopped.');
+      return;
+    }
+    if (actionId === 'phrase_prev' || actionId === 'phrase_next') {
+      const audio = audioElRef.current;
+      const baseTrack =
+        (playingTrackId !== null ? rows.find((r) => r.id === playingTrackId) : undefined) ||
+        primarySelectedTrack;
+      if (!baseTrack) return;
+      const bpm = baseTrack.bpmAnalyzed > 40 ? baseTrack.bpmAnalyzed : 120;
+      const stepSec = (60 / bpm) * 4 * Math.max(1, phraseBars || 8);
+      const delta = actionId === 'phrase_next' ? stepSec : -stepSec;
+      const curSec =
+        audio && playingTrackId === baseTrack.id ? audio.currentTime : playPosMs / 1000;
+      const nextSec = Math.max(0, curSec + delta);
+      if (audio && playingTrackId === baseTrack.id && audio.src) {
+        audio.currentTime = nextSec;
+        setPlayPosMs(nextSec * 1000);
+        setStatus(`MIDI Phrase ${actionId === 'phrase_next' ? 'Forward' : 'Back'}: ${fmtTime(nextSec * 1000)}`);
+      } else {
+        void playTrackAt(baseTrack, nextSec);
+      }
+      return;
+    }
+    if (actionId === 'grid_minus_10') {
+      handleAdjustSelectedBeatgrid({ type: 'shift', deltaMs: -10 });
+      return;
+    }
+    if (actionId === 'grid_plus_10') {
+      handleAdjustSelectedBeatgrid({ type: 'shift', deltaMs: 10 });
+      return;
+    }
+    if (actionId === 'grid_beat1') {
+      handleAdjustSelectedBeatgrid({ type: 'set_downbeat' });
+      return;
+    }
+    if (actionId === 'toggle_dual_deck') {
+      setShowDualDeck((v) => !v);
+    }
+  };
+
+  const executeMidiActionRef = useRef(executeMidiAction);
+  executeMidiActionRef.current = executeMidiAction;
+
+  useEffect(() => {
+    midiBindingsRef.current = midiBindings;
+  }, [midiBindings]);
+
+  useEffect(() => {
+    midiLearningRef.current = midiLearningAction;
+  }, [midiLearningAction]);
+
+  useEffect(() => {
+    return () => {
+      midiHandleRef.current?.disconnect();
+      midiHandleRef.current = null;
+    };
+  }, []);
+
+  const handleConnectMidi = useCallback(async () => {
+    midiHandleRef.current?.disconnect();
+    midiHandleRef.current = null;
+    setMidiError(null);
+    const handle = await connectWebMidi(
+      (trigger) => {
+        setLastMidiTrigger(trigger);
+        const learning = midiLearningRef.current;
+        if (learning) {
+          setMidiBindings((prev) => {
+            const next: MidiBindingMap = { ...prev };
+            // Clear any duplicate assignment of the same MIDI control
+            for (const [k, existing] of Object.entries(next)) {
+              if (
+                existing &&
+                existing.channel === trigger.channel &&
+                existing.kind === trigger.kind &&
+                existing.code === trigger.code
+              ) {
+                delete next[k as MidiActionId];
+              }
+            }
+            next[learning] = {
+              channel: trigger.channel,
+              kind: trigger.kind,
+              code: trigger.code,
+              label: trigger.label,
+            };
+            saveMidiBindings(next);
+            return next;
+          });
+          setMidiLearningAction(null);
+          setStatus(`MIDI mapped ${trigger.label} → ${learning}.`);
+          return;
+        }
+        const matched = findActionForTrigger(midiBindingsRef.current, trigger);
+        if (matched) {
+          executeMidiActionRef.current(matched);
+        }
+      },
+      (devs) => {
+        setMidiDevices(devs);
+      }
+    );
+    midiHandleRef.current = handle;
+    if (handle.error) {
+      setMidiConnected(false);
+      setMidiError(handle.error);
+      setStatus(`MIDI: ${handle.error}`);
+    } else {
+      setMidiConnected(true);
+      setMidiDevices(handle.devices);
+      setStatus(
+        handle.devices.length > 0
+          ? `Connected ${handle.devices.length} USB MIDI device(s): ${handle.devices.map((d) => d.name).join(', ')}`
+          : 'Web MIDI active — plug in a USB controller and click Rescan.'
+      );
+    }
+  }, []);
 
   const handleGenerateTickedPlaylists = async (explicitListIds?: number[]) => {
     if (busy) return;
@@ -2824,8 +3123,9 @@ export default function App() {
     }
 
     const ok = await askConfirm(
-      'Add and auto-cue',
-      `${files.length} audio file(s) will be added to your Engine DJ library.\n\nA full backup of m.db is made first, then hot cues are put on the new tracks (${MODE_LABELS[MODES.indexOf(modeKey as (typeof MODES)[number])] || modeKey} mode).\n\nGo ahead?`
+      'Add tracks & update Engine DJ m.db?',
+      `${files.length} audio file(s) will be added to your Engine DJ library (${lib.dbPath || 'm.db'}).\n\nA full backup of m.db is made first, then hot cues are prepared for the new tracks (${MODE_LABELS[MODES.indexOf(modeKey as (typeof MODES)[number])] || modeKey} mode).\n\nMake sure Engine DJ desktop is closed. Update Engine DJ database now?`,
+      { confirmLabel: 'Add & Update m.db' }
     );
     if (!ok) {
       setStatus('Cancelled - nothing added.');
@@ -3328,115 +3628,6 @@ export default function App() {
     );
   };
 
-  const handleDeleteFolderAndSyncDb = async (
-    targetFolderPath?: string,
-    opts?: { trashFolderOnDisk?: boolean }
-  ) => {
-    if (!lib) {
-      showAlert(APP_NAME, 'Load your Engine DJ database first.');
-      return;
-    }
-
-    let folderPath = targetFolderPath?.trim() || '';
-    if (!folderPath) {
-      if (isDesktopApp()) {
-        const picked = await pickDesktopFolder(lib.libraryRoot || undefined);
-        if (!picked) return;
-        folderPath = picked;
-      } else {
-        showAlert(
-          'Select Folder on Desktop',
-          'Pick tracks or a playlist/folder in Dexicon to delete from Engine DJ (m.db), or use the Desktop app to delete entire disk folders + their m.db tracks in one step.',
-          'info'
-        );
-        return;
-      }
-    }
-
-    const matchingTracks = lib.findTracksInFolder(folderPath);
-    const trashDisk = opts?.trashFolderOnDisk !== false && isDesktopApp();
-
-    const ok = await askConfirm(
-      'Delete folder & remove from Engine DJ?',
-      [
-        `Folder: ${folderPath}`,
-        '',
-        `Matching Engine DJ tracks in m.db: ${matchingTracks.length}`,
-        matchingTracks
-          .slice(0, 8)
-          .map((t) => `   • ${t.title || t.filename || t.path}`)
-          .join('\n'),
-        matchingTracks.length > 8 ? `   ... and ${matchingTracks.length - 8} more` : '',
-        '',
-        trashDisk
-          ? 'The folder (and all files inside it) will be moved to Recycle Bin / Trash, AND all matching tracks will be removed from Engine DJ (m.db).'
-          : 'All matching tracks in this folder will be removed from Engine DJ (m.db).',
-        '',
-        'Continue?',
-      ]
-        .filter(Boolean)
-        .join('\n'),
-      { confirmLabel: trashDisk ? 'Delete Folder & Remove from m.db' : 'Remove Folder from m.db', danger: true }
-    );
-    if (!ok) return;
-
-    stopAndClearAudioForIds(new Set(matchingTracks.map((t) => t.id)));
-
-    setProgressState({
-      active: true,
-      label: 'Folder Cleanup',
-      done: 1,
-      total: 3,
-      detail: trashDisk ? `Moving "${folderPath}" to Trash / Recycle Bin...` : 'Preparing Engine DJ database...',
-    });
-    await new Promise((r) => setTimeout(r, 12));
-
-    let diskErrs: string[] = [];
-    let trashedFolder = false;
-    if (trashDisk) {
-      const diskDel = await deleteDesktopDiskPaths([folderPath], lib.libraryRoot, lib.dbPath, false);
-      trashedFolder = diskDel.trashed.length > 0;
-      diskErrs = diskDel.errors;
-    }
-
-    setProgressState({
-      active: true,
-      label: 'Folder Cleanup',
-      done: 2,
-      total: 3,
-      detail: `Removing ${matchingTracks.length} track(s) from Engine DJ m.db...`,
-    });
-    await new Promise((r) => setTimeout(r, 12));
-
-    const { deleted, backup } = lib.deleteTracksByFolderPath(folderPath);
-    const diskRes = await persistDbChanges(backup, {
-      quiet: true,
-      downloadFallbackOnReadonly: true,
-    });
-    setSelectedTracks(new Set());
-    refreshLibraryState(lib, currentList);
-    setProgressState({ active: false, label: '', done: 0, total: 100, detail: '' });
-
-    const saveMsg = diskRes.saved
-      ? 'Saved directly to m.db.'
-      : diskRes.downloaded
-      ? 'Updated m.db was downloaded.'
-      : 'Updated in session.';
-    setStatus(
-      `Removed ${deleted} track(s) from folder "${folderPath}" out of Engine DJ m.db.${
-        trashedFolder ? ' Folder moved to Trash.' : ''
-      }`
-    );
-    showAlert(
-      APP_NAME,
-      `Folder cleanup complete:\n• Engine DJ tracks removed from m.db: ${deleted}${
-        trashedFolder ? '\n• Disk folder moved to Recycle Bin / Trash: Yes' : ''
-      }${diskErrs.length ? `\n• Disk warnings: ${diskErrs.join('; ')}` : ''}\n• ${saveMsg}${
-        backup ? `\n• Backup: ${diskRes.backupPath || backup}` : ''
-      }`
-    );
-  };
-
   const handleFindDuplicates = async (scopeIds?: number[]) => {
     if (!lib) {
       showAlert(APP_NAME, 'Load your Engine DJ database first.');
@@ -3854,7 +4045,7 @@ export default function App() {
     a.href = url;
     a.download = cand.installerName || file.name;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
     setStatus(`Saved update file ${cand.installerName || file.name} from folder.`);
   };
 
@@ -4605,7 +4796,7 @@ export default function App() {
           {showUpdateMenu && (
             <div
               onClick={(e) => e.stopPropagation()}
-              className="absolute right-0 top-full mt-1 w-72 bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 text-[#141b26] dark:text-slate-100 rounded shadow-lg py-1 z-40 text-[13px]"
+              className="absolute right-0 top-full mt-1 w-72 max-h-[calc(100vh-120px)] overflow-y-auto bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 text-[#141b26] dark:text-slate-100 rounded shadow-lg py-1 z-40 text-[13px]"
             >
               <div className="px-3 py-1.5 bg-[#f8fafc] dark:bg-slate-950 border-b border-[#e2e8f0] dark:border-slate-800 text-[11px] text-[#4b586e] dark:text-slate-400">
                 <div className="font-semibold text-[#141b26] dark:text-slate-200">Update folder location:</div>
@@ -4751,6 +4942,27 @@ export default function App() {
               {lib.dirty ? ' · Unsaved m.db edits' : ''}
             </span>
           )}
+          <button
+            type="button"
+            onClick={() => setShowMidiMapper(true)}
+            {...infoTip(
+              'USB MIDI Controller Mapping',
+              'Connect a USB DJ controller or pad grid via Web MIDI and map pads/buttons to Hot Cues 1–8, Transport, Phrase Jumps, Beatgrid Nudges, and Dual Deck.'
+            )}
+            className="px-2 py-0.5 rounded border border-[#cbd5e1] dark:border-slate-700 bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-slate-700 text-[#141b26] dark:text-slate-200 font-medium flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+          >
+            <span
+              className={`inline-block w-2 h-2 rounded-full ${
+                midiConnected && midiDevices.length > 0
+                  ? 'bg-emerald-500'
+                  : midiConnected
+                    ? 'bg-amber-400'
+                    : 'bg-slate-400'
+              }`}
+            />
+            <SlidersHorizontal size={12} />
+            <span>MIDI</span>
+          </button>
           <label
             {...infoTip('Full Screen Mode (F11)', 'Toggles fullscreen presentation while keeping the top database bar and workspace switcher accessible.')}
             className="flex items-center gap-1.5 cursor-pointer whitespace-nowrap text-[#141b26] dark:text-slate-200"
@@ -4765,6 +4977,33 @@ export default function App() {
           </label>
         </div>
       </div>
+
+      {pendingReconnect && (
+        <div className="mx-4 mt-1.5 px-3 py-1.5 rounded border border-[#0891b2]/50 dark:border-cyan-700 bg-[#f0f9ff] dark:bg-cyan-950/40 flex flex-wrap items-center justify-between gap-2 text-[12px] shrink-0 shadow-2xs">
+          <span className="text-[#141b26] dark:text-slate-200 truncate">
+            Saved library ready:{' '}
+            <strong className="font-mono-num text-[#0891b2] dark:text-cyan-400">
+              {pendingReconnect.displayPath}
+            </strong>
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => pendingReconnect.reconnect()}
+              className="rounded bg-[#0891b2] hover:bg-[#0e7490] px-2.5 py-0.5 font-semibold text-white cursor-pointer whitespace-nowrap"
+            >
+              Reconnect
+            </button>
+            <button
+              type="button"
+              onClick={() => setPendingReconnect(null)}
+              className="px-1.5 py-0.5 text-[#4b586e] dark:text-slate-400 hover:text-[#141b26] dark:hover:text-slate-200 cursor-pointer whitespace-nowrap"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
 
       {workspaceMode === 'dexicon' ? (
         <DexiconWorkspace
@@ -4796,9 +5035,12 @@ export default function App() {
           }}
           onSaveToDisk={handleExportDb}
           onPlayTrack={(t) => void playTrackAt(t)}
-          onDeleteTracks={(ids, opts) => handleDeleteTracks(ids, opts)}
-          onDeletePlaylists={(ids, opts) => handleDeletePlaylists(ids, opts)}
-          onDeleteFolder={(folderPath, opts) => handleDeleteFolderAndSyncDb(folderPath, opts)}
+          onDeleteTracks={(ids, opts) =>
+            handleDeleteTracks(ids, { ...opts, deleteDiskFiles: false })
+          }
+          onDeletePlaylists={(ids, opts) =>
+            handleDeletePlaylists(ids, { ...opts, deleteDiskFiles: false })
+          }
           plTicks={plTicks}
           onTogglePlTick={(lid) => togglePlTick(lid)}
           onSetPlTicks={setPlTicks}
@@ -4819,6 +5061,7 @@ export default function App() {
           onImportAudioFiles={() => addFilesInputRef.current?.click()}
           onImportDroppedFiles={(files) => void handleImportFiles(files)}
           onSelectedIdsChange={handleDexiconSelectedIds}
+          audioSources={{ getAudioForTrack, resolveAudioForTrack }}
         />
       ) : workspaceMode === 'playlist_creator' ? (
         <PlaylistCreatorWorkspace
@@ -4929,6 +5172,26 @@ export default function App() {
               className="accent-[#0891b2]"
             />
             <span>Overwrite existing cues</span>
+          </label>
+
+          <label
+            {...infoTip('Genre-Aware Auto-Cue Profiles', GENRE_CUE_PROFILE_SUMMARY)}
+            className="flex items-center gap-1.5 cursor-pointer whitespace-nowrap text-[#141b26] dark:text-slate-200"
+          >
+            <input
+              type="checkbox"
+              checked={Boolean(cfg.genre_auto_profiles)}
+              onChange={(e) => {
+                persistConfig({ genre_auto_profiles: e.target.checked });
+                setStatus(
+                  e.target.checked
+                    ? 'Genre-Aware Auto-Cue Profiles enabled (DnB 16b Double-Drop, House/Techno 16b Club, Hip-Hop/Pop 8b, Disco/Funk 8b).'
+                    : 'Genre-Aware Auto-Cue Profiles disabled (using selected manual preset).'
+                );
+              }}
+              className="accent-[#0891b2]"
+            />
+            <span>Genre-Aware Cues</span>
           </label>
 
           <div className="flex items-center gap-2">
@@ -5947,40 +6210,77 @@ export default function App() {
         </div>
       )}
 
-      {/* Cue Points Strip (hidden in Beatgrid Audit which has its own Before/After CueCanvas inspector) */}
+      {/* Cue Points Strip (hidden in Beatgrid Audit; collapsible when Dual Deck A/B is active) */}
       {workspaceMode !== 'beatgrid_audit' && (
-        <div className="px-4 py-1.5 shrink-0">
-          <CueCanvas
-            cues={selectedTrackCuePreview.cues}
-            total={selectedTrackCuePreview.total}
-            bars={selectedTrackCuePreview.bars}
-            beat={selectedTrackCuePreview.beat}
-            bands={selectedTrackCuePreview.bands}
-            energyRating={selectedTrackCuePreview.energyRating}
-            sections={selectedTrackCuePreview.sections}
-            fluidInfo={selectedTrackCuePreview.fluidInfo}
-            trackSense={selectedTrackCuePreview.trackSense}
-            phraseSyncMatch={selectedTrackCuePreview.phraseSyncMatch}
-            message={selectedTrackCuePreview.message}
-            bgClass="bg-[#ffffff] dark:bg-[#0d1522]"
-            fontSize={cfg.cue_font_size}
-            activeCueIdx={activeCueIdx}
-            waveformTheme={cfg.waveform_theme}
-            showCueBars={cfg.show_cue_bars !== false}
-            gridLocked={Boolean(primarySelectedTrack?.isBeatGridLocked)}
-            playheadSec={
-              playingTrackId !== null && activePreviewTrackId === playingTrackId
-                ? playPosMs / 1000
-                : null
-            }
-            onCueClick={(_secs, idx) => {
-              triggerCuePreviewPad(idx);
-            }}
-            onSeek={(secs) => {
-              if (primarySelectedTrack) playTrackAt(primarySelectedTrack, secs);
-            }}
-          />
-        </div>
+        showDualDeck && !showCueStripWithDualDeck ? (
+          <div className="mx-4 my-1 px-3 py-1 rounded bg-[#ffffff] dark:bg-[#0d1522] border border-[#d6deea] dark:border-slate-700 flex items-center justify-between gap-2 text-[11.5px] shrink-0">
+            <span className="text-[#4b586e] dark:text-slate-400 truncate">
+              <strong className="text-[#0891b2] dark:text-cyan-400 uppercase tracking-wider text-[10.5px] mr-1.5">
+                Cue Strip
+              </strong>
+              Collapsed while Dual Deck A/B is open to keep workspace buttons visible.
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowCueStripWithDualDeck(true)}
+              className="px-2 py-0.5 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#0c4a6e] dark:text-cyan-300 font-medium cursor-pointer whitespace-nowrap shrink-0"
+            >
+              Show Cue Strip
+            </button>
+          </div>
+        ) : (
+          <div className="px-4 py-1.5 shrink-0 space-y-1">
+            {showDualDeck && (
+              <div className="flex items-center justify-end">
+                <button
+                  type="button"
+                  onClick={() => setShowCueStripWithDualDeck(false)}
+                  className="px-2 py-0.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[11px] text-[#4b586e] dark:text-slate-300 cursor-pointer whitespace-nowrap"
+                >
+                  Collapse Cue Strip
+                </button>
+              </div>
+            )}
+            <CueCanvas
+              cues={selectedTrackCuePreview.cues}
+              total={selectedTrackCuePreview.total}
+              bars={selectedTrackCuePreview.bars}
+              beat={selectedTrackCuePreview.beat}
+              bands={selectedTrackCuePreview.bands}
+              energyRating={selectedTrackCuePreview.energyRating}
+              sections={selectedTrackCuePreview.sections}
+              fluidInfo={selectedTrackCuePreview.fluidInfo}
+              trackSense={selectedTrackCuePreview.trackSense}
+              phraseSyncMatch={selectedTrackCuePreview.phraseSyncMatch}
+              loops={selectedTrackCuePreview.loops}
+              rawCueSlots={selectedTrackCuePreview.rawCueSlots}
+              rawLoopSlots={selectedTrackCuePreview.rawLoopSlots}
+              sampleRate={selectedTrackCuePreview.sampleRate}
+              message={selectedTrackCuePreview.message}
+              bgClass="bg-[#ffffff] dark:bg-[#0d1522]"
+              fontSize={cfg.cue_font_size}
+              activeCueIdx={activeCueIdx}
+              waveformTheme={cfg.waveform_theme}
+              showCueBars={cfg.show_cue_bars !== false}
+              gridLocked={Boolean(primarySelectedTrack?.isBeatGridLocked)}
+              playheadSec={
+                playingTrackId !== null && activePreviewTrackId === playingTrackId
+                  ? playPosMs / 1000
+                  : null
+              }
+              onCueClick={(_secs, idx) => {
+                triggerCuePreviewPad(idx);
+              }}
+              onSeek={(secs) => {
+                if (primarySelectedTrack) playTrackAt(primarySelectedTrack, secs);
+              }}
+              onMoveCue={primarySelectedTrack ? handleMoveSelectedCue : undefined}
+              onAdjustBeatgrid={primarySelectedTrack ? handleAdjustSelectedBeatgrid : undefined}
+              onUpdateCues={primarySelectedTrack ? handleUpdateSelectedCues : undefined}
+              onUpdateLoops={primarySelectedTrack ? handleUpdateSelectedLoops : undefined}
+            />
+          </div>
+        )
       )}
 
       {/* Progress Row */}
@@ -6001,16 +6301,32 @@ export default function App() {
       )}
 
       {/* Status Bar */}
-      <footer className="px-4 pb-2 pt-0.5 text-[12px] text-[#4b586e] dark:text-slate-400 truncate shrink-0">
-        {status}
+      <footer className="px-4 pb-2 pt-0.5 text-[12px] text-[#4b586e] dark:text-slate-400 flex items-center justify-between gap-3 shrink-0">
+        <span className="truncate min-w-0">{status}</span>
+        <OfflineIndicator />
       </footer>
 
       {/* Playlist Context Menu */}
       {plContextMenu && (
         <div
           onClick={(e) => e.stopPropagation()}
-          style={{ left: plContextMenu.x, top: plContextMenu.y }}
-          className="fixed z-50 w-64 bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 text-[#141b26] dark:text-slate-100 rounded shadow-lg py-1 text-[13px]"
+          style={{
+            left: Math.max(
+              8,
+              Math.min(
+                plContextMenu.x,
+                (typeof window !== 'undefined' ? window.innerWidth : 1280) - 270
+              )
+            ),
+            top: Math.max(
+              8,
+              Math.min(
+                plContextMenu.y,
+                (typeof window !== 'undefined' ? window.innerHeight : 800) - 310
+              )
+            ),
+          }}
+          className="fixed z-50 w-64 max-h-[calc(100vh-16px)] overflow-y-auto bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 text-[#141b26] dark:text-slate-100 rounded shadow-lg py-1 text-[13px]"
         >
           <button
             type="button"
@@ -6128,6 +6444,7 @@ export default function App() {
           isPlayingTrackId={playingTrackId}
           waveformTheme={cfg.waveform_theme}
           showCueBars={cfg.show_cue_bars !== false}
+          cueFontSize={cfg.cue_font_size}
           onPlayCue={async (tid, secs) => {
             const t = rows.find((r) => r.id === tid);
             if (!t) return false;
@@ -6170,10 +6487,38 @@ export default function App() {
         />
       )}
 
+      <MidiMapperModal
+        open={showMidiMapper}
+        onClose={() => setShowMidiMapper(false)}
+        connected={midiConnected}
+        devices={midiDevices}
+        midiError={midiError}
+        bindings={midiBindings}
+        learningAction={midiLearningAction}
+        lastTrigger={lastMidiTrigger}
+        onConnect={() => void handleConnectMidi()}
+        onStartLearn={(actionId) => setMidiLearningAction(actionId)}
+        onClearBinding={(actionId) => {
+          setMidiBindings((prev) => {
+            const next = { ...prev };
+            delete next[actionId];
+            saveMidiBindings(next);
+            return next;
+          });
+        }}
+        onResetAll={() => {
+          clearMidiBindings();
+          setMidiBindings({});
+          setMidiLearningAction(null);
+          setStatus('Cleared all USB MIDI mappings.');
+        }}
+        onTestAction={(actionId) => executeMidiAction(actionId)}
+      />
+
       {libraryPickerModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 dark:bg-slate-950/75 backdrop-blur-[1px] p-4">
-          <div className="w-full max-w-lg rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 shadow-xl overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-[#e2e8f0] dark:border-slate-800">
+          <div className="w-full max-w-lg max-h-[90vh] rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 shadow-xl flex flex-col overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-[#e2e8f0] dark:border-slate-800 shrink-0">
               <h2 className="text-[15px] font-semibold text-[#141b26] dark:text-slate-100">
                 {libraryPickerModal.title}
               </h2>
@@ -6181,7 +6526,7 @@ export default function App() {
                 {libraryPickerModal.subtitle}
               </p>
             </div>
-            <div className="max-h-[320px] overflow-y-auto divide-y divide-[#e2e8f0] dark:divide-slate-800">
+            <div className="flex-1 min-h-0 max-h-[320px] overflow-y-auto divide-y divide-[#e2e8f0] dark:divide-slate-800">
               {libraryPickerModal.items.map((item) => (
                 <button
                   key={item.label}
@@ -6202,7 +6547,7 @@ export default function App() {
                 </button>
               ))}
             </div>
-            <div className="px-5 py-3 bg-[#f4f6fa] dark:bg-slate-950 border-t border-[#e2e8f0] dark:border-slate-800 flex justify-end">
+            <div className="px-5 py-3 bg-[#f4f6fa] dark:bg-slate-950 border-t border-[#e2e8f0] dark:border-slate-800 flex justify-end shrink-0">
               <button
                 type="button"
                 onClick={() => setLibraryPickerModal(null)}
@@ -6215,35 +6560,10 @@ export default function App() {
         </div>
       )}
 
-      {pendingReconnect && (
-        <div className="fixed bottom-9 left-4 z-40 flex items-center gap-3 rounded border border-[#0891b2]/50 dark:border-cyan-700 bg-[#ffffff] dark:bg-slate-900 px-3.5 py-2 text-[12px] shadow-md">
-          <span className="text-[#141b26] dark:text-slate-200">
-            Saved library ready:{' '}
-            <strong className="font-mono-num text-[#0891b2] dark:text-cyan-400">
-              {pendingReconnect.displayPath}
-            </strong>
-          </span>
-          <button
-            type="button"
-            onClick={() => pendingReconnect.reconnect()}
-            className="rounded bg-[#0891b2] hover:bg-[#0e7490] px-2.5 py-1 font-semibold text-white cursor-pointer"
-          >
-            Reconnect
-          </button>
-          <button
-            type="button"
-            onClick={() => setPendingReconnect(null)}
-            className="text-[#4b586e] dark:text-slate-400 hover:text-[#141b26] dark:hover:text-slate-200 cursor-pointer"
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
-
       {showFolderUpdateModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 dark:bg-slate-950/75 backdrop-blur-[1px] p-4">
-          <div className="w-full max-w-lg rounded-lg bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 shadow-xl overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-[#e2e8f0] dark:border-slate-800 flex items-center justify-between">
+          <div className="w-full max-w-lg max-h-[90vh] rounded-lg bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 shadow-xl flex flex-col overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-[#e2e8f0] dark:border-slate-800 flex items-center justify-between shrink-0">
               <div>
                 <h2 className="text-[15px] font-semibold text-[#141b26] dark:text-slate-100">
                   Update from folder or file
@@ -6261,7 +6581,7 @@ export default function App() {
               </button>
             </div>
 
-            <div className="px-5 py-4 space-y-3 text-[13px] text-[#141b26] dark:text-slate-200">
+            <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-3 text-[13px] text-[#141b26] dark:text-slate-200">
               <div className="rounded bg-[#f8fafc] dark:bg-slate-800/80 border border-[#d6deea] dark:border-slate-700 px-3 py-2 text-[12px] text-[#4b586e] dark:text-slate-400">
                 <div>
                   Configured path:{' '}
@@ -6336,7 +6656,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="px-5 py-3 bg-[#f4f6fa] dark:bg-slate-950 border-t border-[#e2e8f0] dark:border-slate-800 flex justify-end">
+            <div className="px-5 py-3 bg-[#f4f6fa] dark:bg-slate-950 border-t border-[#e2e8f0] dark:border-slate-800 flex justify-end shrink-0">
               <button
                 type="button"
                 onClick={() => setShowFolderUpdateModal(false)}
@@ -6356,9 +6676,9 @@ export default function App() {
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 shadow-xl overflow-hidden"
+            className="w-full max-w-md max-h-[90vh] rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 shadow-xl flex flex-col overflow-hidden"
           >
-            <div className="px-5 py-3.5 border-b border-[#e2e8f0] dark:border-slate-800 flex items-center justify-between">
+            <div className="px-5 py-3.5 border-b border-[#e2e8f0] dark:border-slate-800 flex items-center justify-between shrink-0">
               <h2 className="text-[15px] font-semibold text-[#141b26] dark:text-slate-100 flex items-center gap-2">
                 <HelpCircle size={16} className="text-[#0891b2] dark:text-cyan-400" />
                 DJ Deck &amp; Cue Keyboard Shortcuts
@@ -6371,7 +6691,7 @@ export default function App() {
                 ✕
               </button>
             </div>
-            <div className="p-5 space-y-2.5 text-[12.5px] text-[#141b26] dark:text-slate-200">
+            <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-2.5 text-[12.5px] text-[#141b26] dark:text-slate-200">
               {[
                 ['1 – 8', 'Trigger & preview Hot Cue pad 1–8'],
                 ['Space / K', 'Play / Pause active track'],
@@ -6395,7 +6715,7 @@ export default function App() {
                 </div>
               ))}
             </div>
-            <div className="px-5 py-3 bg-[#f4f6fa] dark:bg-slate-950 border-t border-[#e2e8f0] dark:border-slate-800 flex justify-end">
+            <div className="px-5 py-3 bg-[#f4f6fa] dark:bg-slate-950 border-t border-[#e2e8f0] dark:border-slate-800 flex justify-end shrink-0">
               <button
                 type="button"
                 onClick={() => setShowShortcutsModal(false)}
@@ -6409,7 +6729,6 @@ export default function App() {
       )}
 
       <ConfirmModal dialog={dialog} onClose={() => setDialog(null)} />
-      <OfflineIndicator />
       <InfoTooltipLayer />
     </div>
   );

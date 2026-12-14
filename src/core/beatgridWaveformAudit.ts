@@ -30,7 +30,13 @@ import {
   encodeQuickCues,
   qUncompress,
 } from './engineLib';
-import type { AudioSourceMap, CuePreviewTuple } from './planRunner';
+import {
+  analyzeLoudnessAndSilence,
+  detectMusicalKeyFromAudio,
+  type DetectedKeyResult,
+  type LoudnessAuditMetrics,
+} from './audioAnalysis';
+import { keyName, type AudioSourceMap, type CuePreviewTuple } from './planRunner';
 
 export type AuditIssueKind =
   | 'missing_beatgrid'
@@ -41,7 +47,13 @@ export type AuditIssueKind =
   | 'missing_overview_waveform'
   | 'corrupt_overview_waveform'
   | 'waveform_span_mismatch'
-  | 'locked_beatgrid';
+  | 'locked_beatgrid'
+  | 'missing_key'
+  | 'key_mismatch'
+  | 'loudness_quiet'
+  | 'loudness_clipping'
+  | 'leading_silence'
+  | 'trailing_silence';
 
 export interface AuditIssueItem {
   kind: AuditIssueKind;
@@ -89,6 +101,10 @@ export interface AuditTrackResult {
   proposedQuickCuesBlob: Uint8Array | null;
   proposedLengthSec: number | null;
   proposedTrackBpm: number | null;
+  currentKey: number | null;
+  detectedKey: DetectedKeyResult | null;
+  proposedKey: number | null;
+  loudness: LoudnessAuditMetrics | null;
 
   authorize: boolean;
   authorizeSnapCues: boolean;
@@ -97,6 +113,8 @@ export interface AuditTrackResult {
 export interface AuditOptions {
   checkBeatgrid: boolean;
   checkWaveform: boolean;
+  checkKey?: boolean;
+  checkLoudness?: boolean;
   defaultSnapCues: boolean;
   respectBeatgridLock?: boolean;
 }
@@ -253,11 +271,20 @@ export async function auditPlaylistTracks(
     let audioBands: energy.BandCurves | null = null;
     const cacheKey = `track_${t.id}_${t.path}`;
 
+    const needsPcm = Boolean(opts.checkKey || opts.checkLoudness);
+
     if (src) {
       const existingCached = energy.bandsForTrack(cacheKey);
       if (existingCached && existingCached.tempoEnv && existingCached.wavePeak) {
         audioBands = existingCached;
         checkedWithAudio = true;
+        if (needsPcm && !audioBuffer && src.blob) {
+          try {
+            audioBuffer = await energy.decodeAudioBlob(src.blob);
+          } catch {
+            // keep bands-only check
+          }
+        }
       } else {
         try {
           if (!audioBuffer && src.blob) {
@@ -314,6 +341,9 @@ export async function auditPlaylistTracks(
     let proposedTrackDataBlob: Uint8Array | null = null;
     let proposedLengthSec: number | null = null;
     let proposedTrackBpm: number | null = null;
+    let proposedKey: number | null = null;
+    let detectedKey: DetectedKeyResult | null = null;
+    let loudness: LoudnessAuditMetrics | null = null;
     let proposedBpm = currentBpm;
     let proposedOriginMs = currentOriginMs;
     let phaseDeltaMs = 0;
@@ -626,6 +656,85 @@ export async function auditPlaylistTracks(
       }
     }
 
+    // ---------------- Audio Musical Key Detection (Camelot Repair) ----------------
+    if (opts.checkKey) {
+      if (audioBuffer) {
+        detectedKey = detectMusicalKeyFromAudio(audioBuffer);
+      }
+      const hasDbKey = t.key !== null && t.key !== undefined && t.key >= 0 && t.key < 24;
+      if (!hasDbKey) {
+        if (detectedKey) {
+          proposedKey = detectedKey.keyIndex;
+          issues.push({
+            kind: 'missing_key',
+            severity: 'warn',
+            label: `Key Missing → ${detectedKey.camelot}`,
+            detail: `Detected ${detectedKey.camelot} (${detectedKey.musicalName}) from audio (${Math.round(detectedKey.confidence * 100)}% confidence)`,
+            fixable: true,
+          });
+        } else {
+          issues.push({
+            kind: 'missing_key',
+            severity: 'info',
+            label: 'Key Missing (DB)',
+            detail: 'No Camelot/musical key saved in Engine DJ m.db (attach audio file to auto-detect)',
+            fixable: false,
+          });
+        }
+      } else if (detectedKey && detectedKey.keyIndex !== t.key && detectedKey.confidence >= 0.56) {
+        const dbCamelot = keyName(t.key) || `#${t.key}`;
+        proposedKey = detectedKey.keyIndex;
+        issues.push({
+          kind: 'key_mismatch',
+          severity: 'warn',
+          label: `Key ${dbCamelot} → ${detectedKey.camelot}`,
+          detail: `Audio harmonic profile detected ${detectedKey.camelot} (${detectedKey.musicalName}, ${Math.round(detectedKey.confidence * 100)}% conf) vs DB ${dbCamelot}`,
+          fixable: true,
+        });
+      }
+    }
+
+    // ---------------- Loudness (LUFS), Clipping & Dead-Silence Audit ----------------
+    if (opts.checkLoudness && audioBuffer) {
+      loudness = analyzeLoudnessAndSilence(audioBuffer);
+      if (loudness.isQuiet) {
+        issues.push({
+          kind: 'loudness_quiet',
+          severity: 'warn',
+          label: `Quiet (${loudness.integratedLufs.toFixed(1)} LUFS)`,
+          detail: `Integrated loudness ${loudness.integratedLufs.toFixed(1)} LUFS (Peak ${loudness.peakDbfs.toFixed(1)} dBFS) — may sound noticeably quieter than club tracks on decks`,
+          fixable: false,
+        });
+      }
+      if (loudness.isClipping) {
+        issues.push({
+          kind: 'loudness_clipping',
+          severity: 'error',
+          label: `Clipping (${loudness.peakDbfs.toFixed(1)} dBFS)`,
+          detail: `${loudness.clippedSamples.toLocaleString()} clipped sample(s), max run ${loudness.maxConsecutiveClips}, loudness ${loudness.integratedLufs.toFixed(1)} LUFS`,
+          fixable: false,
+        });
+      }
+      if (loudness.hasLongLeadingSilence) {
+        issues.push({
+          kind: 'leading_silence',
+          severity: 'warn',
+          label: `Intro Silence ${loudness.leadingSilenceSec.toFixed(1)}s`,
+          detail: `${loudness.leadingSilenceSec.toFixed(1)} seconds of dead air (<-55 dBFS) at start of audio before first transient`,
+          fixable: false,
+        });
+      }
+      if (loudness.hasLongTrailingSilence) {
+        issues.push({
+          kind: 'trailing_silence',
+          severity: 'info',
+          label: `Outro Silence ${loudness.trailingSilenceSec.toFixed(1)}s`,
+          detail: `${loudness.trailingSilenceSec.toFixed(1)} seconds of silence at end of audio file`,
+          fixable: false,
+        });
+      }
+    }
+
     // Build proposed cue re-alignment blob if beatgrid changes and track has existing cues
     const { cues, bars: beforeCueBars, totalActive: cueCount } = cuesToPreviewTuples(
       pd?.quickCues || null,
@@ -654,12 +763,14 @@ export async function auditPlaylistTracks(
         proposedOverviewBlob ||
         proposedTrackDataBlob ||
         proposedTrackBpm ||
-        proposedLengthSec
+        proposedLengthSec ||
+        proposedKey !== null
     );
 
     const fixableIssues = issues.filter((it) => it.fixable);
+    const warnOrErrIssues = issues.filter((it) => it.severity === 'error' || it.severity === 'warn');
     const status: AuditTrackResult['status'] =
-      fixableIssues.length > 0
+      fixableIssues.length > 0 || warnOrErrIssues.length > 0
         ? 'needs_fix'
         : !checkedWithAudio
         ? 'missing_audio'
@@ -700,6 +811,10 @@ export async function auditPlaylistTracks(
       proposedQuickCuesBlob,
       proposedLengthSec,
       proposedTrackBpm,
+      currentKey: t.key ?? null,
+      detectedKey,
+      proposedKey,
+      loudness,
       authorize: canApplyFix,
       authorizeSnapCues: opts.defaultSnapCues && Boolean(proposedQuickCuesBlob),
     });
@@ -722,6 +837,7 @@ export function applyAuthorizedAuditFixes(
   waveformsFixed: number;
   lengthsSynced: number;
   cuesRealigned: number;
+  keysFixed: number;
   backup: string | null;
 } {
   const authorized = results.filter((r) => r.authorize && r.canApplyFix);
@@ -732,11 +848,12 @@ export function applyAuthorizedAuditFixes(
       waveformsFixed: 0,
       lengthsSynced: 0,
       cuesRealigned: 0,
+      keysFixed: 0,
       backup: null,
     };
   }
 
-  const backup = lib.backup();
+  const backup = lib.backup(`Beatgrid, Waveform & Key Audit (${authorized.length} tracks)`);
   const payloadMap = new Map<
     number,
     {
@@ -746,6 +863,7 @@ export function applyAuthorizedAuditFixes(
       quickCues?: Uint8Array | null;
       bpm?: number | null;
       lengthSec?: number | null;
+      key?: number | null;
     }
   >();
 
@@ -757,6 +875,7 @@ export function applyAuthorizedAuditFixes(
       quickCues: r.authorizeSnapCues ? r.proposedQuickCuesBlob : null,
       bpm: r.proposedTrackBpm,
       lengthSec: r.proposedLengthSec,
+      key: r.proposedKey,
     });
   }
 
@@ -774,6 +893,7 @@ export async function applyAuthorizedAuditFixesAsync(
   waveformsFixed: number;
   lengthsSynced: number;
   cuesRealigned: number;
+  keysFixed: number;
   backup: string | null;
 }> {
   const authorized = results.filter((r) => r.authorize && r.canApplyFix);
@@ -784,6 +904,7 @@ export async function applyAuthorizedAuditFixesAsync(
       waveformsFixed: 0,
       lengthsSynced: 0,
       cuesRealigned: 0,
+      keysFixed: 0,
       backup: null,
     };
   }
@@ -792,12 +913,13 @@ export async function applyAuthorizedAuditFixesAsync(
   progress?.(0, totalSteps, 'Creating safety backup of Engine DJ m.db...');
   await new Promise((r) => setTimeout(r, 12));
 
-  const backup = lib.backup();
+  const backup = lib.backup(`Beatgrid, Waveform & Key Audit (${authorized.length} tracks)`);
   let updatedTracks = 0;
   let beatGridsFixed = 0;
   let waveformsFixed = 0;
   let lengthsSynced = 0;
   let cuesRealigned = 0;
+  let keysFixed = 0;
 
   const chunkSize = authorized.length <= 12 ? 1 : 3;
   for (let i = 0; i < authorized.length; i += chunkSize) {
@@ -811,6 +933,7 @@ export async function applyAuthorizedAuditFixesAsync(
         quickCues?: Uint8Array | null;
         bpm?: number | null;
         lengthSec?: number | null;
+        key?: number | null;
       }
     >();
 
@@ -822,6 +945,7 @@ export async function applyAuthorizedAuditFixesAsync(
         quickCues: r.authorizeSnapCues ? r.proposedQuickCuesBlob : null,
         bpm: r.proposedTrackBpm,
         lengthSec: r.proposedLengthSec,
+        key: r.proposedKey,
       });
     }
 
@@ -831,6 +955,7 @@ export async function applyAuthorizedAuditFixesAsync(
     waveformsFixed += res.waveformsFixed;
     lengthsSynced += res.lengthsSynced;
     cuesRealigned += res.cuesRealigned;
+    keysFixed += res.keysFixed;
 
     const doneCount = Math.min(authorized.length, i + chunk.length);
     const lastTrack = chunk[chunk.length - 1];
@@ -849,6 +974,7 @@ export async function applyAuthorizedAuditFixesAsync(
     waveformsFixed,
     lengthsSynced,
     cuesRealigned,
+    keysFixed,
     backup,
   };
 }

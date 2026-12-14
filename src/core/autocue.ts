@@ -604,7 +604,10 @@ export function findAnchors(
   if (best) out.breakdown = barPos(best[0]);
 
   const tailSlice = levels.slice(-Math.max(2, Math.floor(nBars / 20)));
-  const floor = tailSlice.length ? Math.min(...tailSlice) : 0.0;
+  let floor = tailSlice.length ? tailSlice[0] : 0.0;
+  for (let i = 1; i < tailSlice.length; i++) {
+    if (tailSlice[i] < floor) floor = tailSlice[i];
+  }
   let fade: number | null = null;
   for (let i = nBars - 1; i > 0; i--) {
     if (levels[i] > Math.max(0.15, floor + 0.1)) {
@@ -701,8 +704,12 @@ export function detectSections(
     const seg = levels.slice(Math.max(0, i - 1), Math.min(n, i + 2));
     smooth.push(seg.reduce((a, b) => a + b, 0) / seg.length);
   }
-  const loud = Math.max(...smooth);
-  const quiet = Math.min(...smooth);
+  let loud = smooth[0];
+  let quiet = smooth[0];
+  for (let i = 1; i < smooth.length; i++) {
+    if (smooth[i] > loud) loud = smooth[i];
+    if (smooth[i] < quiet) quiet = smooth[i];
+  }
   const span = Math.max(1e-6, loud - quiet);
   const norm = smooth.map((v) => (v - quiet) / span);
 
@@ -942,7 +949,7 @@ export function arrangementPoints(
   let sections = detectSections(beat, samples, minBars, maxBars);
   if (!sections.length) sections = fallbackSections(beat);
   const beats = beatTimes(beat);
-  if (!beats.length) return [];
+  if (beats.length < 2) return [];
   const step = beats[1][0] - beats[0][0];
   const bar = step * BEATS_PER_BAR;
   const nBars = Math.max(1, Math.floor(beats.length / BEATS_PER_BAR));
@@ -952,7 +959,11 @@ export function arrangementPoints(
   let norm: number[] = [];
   let mid = 0.5;
   if (levels.length) {
-    const loud = Math.max(...levels) || 1.0;
+    let maxLvl = 0;
+    for (let i = 0; i < levels.length; i++) {
+      if (levels[i] > maxLvl) maxLvl = levels[i];
+    }
+    const loud = maxLvl || 1.0;
     norm = levels.map((v) => v / loud);
     mid = median(norm);
   }
@@ -1214,7 +1225,7 @@ function templateCues(
 ): { label: string; pos: number }[] {
   const anchors = findAnchors(beat, samples, o.breakdown_min_bars ?? 16);
   const beats = beatTimes(beat);
-  if (!beats.length) return [];
+  if (beats.length < 2) return [];
   const step = beats[1][0] - beats[0][0];
   const length = beat.length || beats[beats.length - 1][0];
   const cues: { label: string; pos: number }[] = [];
