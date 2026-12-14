@@ -97,13 +97,16 @@ export interface ElectronEngineAPI {
   downloadUpdateToFolder?: (
     downloadUrl: string,
     folderPath?: string,
-    expectedSha256?: string
+    expectedSha256?: string,
+    fallbackUrls?: string[]
   ) => Promise<{
     ok: boolean;
     filePath?: string;
     folderPath?: string;
     filename?: string;
     sha256Match?: boolean;
+    usedUrl?: string;
+    usedFallback?: boolean;
     error?: string;
   }>;
   isFullScreen?: () => Promise<boolean>;

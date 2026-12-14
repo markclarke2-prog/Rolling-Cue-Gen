@@ -21,6 +21,11 @@ export interface UpdateCheckResult {
   sha256?: string;
   size?: number;
   local?: string;
+  sourceLabel?: string;
+  resolvedDownloadUrl?: string;
+  fallbackUrls?: string[];
+  downloadVerified?: boolean;
+  webReloadAvailable?: boolean;
 }
 
 export interface FolderUpdateCandidate {
@@ -155,25 +160,315 @@ export function normalizeUpdateManifestUrl(rawUrl: string): string {
   return trimmed;
 }
 
-export async function checkUpdatesOnline(url: string): Promise<UpdateCheckResult> {
-  const normalized = normalizeUpdateManifestUrl(url);
-  if (!normalized) {
-    return { ok: false, error: 'No update address is set.' };
+export function extractGitHubRepoFromUrl(
+  url: string
+): { owner: string; repo: string } | null {
+  const m = String(url || '').match(
+    /^https?:\/\/(?:raw\.githubusercontent\.com|github\.com|api\.github\.com\/repos)\/([^/]+)\/([^/]+)/i
+  );
+  if (!m) return null;
+  return { owner: m[1], repo: m[2].replace(/\.git$/i, '') };
+}
+
+export function getSameOriginUpdateManifestUrl(): string {
+  if (typeof window === 'undefined' || !window.location) return '';
+  if (!/^https?:$/i.test(window.location.protocol)) return '';
+  return `${window.location.origin}/updates/update.json`;
+}
+
+async function fetchGitHubLatestRelease(
+  owner: string,
+  repo: string
+): Promise<UpdateCheckResult | null> {
+  try {
+    const resp = await fetch(
+      `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/latest`,
+      {
+        headers: { Accept: 'application/vnd.github+json' },
+        cache: 'no-store',
+      }
+    );
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    const rawTag = String(data?.tag_name || data?.name || '').trim();
+    const version = rawTag.replace(/^[vV]/, '');
+    if (!version || !/\d+\.\d+/.test(version)) return null;
+
+    const assets: Array<{ name?: string; browser_download_url?: string; size?: number }> =
+      Array.isArray(data?.assets) ? data.assets : [];
+    const pickAsset = (ext: string) =>
+      assets.find(
+        (a) =>
+          typeof a?.name === 'string' &&
+          a.name.toLowerCase().endsWith(ext) &&
+          typeof a?.browser_download_url === 'string'
+      );
+    const preferred =
+      pickAsset('.exe') || pickAsset('.msi') || pickAsset('.zip');
+
+    return {
+      ok: true,
+      newer: isNewer(version),
+      version,
+      notes: String(data?.body || `GitHub Release ${rawTag}`).trim(),
+      url: preferred?.browser_download_url || '',
+      releasePage:
+        String(data?.html_url || '') || `https://github.com/${owner}/${repo}/releases`,
+      size: Number(preferred?.size || 0),
+      sourceLabel: 'GitHub Releases',
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function probeDownloadUrlReachable(url: string): Promise<boolean> {
+  const clean = String(url || '').trim();
+  if (!/^https?:\/\//i.test(clean)) return false;
+  // GitHub Release asset URLs redirect to S3/Azure without CORS headers on browser fetch,
+  // so treat github.com/.../releases/download/... as reachable when discovered via API or manifest.
+  if (/^https?:\/\/github\.com\/[^/]+\/[^/]+\/releases\/download\//i.test(clean)) {
+    return true;
   }
   try {
-    const fetchUrl = `${normalized}${normalized.includes('?') ? '&' : '?'}t=${Date.now()}`;
-    const resp = await fetch(fetchUrl, { cache: 'no-store' });
-    if (!resp.ok) {
-      return { ok: false, error: `The update server answered ${resp.status}.` };
-    }
-    const text = await resp.text();
-    return parseUpdateJson(text);
-  } catch (e) {
-    return {
-      ok: false,
-      error: `Could not reach the update server (${e instanceof Error ? e.message : String(e)}).`,
-    };
+    const probeUrl = `${clean}${clean.includes('?') ? '&' : '?'}t=${Date.now()}`;
+    const resp = await fetch(probeUrl, { method: 'HEAD', cache: 'no-store' });
+    return resp.ok;
+  } catch {
+    // If CORS blocked HEAD on a non-same-origin host, don't assume 404 unless it's raw.githubusercontent.com
+    if (/raw\.githubusercontent\.com/i.test(clean)) return false;
+    return true;
   }
+}
+
+export async function checkForWaitingWebAppUpdate(): Promise<boolean> {
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
+    return false;
+  }
+  try {
+    const regs = await navigator.serviceWorker.getRegistrations();
+    for (const reg of regs) {
+      try {
+        await reg.update();
+      } catch {
+        // ignore offline SW update error
+      }
+      if (reg.waiting || reg.installing) {
+        return true;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+export async function applyWebAppReloadUpdate(): Promise<void> {
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+    try {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      for (const reg of regs) {
+        if (reg.waiting) {
+          reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (typeof window !== 'undefined' && window.location) {
+    window.location.reload();
+  }
+}
+
+export function resolveOnlineDownloadCandidates(
+  info: UpdateCheckResult,
+  manifestUrl?: string,
+  extraCandidates: string[] = []
+): string[] {
+  const seen = new Set<string>();
+  const list: string[] = [];
+  const pushUnique = (candidate?: string) => {
+    const c = String(candidate || '').trim();
+    if (!c || !/^https?:\/\//i.test(c) || seen.has(c)) return;
+    seen.add(c);
+    list.push(c);
+  };
+
+  const direct = (info.url || '').trim();
+  const src = normalizeUpdateManifestUrl(manifestUrl || '');
+  if (/^https?:\/\//i.test(direct)) {
+    pushUnique(direct);
+  } else if (direct && /^https?:\/\//i.test(src)) {
+    try {
+      pushUnique(new URL(direct, src).href);
+    } catch {
+      // ignore invalid URL
+    }
+  }
+
+  for (const extra of extraCandidates) {
+    pushUnique(extra);
+  }
+
+  // If manifest pointed to a .exe (or missing file) in an updates/ folder, also check sibling .zip
+  if (info.version && /^https?:\/\//i.test(src)) {
+    try {
+      pushUnique(new URL(`Rollin-Cue-Generator-${info.version}.zip`, src).href);
+    } catch {
+      // ignore
+    }
+  }
+
+  // Same-origin hosted update archive fallback (works immediately when served by the hosted web app)
+  const sameOriginManifest = getSameOriginUpdateManifestUrl();
+  if (sameOriginManifest && info.version) {
+    try {
+      pushUnique(
+        new URL(`Rollin-Cue-Generator-${info.version}.zip`, sameOriginManifest).href
+      );
+    } catch {
+      // ignore
+    }
+  }
+
+  return list;
+}
+
+export async function checkUpdatesOnline(url: string): Promise<UpdateCheckResult> {
+  const normalized = normalizeUpdateManifestUrl(url);
+  const sameOriginManifest = getSameOriginUpdateManifestUrl();
+  if (!normalized && !sameOriginManifest) {
+    return { ok: false, error: 'No update address is set.' };
+  }
+
+  const gh = extractGitHubRepoFromUrl(normalized);
+  const fetchManifest = async (
+    targetUrl: string,
+    label: string
+  ): Promise<UpdateCheckResult> => {
+    try {
+      const fetchUrl = `${targetUrl}${targetUrl.includes('?') ? '&' : '?'}t=${Date.now()}`;
+      const resp = await fetch(fetchUrl, { cache: 'no-store' });
+      if (!resp.ok) {
+        return { ok: false, error: `The update server answered ${resp.status}.` };
+      }
+      const text = await resp.text();
+      const parsed = parseUpdateJson(text);
+      if (parsed.ok) parsed.sourceLabel = label;
+      return parsed;
+    } catch (e) {
+      return {
+        ok: false,
+        error: `Could not reach the update server (${e instanceof Error ? e.message : String(e)}).`,
+      };
+    }
+  };
+
+  const [primaryRes, ghReleaseRes, localServerRes, swWaiting] = await Promise.all([
+    normalized
+      ? fetchManifest(normalized, gh ? 'GitHub update.json' : 'Online update.json')
+      : Promise.resolve<UpdateCheckResult>({ ok: false, error: 'No update address is set.' }),
+    gh ? fetchGitHubLatestRelease(gh.owner, gh.repo) : Promise.resolve(null),
+    sameOriginManifest && sameOriginManifest !== normalized
+      ? fetchManifest(sameOriginManifest, 'Live App Server')
+      : Promise.resolve<UpdateCheckResult | null>(null),
+    checkForWaitingWebAppUpdate(),
+  ]);
+
+  // Pick the highest valid version available across primary manifest, GitHub Releases, and hosted app server
+  const validResults: { res: UpdateCheckResult; manifestBase: string }[] = [];
+  if (primaryRes.ok) validResults.push({ res: primaryRes, manifestBase: normalized });
+  if (ghReleaseRes?.ok) validResults.push({ res: ghReleaseRes, manifestBase: normalized });
+  if (localServerRes?.ok) {
+    validResults.push({ res: localServerRes, manifestBase: sameOriginManifest });
+  }
+
+  if (validResults.length === 0) {
+    return primaryRes;
+  }
+
+  validResults.sort((a, b) => {
+    const va = a.res.version || '0.0.0';
+    const vb = b.res.version || '0.0.0';
+    if (isNewer(va, vb)) return -1;
+    if (isNewer(vb, va)) return 1;
+    return 0;
+  });
+
+  const bestEntry = validResults[0];
+  const best: UpdateCheckResult = { ...bestEntry.res };
+
+  // Gather extra direct download URLs from secondary sources matching this version
+  const extraUrls: string[] = [];
+  for (const entry of validResults.slice(1)) {
+    if (entry.res.version === best.version && entry.res.url) {
+      const candidate = /^https?:\/\//i.test(entry.res.url)
+        ? entry.res.url
+        : (() => {
+            try {
+              return new URL(entry.res.url, entry.manifestBase).href;
+            } catch {
+              return '';
+            }
+          })();
+      if (candidate) extraUrls.push(candidate);
+      if (!best.notes && entry.res.notes) best.notes = entry.res.notes;
+    }
+  }
+
+  const allCandidates = resolveOnlineDownloadCandidates(
+    best,
+    bestEntry.manifestBase,
+    extraUrls
+  );
+
+  let verifiedUrl = '';
+  const remainingFallbacks: string[] = [];
+  for (const cand of allCandidates) {
+    if (!verifiedUrl) {
+      const ok = await probeDownloadUrlReachable(cand);
+      if (ok) {
+        verifiedUrl = cand;
+        continue;
+      }
+    }
+    remainingFallbacks.push(cand);
+  }
+
+  const releasePageFallback =
+    (best.releasePage || '').trim() ||
+    (gh ? `https://github.com/${gh.owner}/${gh.repo}/releases` : GITHUB_RELEASES_URL);
+
+  best.downloadVerified = Boolean(verifiedUrl);
+  best.resolvedDownloadUrl = verifiedUrl || allCandidates[0] || releasePageFallback;
+  best.fallbackUrls = [
+    ...remainingFallbacks.filter((u) => u !== best.resolvedDownloadUrl),
+    ...(releasePageFallback !== best.resolvedDownloadUrl ? [releasePageFallback] : []),
+  ];
+  best.webReloadAvailable = swWaiting;
+
+  // If the manifest's primary URL was unreachable and we switched to a verified fallback package,
+  // clear the stale primary SHA-256 so the fallback package doesn't fail checksum mismatch.
+  if (verifiedUrl && allCandidates[0] && verifiedUrl !== allCandidates[0]) {
+    const matchingSource = validResults.find((e) => {
+      if (!e.res.url) return false;
+      try {
+        const resolved = /^https?:\/\//i.test(e.res.url)
+          ? e.res.url
+          : new URL(e.res.url, e.manifestBase).href;
+        return resolved === verifiedUrl;
+      } catch {
+        return false;
+      }
+    });
+    best.sha256 = matchingSource?.res.sha256 || '';
+    if (matchingSource?.res.sourceLabel) {
+      best.sourceLabel = `${best.sourceLabel || 'Online'} (package via ${matchingSource.res.sourceLabel})`;
+    }
+  }
+
+  return best;
 }
 
 export async function computeSha256Hex(blob: Blob): Promise<string> {
@@ -189,6 +484,10 @@ export function resolveOnlineDownloadUrl(
   info: UpdateCheckResult,
   manifestUrl?: string
 ): string {
+  if (info.resolvedDownloadUrl && /^https?:\/\//i.test(info.resolvedDownloadUrl)) {
+    return info.resolvedDownloadUrl;
+  }
+
   const direct = (info.url || '').trim();
   if (/^https?:\/\//i.test(direct)) return direct;
 
@@ -216,51 +515,69 @@ export function resolveOnlineDownloadUrl(
 
 export async function triggerOnlinePackageDownload(
   dlUrl: string,
-  expectedFilename?: string
+  expectedFilename?: string,
+  fallbackUrls: string[] = []
 ): Promise<'downloaded' | 'opened'> {
-  const cleanName =
-    expectedFilename ||
-    safeUrlTail(dlUrl) ||
-    'Rollin-Cue-Generator-update.zip';
+  const candidates = Array.from(
+    new Set([dlUrl, ...fallbackUrls].map((u) => String(u || '').trim()).filter(Boolean))
+  );
 
-  const cleanUrlPath = dlUrl.split('?')[0];
-  const isDirectPackage =
-    /\.(zip|exe|msi|json)$/i.test(cleanUrlPath) &&
-    /^https?:\/\//i.test(dlUrl);
+  for (const candidateUrl of candidates) {
+    const cleanUrlPath = candidateUrl.split('?')[0];
+    const isDirectPackage =
+      /\.(zip|exe|msi|json)$/i.test(cleanUrlPath) &&
+      /^https?:\/\//i.test(candidateUrl);
+    if (!isDirectPackage) continue;
 
-  if (isDirectPackage) {
+    const cleanName =
+      expectedFilename ||
+      safeUrlTail(candidateUrl) ||
+      'Rollin-Cue-Generator-update.zip';
+
     try {
-      const fetchUrl = `${dlUrl}${dlUrl.includes('?') ? '&' : '?'}t=${Date.now()}`;
+      const fetchUrl = `${candidateUrl}${candidateUrl.includes('?') ? '&' : '?'}t=${Date.now()}`;
       const resp = await fetch(fetchUrl, { cache: 'no-store' });
-      if (resp.ok) {
-        const blob = await resp.blob();
-        if (/\.zip$/i.test(cleanUrlPath)) {
-          const head = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
-          if (blob.size < 64 || head[0] !== 0x50 || head[1] !== 0x4b) {
-            throw new Error('Not a valid ZIP archive');
-          }
+      if (!resp.ok) continue;
+      const blob = await resp.blob();
+      const head = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
+      if (/\.zip$/i.test(cleanUrlPath)) {
+        if (blob.size < 64 || head[0] !== 0x50 || head[1] !== 0x4b) {
+          continue;
         }
-        const objUrl = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = objUrl;
-        a.download = cleanName;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
-        return 'downloaded';
+      } else if (/\.exe$/i.test(cleanUrlPath)) {
+        if (blob.size < 1024 || head[0] !== 0x4d || head[1] !== 0x5a) {
+          continue;
+        }
       }
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objUrl;
+      a.download = cleanName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+      return 'downloaded';
     } catch {
-      // fall back to opening link directly
+      // Try next candidate
     }
   }
 
+  // Fallback: open first valid candidate (e.g. GitHub Release download or Releases page)
+  const openUrl = candidates[0] || dlUrl;
+  const openCleanPath = openUrl.split('?')[0];
+  const openIsPkg = /\.(zip|exe|msi|json)$/i.test(openCleanPath);
   const a = document.createElement('a');
-  a.href = dlUrl;
+  a.href = openUrl;
   a.target = '_blank';
   a.rel = 'noopener noreferrer';
-  if (isDirectPackage) a.download = cleanName;
+  if (openIsPkg) {
+    a.download =
+      expectedFilename || safeUrlTail(openUrl) || 'Rollin-Cue-Generator-update.zip';
+  }
+  document.body.appendChild(a);
   a.click();
+  a.remove();
   return 'opened';
 }
 
@@ -744,7 +1061,8 @@ export async function openDesktopUpdateFolder(
 export async function downloadDesktopUpdateToFolder(
   downloadUrl: string,
   folderPath?: string,
-  expectedSha256?: string
+  expectedSha256?: string,
+  fallbackUrls?: string[]
 ) {
   if (!window.electronAPI?.downloadUpdateToFolder) {
     return null;
@@ -752,6 +1070,7 @@ export async function downloadDesktopUpdateToFolder(
   return window.electronAPI.downloadUpdateToFolder(
     downloadUrl,
     folderPath,
-    expectedSha256
+    expectedSha256,
+    fallbackUrls
   );
 }

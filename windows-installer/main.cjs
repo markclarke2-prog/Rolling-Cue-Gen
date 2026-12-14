@@ -1218,49 +1218,76 @@ function registerEngineIpc() {
   });
 
   ipcMain.handle('updater:downloadToFolder', async (_event, payload) => {
-    const downloadUrl = String(payload?.downloadUrl || '').trim();
+    const primaryUrl = String(payload?.downloadUrl || '').trim();
     const expectedSha256 = String(payload?.expectedSha256 || '').trim().toLowerCase();
-    if (!downloadUrl) {
+    const fallbackList = Array.isArray(payload?.fallbackUrls)
+      ? payload.fallbackUrls.map((u) => String(u || '').trim()).filter(Boolean)
+      : [];
+    const candidates = Array.from(new Set([primaryUrl, ...fallbackList].filter(Boolean)));
+    if (candidates.length === 0) {
       return { ok: false, error: 'Missing download URL.' };
     }
     const { folderPath } = ensureUpdateFolderOnDisk(payload?.folderPath);
-    try {
-      const resp = await fetch(downloadUrl, { redirect: 'follow' });
-      if (!resp.ok) {
-        return { ok: false, error: `Download failed (${resp.status}).` };
+    let lastError = 'Download failed.';
+
+    for (let i = 0; i < candidates.length; i += 1) {
+      const candidateUrl = candidates[i];
+      const cleanPath = candidateUrl.split('?')[0];
+      if (!/\.(exe|msi|zip)$/i.test(cleanPath)) {
+        continue;
       }
-      const arrBuf = await resp.arrayBuffer();
-      const buf = Buffer.from(arrBuf);
-      const urlObj = new URL(downloadUrl);
-      const rawName = decodeURIComponent(path.basename(urlObj.pathname) || 'Rollin-Cue-Generator-update.zip');
-      const safeName = rawName.replace(/[<>:"/\\|?*]+/g, '_') || 'Rollin-Cue-Generator-update.zip';
-      const filePath = path.join(folderPath, safeName);
-      fs.writeFileSync(filePath, buf);
-      const actualSha = crypto.createHash('sha256').update(buf).digest('hex').toLowerCase();
-      if (expectedSha256 && actualSha !== expectedSha256) {
+      try {
+        const resp = await fetch(candidateUrl, { redirect: 'follow' });
+        if (!resp.ok) {
+          lastError = `Download failed (${resp.status}) at ${candidateUrl}.`;
+          continue;
+        }
+        const arrBuf = await resp.arrayBuffer();
+        const buf = Buffer.from(arrBuf);
+        if (/\.zip$/i.test(cleanPath) && (buf.length < 64 || buf[0] !== 0x50 || buf[1] !== 0x4b)) {
+          lastError = 'Downloaded file was not a valid ZIP archive.';
+          continue;
+        }
+        if (/\.exe$/i.test(cleanPath) && (buf.length < 1024 || buf[0] !== 0x4d || buf[1] !== 0x5a)) {
+          lastError = 'Downloaded file was not a valid Windows .exe installer.';
+          continue;
+        }
+
+        const urlObj = new URL(candidateUrl);
+        const rawName = decodeURIComponent(
+          path.basename(urlObj.pathname) || 'Rollin-Cue-Generator-update.zip'
+        );
+        const safeName =
+          rawName.replace(/[<>:"/\\|?*]+/g, '_') || 'Rollin-Cue-Generator-update.zip';
+        const filePath = path.join(folderPath, safeName);
+        const actualSha = crypto.createHash('sha256').update(buf).digest('hex').toLowerCase();
+        const usedFallback = i > 0;
+
+        if (!usedFallback && expectedSha256 && actualSha !== expectedSha256) {
+          lastError = 'Downloaded file checksum did not match update.json.';
+          continue;
+        }
+
+        fs.writeFileSync(filePath, buf);
         return {
-          ok: false,
+          ok: true,
           filePath,
           folderPath,
           filename: safeName,
-          sha256Match: false,
-          error: 'Downloaded file checksum did not match update.json.',
+          usedUrl: candidateUrl,
+          usedFallback,
+          sha256Match: !usedFallback && expectedSha256 ? actualSha === expectedSha256 : undefined,
         };
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
       }
-      return {
-        ok: true,
-        filePath,
-        folderPath,
-        filename: safeName,
-        sha256Match: expectedSha256 ? actualSha === expectedSha256 : undefined,
-      };
-    } catch (err) {
-      return {
-        ok: false,
-        folderPath,
-        error: err instanceof Error ? err.message : String(err),
-      };
     }
+
+    return {
+      ok: false,
+      folderPath,
+      error: lastError,
+    };
   });
   ipcMain.handle('window:isFullScreen', () => {
     return Boolean(

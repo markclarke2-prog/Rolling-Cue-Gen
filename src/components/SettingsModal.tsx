@@ -20,8 +20,10 @@ import {
 } from '../core/playlistCreator';
 import {
   APP_VERSION,
+  applyWebAppReloadUpdate,
   checkUpdatesOnline,
   downloadDesktopUpdateToFolder,
+  getSameOriginUpdateManifestUrl,
   resolveOnlineDownloadUrl,
   triggerOnlinePackageDownload,
 } from '../core/updater';
@@ -352,7 +354,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const handleCheckNow = async () => {
-    if (!updateUrl.trim()) {
+    const appOriginUrl = getSameOriginUpdateManifestUrl();
+    if (!updateUrl.trim() && !appOriginUrl) {
       onNotify('Updates', 'Put the update.json address in first, or click "Use GitHub URL".', 'info');
       return;
     }
@@ -361,7 +364,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         label: 'Checking Updates',
         done: 1,
         total: 3,
-        detail: 'Contacting update manifest URL...',
+        detail: 'Contacting online update sources...',
         tone: 'cyan',
       });
       const res = await checkUpdatesOnline(updateUrl);
@@ -371,6 +374,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       }
       const dlUrl = resolveOnlineDownloadUrl(res, updateUrl);
       const activeFolder = savedBrowserUpdateName || updateFolder.trim() || DEFAULTS.update_folder;
+
+      if (!isDesktopApp() && res.webReloadAvailable && !res.newer) {
+        setModalProgress({
+          label: 'Web Update Ready',
+          done: 3,
+          total: 3,
+          detail: 'Reloading to latest web build...',
+          tone: 'emerald',
+        });
+        await applyWebAppReloadUpdate();
+        return;
+      }
+
       if (!res.newer) {
         setModalProgress({
           label: 'Up to Date',
@@ -381,7 +397,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         });
         onNotify(
           'Updates',
-          `You have the latest version (v${APP_VERSION}).\n\nGitHub version: v${res.version}\nUpdate folder: ${activeFolder}${dlUrl ? `\nGitHub package: ${dlUrl}` : ''}`,
+          `You have the latest version (v${APP_VERSION}).\n\nOnline version: v${res.version}${
+            res.sourceLabel ? ` (${res.sourceLabel})` : ''
+          }\nPackage status: ${res.downloadVerified ? 'Online package verified' : 'Manifest reachable'}\nUpdate folder: ${activeFolder}${dlUrl ? `\nPackage URL: ${dlUrl}` : ''}`,
           'info'
         );
         return;
@@ -395,11 +413,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           detail: `Downloading v${res.version} package to update folder...`,
           tone: 'emerald',
         });
-        const saved = await downloadDesktopUpdateToFolder(dlUrl, updateFolder.trim(), res.sha256);
+        const saved = await downloadDesktopUpdateToFolder(
+          dlUrl,
+          updateFolder.trim(),
+          res.sha256,
+          res.fallbackUrls
+        );
         if (saved?.ok && saved.filePath) {
           onNotify(
             'Updates',
-            `Downloaded v${res.version} to your update folder:\n${saved.filePath}\n\nClick "Update from folder..." to install or open it.`,
+            `Downloaded v${res.version} to your update folder:\n${saved.filePath}${
+              saved.sha256Match ? '\n\nSHA-256 verified.' : ''
+            }\n\nClick "Update from folder..." to install or open it.`,
             'info'
           );
           return;
@@ -414,11 +439,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           detail: `Downloading v${res.version} update package...`,
           tone: 'emerald',
         });
-        await triggerOnlinePackageDownload(dlUrl);
+        await triggerOnlinePackageDownload(dlUrl, undefined, res.fallbackUrls);
       }
       onNotify(
         'Updates',
-        `A newer version is available: v${res.version}\n\n${res.notes || ''}${
+        `A newer version is available: v${res.version}${
+          res.sourceLabel ? ` (${res.sourceLabel})` : ''
+        }\n\n${res.notes || ''}${
           dlUrl ? `\n\nDownloaded from: ${dlUrl}\nUpdate folder: ${activeFolder}` : ''
         }`,
         'info'
@@ -1266,12 +1293,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               />
               <button
                 type="button"
-                {...infoTip('Reset to GitHub Release Feed', 'Restores the official Rollin Cue Generator GitHub update.json feed URL.')}
+                {...infoTip('Reset to GitHub Release Feed', 'Restores the official Rollin Cue Generator GitHub update.json feed URL (auto-checks GitHub Releases too).')}
                 onClick={() => setUpdateUrl(DEFAULT_UPDATE_URL)}
                 className={`${secBtnCls} whitespace-nowrap`}
               >
                 Use GitHub URL
               </button>
+              {getSameOriginUpdateManifestUrl() && (
+                <button
+                  type="button"
+                  {...infoTip('Use Live App Server Feed', 'Points online updates directly at this hosted web app’s /updates/update.json feed.')}
+                  onClick={() => setUpdateUrl(getSameOriginUpdateManifestUrl())}
+                  className={`${secBtnCls} whitespace-nowrap`}
+                >
+                  Use Live App URL
+                </button>
+              )}
             </div>
 
             <div className="pt-1">Update folder path (USB stick / local folder):</div>

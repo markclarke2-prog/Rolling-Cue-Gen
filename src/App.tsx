@@ -134,6 +134,7 @@ import { learnStyleFromLibrary } from './core/styleLearner';
 import {
   DesktopUpdateCandidate,
   FolderUpdateCandidate,
+  applyWebAppReloadUpdate,
   browseDesktopUpdateFile,
   browseDesktopUpdateFolder,
   buildUpdateFolderReadme,
@@ -571,14 +572,27 @@ export default function App() {
             latest.last_update_check = checkedAt;
             saveSettings(latest);
             setCfg((prev) => ({ ...prev, last_update_check: checkedAt }));
-            if (res.ok && res.newer) {
+            if (res.ok && (res.newer || (!isDesktopApp() && res.webReloadAvailable))) {
+              if (!isDesktopApp() && res.webReloadAvailable && !res.newer) {
+                const reloadNow = await askConfirm(
+                  'Web update ready',
+                  `A newer build of Rollin Cue Generator is ready in your browser.\n\nReload now to apply it?`,
+                  { confirmLabel: 'Reload now' }
+                );
+                if (reloadNow) {
+                  await applyWebAppReloadUpdate();
+                }
+                return;
+              }
               const dlUrl = resolveOnlineDownloadUrl(res, latest.update_url);
               const go = await askConfirm(
                 'Update available',
-                `A newer version is available: v${res.version} (you have v${APP_VERSION}).\n\n${res.notes || ''}\n\n${
+                `A newer version is available: v${res.version} (you have v${APP_VERSION}).${
+                  res.sourceLabel ? `\nSource: ${res.sourceLabel}` : ''
+                }\n\n${res.notes || ''}\n\n${
                   isDesktopApp()
                     ? `Download to your update folder (${latest.update_folder || DEFAULTS.update_folder}) now?`
-                    : 'Download update now?'
+                    : 'Download update package now?'
                 }`,
                 { confirmLabel: 'Download update' }
               );
@@ -587,13 +601,16 @@ export default function App() {
                   const saved = await downloadDesktopUpdateToFolder(
                     dlUrl,
                     latest.update_folder,
-                    res.sha256
+                    res.sha256,
+                    res.fallbackUrls
                   );
                   if (saved?.ok && saved.filePath) {
                     setStatus(`Downloaded v${res.version} to ${saved.filePath}`);
                     const runNow = await askConfirm(
                       'Update downloaded',
-                      `Saved ${saved.filename || 'update'} in:\n${saved.folderPath}\n\nOpen / run it now?`,
+                      `Saved ${saved.filename || 'update'} in:\n${saved.folderPath}${
+                        saved.sha256Match ? '\n\nSHA-256 verified.' : ''
+                      }\n\nOpen / run it now?`,
                       { confirmLabel: 'Open update' }
                     );
                     if (runNow) {
@@ -602,7 +619,7 @@ export default function App() {
                     return;
                   }
                 }
-                await triggerOnlinePackageDownload(dlUrl);
+                await triggerOnlinePackageDownload(dlUrl, undefined, res.fallbackUrls);
               }
             }
           })
@@ -3724,21 +3741,21 @@ export default function App() {
 
   const handleCheckUpdatesOnline = async () => {
     const url = (cfg.update_url || '').trim();
-    if (!url) {
+    if (!url && isDesktopApp()) {
       showAlert(
         'Updates',
         `This build has no update address set, so it cannot look for new versions.\n\nSet one in Settings > Updates (or click "Use GitHub URL").\n\nYou are running version ${APP_VERSION}.`
       );
       return;
     }
-    setStatus('Checking GitHub for updates...');
+    setStatus('Checking online for updates...');
     const res = await checkUpdatesOnline(url);
     const checkedAt = Date.now();
     persistConfig({ last_update_check: checkedAt });
     if (!res.ok) {
       showAlert(
         'Updates',
-        `${res.error || 'Could not check for updates.'}\n\nUpdate URL: ${url}`,
+        `${res.error || 'Could not check for updates.'}\n\nUpdate URL: ${url || '(live app server)'}`,
         'warning'
       );
       setStatus('Update check failed.');
@@ -3749,11 +3766,25 @@ export default function App() {
     const folderLoc =
       savedBrowserUpdateName || cfg.update_folder || DEFAULTS.update_folder;
 
+    if (!isDesktopApp() && res.webReloadAvailable && !res.newer) {
+      const reloadNow = await askConfirm(
+        'Web update ready',
+        `A refreshed web build of Rollin Cue Generator is ready in your browser.\n\nReload now to switch to the latest version?`,
+        { confirmLabel: 'Reload now' }
+      );
+      if (reloadNow) {
+        await applyWebAppReloadUpdate();
+        return;
+      }
+    }
+
     if (!res.newer) {
       showAlert(
         'Updates',
-        `You have the latest version (v${APP_VERSION}).\n\nGitHub version: v${res.version}\nUpdate folder: ${folderLoc}${
-          dlUrl ? `\nGitHub package: ${dlUrl}` : ''
+        `You have the latest version (v${APP_VERSION}).\n\nOnline version: v${res.version}${
+          res.sourceLabel ? ` (${res.sourceLabel})` : ''
+        }\nPackage status: ${res.downloadVerified ? 'Online package verified' : 'Manifest reachable'}\nUpdate folder: ${folderLoc}${
+          dlUrl ? `\nPackage URL: ${dlUrl}` : ''
         }`
       );
       setStatus(`Up to date - version ${APP_VERSION}.`);
@@ -3762,10 +3793,12 @@ export default function App() {
 
     const go = await askConfirm(
       'Update available',
-      `A newer version is available: v${res.version}\nYou have v${APP_VERSION}.\n\n${res.notes || ''}\n\n${
+      `A newer version is available: v${res.version}\nYou have v${APP_VERSION}.${
+        res.sourceLabel ? `\nSource: ${res.sourceLabel}` : ''
+      }\n\n${res.notes || ''}\n\n${
         isDesktopApp()
           ? `Download into update folder:\n${folderLoc}?`
-          : 'Download update from GitHub now?'
+          : 'Download update package now?'
       }`,
       { confirmLabel: 'Download update' }
     );
@@ -3775,7 +3808,8 @@ export default function App() {
         const saved = await downloadDesktopUpdateToFolder(
           dlUrl,
           cfg.update_folder,
-          res.sha256
+          res.sha256,
+          res.fallbackUrls
         );
         if (saved?.ok && saved.filePath) {
           if (saved.folderPath && saved.folderPath !== cfg.update_folder) {
@@ -3800,7 +3834,7 @@ export default function App() {
         }
       }
 
-      const mode = await triggerOnlinePackageDownload(dlUrl);
+      const mode = await triggerOnlinePackageDownload(dlUrl, undefined, res.fallbackUrls);
       setStatus(
         mode === 'downloaded'
           ? `Downloaded update v${res.version}`

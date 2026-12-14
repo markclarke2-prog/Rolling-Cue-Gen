@@ -1,0 +1,101 @@
+name: Build & Publish Online Update Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'package.json'
+      - 'src/**'
+      - 'windows-installer/**'
+      - 'vite.config.ts'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install root dependencies & build web app
+        run: |
+          npm install
+          npm run build
+
+      - name: Read app version
+        id: meta
+        shell: pwsh
+        run: |
+          $pkg = Get-Content -Raw -Path package.json | ConvertFrom-Json
+          $ver = $pkg.version
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+          echo "tag=v$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Build Windows Setup .exe installer
+        working-directory: windows-installer
+        run: |
+          npm install
+          npm run build:exe
+
+      - name: Publish GitHub Release with .exe & .zip
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $exePath = "windows-installer/output/Rollin Cue Generator Setup $ver.exe"
+          $zipPath = "updates/Rollin-Cue-Generator-$ver.zip"
+          $notes = (Get-Content -Raw -Path updates/update.json | ConvertFrom-Json).notes
+
+          if (gh release view $tag 2>$null) {
+            gh release upload $tag "$exePath" "$zipPath" --clobber
+          } else {
+            gh release create $tag "$exePath" "$zipPath" --title "Rollin Cue Generator $tag" --notes "$notes"
+          }
+
+      - name: Point updates/update.json to GitHub Release .exe (with verified SHA-256)
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $repo = "${{ github.repository }}"
+          $exePath = "windows-installer/output/Rollin Cue Generator Setup $ver.exe"
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $exePath).Hash.ToLower()
+          $size = (Get-Item $exePath).Length
+          $existing = Get-Content -Raw -Path updates/update.json | ConvertFrom-Json
+          $assetName = "Rollin.Cue.Generator.Setup.$ver.exe"
+
+          $manifest = [ordered]@{
+            version = $ver
+            url = "https://github.com/$repo/releases/download/$tag/$assetName"
+            sha256 = $hash
+            size = $size
+            releasePage = "https://github.com/$repo/releases/tag/$tag"
+            notes = $existing.notes
+          }
+          $json = ($manifest | ConvertTo-Json -Depth 4) + "`n"
+          Set-Content -Path "updates/update.json" -Value $json -Encoding utf8NoBOM
+          Set-Content -Path "public/updates/update.json" -Value $json -Encoding utf8NoBOM
+
+      - name: Commit updated update.json back to main
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add updates/update.json public/updates/update.json
+          git diff --cached --quiet; if ($LASTEXITCODE -ne 0) {
+            git commit -m "chore(release): publish online update manifest v${{ steps.meta.outputs.version }} [skip ci]"
+            git push origin HEAD:main
+          }

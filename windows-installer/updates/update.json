@@ -1,7 +1,7 @@
 {
   "version": "2.1.0",
-  "url": "Rollin Cue Generator Setup 2.1.0.exe",
-  "sha256": "5017e1fd46e771e78b7e2cafd986e1b4280aaccb3fe9680e7c88df360e10ec5d",
-  "size": 882003,
-  "notes": "Rollin Cue Generator v2.0 (v2.0.0) — Accurate Engine DJ beatgrid & overview waveform auditing (no Windows 48kHz audio-mixer false positives and true DB Before/After comparisons), persisted Auto-Loops writing, Beatgrid Lock protection across Playlist Creator, Fluid Beatgrid cue/mix-point snapping, keyboard 1–8 hot cue previewing, and full dark theme parity."
+  "url": "Rollin-Cue-Generator-2.1.0.zip",
+  "sha256": "fc394a07013eb4476f873c27b78bcd4d7eb85dc0f779f786a72a2e904901a085",
+  "size": 884953,
+  "notes": "Rollin Cue Generator v2.1 (v2.1.0) — Dual Deck 3-Band EQ Kills, Resonant Filter Sweep, Bass Swap A↔B, Auto-Loops, Beat-Jump & Live Mix Recorder (VU meter + timestamped tracklist); Genre-Aware Auto-Cue Profiles; Setlist Energy & Harmonic Flow Planner (+ Bridge Track suggestions); Pre-Gig Crate Preflight Checklist; Cue Normalizer, Colour Palette Remapper & Auto Outro Safety Loops; Audio Bitrate & Loudness (LUFS) Clipping Audits; Gig History & Unplayed Gems; Traktor NML, VirtualDJ XML & Serato .crate importers; Visual Multi-Rule Smart Crate Builder; and USB MIDI Controller Mapping (Web MIDI)."
 }
