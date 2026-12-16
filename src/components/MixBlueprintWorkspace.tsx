@@ -1,0 +1,1936 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Disc3,
+  Download,
+  FileText,
+  GitMerge,
+  ListMusic,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Sliders,
+  Sparkles,
+  Tag,
+  Volume2,
+  Wand2,
+} from 'lucide-react';
+import { EngineLibrary, PlaylistRow, TrackRow } from '../core/engineLib';
+import { AudioSourceMap, fmtTime } from '../core/planRunner';
+import { AppSettings } from '../core/settingsStore';
+import { exportM3u8 } from '../core/lexiconEngine';
+import {
+  AnalyzedTrackMixItem,
+  HARMONIC_RULE_OPTIONS,
+  HarmonicRuleStyle,
+  MIX_CURVE_OPTIONS,
+  MixCurveStyle,
+  OrderedMixEntry,
+  analyzeTracksForMixPlaylist,
+  auditMixOrder,
+  buildOptimalMixOrder,
+} from '../core/playlistCreator';
+import {
+  ClashRisk,
+  MixBlueprintPlan,
+  MixCuePadMode,
+  OverlapBars,
+  TRANSITION_STYLE_META,
+  TransitionBlueprint,
+  TransitionOverride,
+  TransitionStyle,
+  buildMixBlueprint,
+  buildMixCueUpdates,
+  exportPrintableMixSheetHtml,
+} from '../core/mixBlueprint';
+import { infoTip } from './InfoTooltip';
+import { BlueprintMixQueue, DualDeckPlaybackTick } from './DualDeckPlayer';
+import { WorkspaceProgressBar } from './WorkspaceProgressBar';
+
+export interface MixBlueprintWorkspaceProps {
+  lib: EngineLibrary | null;
+  rows: TrackRow[];
+  playlists: PlaylistRow[];
+  currentList: number | null;
+  cfg: AppSettings;
+  audioSources: AudioSourceMap;
+  playingTrackId: number | null;
+  isPlaying: boolean;
+  playPosMs: number;
+  previewEndedNonce: number;
+  externalActiveTransitionIdx?: number | null;
+  dualDeckPos?: DualDeckPlaybackTick | null;
+  onPlayTrack: (track: TrackRow, seekSec?: number) => void;
+  onStageBlueprintDualDeck: (queue: BlueprintMixQueue) => void;
+  onWriteMixCues: (
+    updates: Map<number, Uint8Array>,
+    summary: {
+      tracksUpdated: number;
+      cuesPlaced: number;
+      skippedFullTracks: number;
+      padMode: MixCuePadMode;
+    }
+  ) => Promise<void> | void;
+  onSaveMixOrderPlaylist: (payload: {
+    title: string;
+    parentFolderId: number | null;
+    overwritePlaylistId?: number | null;
+    saveMode: 'create' | 'overwrite';
+    orderedTrackIds: number[];
+  }) => Promise<void> | void;
+  onStatus: (msg: string) => void;
+  onAlert: (title: string, msg: string) => void;
+}
+
+function sanitizeFileName(raw: string, fallback: string): string {
+  const cleaned = raw
+    .trim()
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+    .replace(/\s+/g, ' ')
+    .slice(0, 80);
+  return cleaned || fallback;
+}
+
+function scoreColorClasses(score: number): string {
+  if (score >= 82) {
+    return 'bg-emerald-100 text-emerald-800 border-emerald-300 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-700/70';
+  }
+  if (score >= 66) {
+    return 'bg-cyan-100 text-cyan-800 border-cyan-300 dark:bg-cyan-950/60 dark:text-cyan-300 dark:border-cyan-700/70';
+  }
+  if (score >= 50) {
+    return 'bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-700/70';
+  }
+  return 'bg-rose-100 text-rose-800 border-rose-300 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-700/70';
+}
+
+function clashBadgeClasses(risk: ClashRisk): string {
+  if (risk === 'high') {
+    return 'bg-rose-100 text-rose-800 border-rose-300 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-700';
+  }
+  if (risk === 'medium') {
+    return 'bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-700';
+  }
+  return 'bg-emerald-100 text-emerald-800 border-emerald-300 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-700';
+}
+
+function fmtSec(sec: number): string {
+  return fmtTime(Math.max(0, sec) * 1000);
+}
+
+const DualOverlapWaveform: React.FC<{
+  transition: TransitionBlueprint;
+  playingTrackId: number | null;
+  playPosMs: number;
+  dualDeckPos?: DualDeckPlaybackTick | null;
+  onSeekA: (sec: number) => void;
+  onSeekB: (sec: number) => void;
+}> = ({ transition, playingTrackId, playPosMs, dualDeckPos, onSeekA, onSeekB }) => {
+  const { fromWave, toWave, overlapBars, bassSwapAtBar, fromWindowSec, toWindowSec } = transition;
+  const totalWindowBars = overlapBars + 8; // 4 bars lead-in + overlapBars + 4 bars tail
+  const startFrac = 4 / totalWindowBars;
+  const endFrac = (4 + overlapBars) / totalWindowBars;
+  const swapFrac = (4 + bassSwapAtBar) / totalWindowBars;
+
+  const width = 640;
+  const laneH = 60;
+  const gap = 20;
+  const topPad = 24;
+  const height = topPad + laneH * 2 + gap + 18;
+  const bins = Math.max(1, fromWave.length);
+  const barW = width / bins;
+
+  const resolvePosSecForTrack = (trackId: number): number | null => {
+    if (dualDeckPos) {
+      if (dualDeckPos.trackAId === trackId) return dualDeckPos.posAMs / 1000;
+      if (dualDeckPos.trackBId === trackId) return dualDeckPos.posBMs / 1000;
+    }
+    if (playingTrackId === trackId) return playPosMs / 1000;
+    return null;
+  };
+
+  const posASec = resolvePosSecForTrack(transition.from.track.id);
+  const posBSec = resolvePosSecForTrack(transition.to.track.id);
+
+  const playheadAX =
+    posASec !== null && posASec >= fromWindowSec[0] && posASec <= fromWindowSec[1]
+      ? ((posASec - fromWindowSec[0]) / Math.max(0.1, fromWindowSec[1] - fromWindowSec[0])) * width
+      : null;
+  const playheadBX =
+    posBSec !== null && posBSec >= toWindowSec[0] && posBSec <= toWindowSec[1]
+      ? ((posBSec - toWindowSec[0]) / Math.max(0.1, toWindowSec[1] - toWindowSec[0])) * width
+      : null;
+
+  const handleSvgClick = (e: React.MouseEvent<SVGSVGElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const xFrac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const yPx = ((e.clientY - rect.top) / Math.max(1, rect.height)) * height;
+    if (yPx < topPad + laneH + gap / 2) {
+      const sec = fromWindowSec[0] + xFrac * (fromWindowSec[1] - fromWindowSec[0]);
+      onSeekA(Math.max(0, Math.min(transition.from.durationSec, sec)));
+    } else {
+      const sec = toWindowSec[0] + xFrac * (toWindowSec[1] - toWindowSec[0]);
+      onSeekB(Math.max(0, Math.min(transition.to.durationSec, sec)));
+    }
+  };
+
+  const gridLines: { x: number; label: string }[] = [];
+  for (let b = 0; b <= totalWindowBars; b += 4) {
+    const x = (b / totalWindowBars) * width;
+    const rel = b - 4;
+    const label = rel === 0 ? '0b' : rel > 0 ? `+${rel}b` : `${rel}b`;
+    gridLines.push({ x, label });
+  }
+
+  return (
+    <div className="rounded-lg border border-[#d6deea] dark:border-slate-700/80 bg-[#0b1220] text-slate-100 p-2.5 select-none min-w-0 overflow-hidden">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] text-slate-300 mb-1.5 px-0.5">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
+          <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+            <span className="w-2.5 h-2.5 rounded-sm bg-amber-400 shrink-0" />
+            <strong className="text-amber-300">Deck A Outro</strong> (Mix-Out {fmtSec(transition.mixOut.sec)})
+          </span>
+          <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+            <span className="w-2.5 h-2.5 rounded-sm bg-cyan-400 shrink-0" />
+            <strong className="text-cyan-300">Deck B Intro</strong> (Mix-In {fmtSec(transition.mixIn.sec)})
+          </span>
+        </div>
+        <span className="text-[10.5px] text-slate-400 whitespace-nowrap">
+          {transition.hasRealWaveform ? '3-band waveform · ' : 'Phrase map · '}Click lane to preview
+        </span>
+      </div>
+
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        onClick={handleSvgClick}
+        className="w-full h-[178px] cursor-pointer block"
+      >
+        {/* Shaded Overlap Window */}
+        <rect
+          x={startFrac * width}
+          y={topPad - 4}
+          width={(endFrac - startFrac) * width}
+          height={laneH * 2 + gap + 8}
+          fill="rgba(56, 189, 248, 0.10)"
+          stroke="rgba(56, 189, 248, 0.25)"
+          strokeWidth={1}
+        />
+
+        {/* 4-bar phrase gridlines */}
+        {gridLines.map((gl, idx) => (
+          <g key={idx}>
+            <line
+              x1={gl.x}
+              y1={topPad - 4}
+              x2={gl.x}
+              y2={topPad + laneH * 2 + gap + 4}
+              stroke="rgba(148, 163, 184, 0.16)"
+              strokeDasharray="2 3"
+              strokeWidth={1}
+            />
+            <text
+              x={Math.min(width - 14, Math.max(4, gl.x + 2))}
+              y={height - 4}
+              fill="rgba(148, 163, 184, 0.72)"
+              fontSize="9"
+              fontFamily="ui-monospace, SFMono-Regular, monospace"
+            >
+              {gl.label}
+            </text>
+          </g>
+        ))}
+
+        {/* Lane backgrounds */}
+        <rect
+          x={0}
+          y={topPad}
+          width={width}
+          height={laneH}
+          rx={4}
+          fill="rgba(15, 23, 42, 0.75)"
+        />
+        <rect
+          x={0}
+          y={topPad + laneH + gap}
+          width={width}
+          height={laneH}
+          rx={4}
+          fill="rgba(15, 23, 42, 0.75)"
+        />
+
+        {/* Deck A Waveform (Outro) */}
+        {fromWave.map((b, i) => {
+          const x = i * barW;
+          const lowH = Math.max(1, b.low * (laneH * 0.46));
+          const midH = Math.max(1, b.mid * (laneH * 0.42));
+          const hiH = Math.max(0.5, b.high * (laneH * 0.32));
+          const cy = topPad + laneH * 0.5;
+          const peak = Math.max(lowH, midH, hiH);
+          return (
+            <g key={`a-${i}`}>
+              <rect
+                x={x}
+                y={cy - peak}
+                width={Math.max(1, barW - 0.8)}
+                height={peak * 2}
+                fill="rgba(251, 146, 60, 0.38)"
+              />
+              <rect
+                x={x}
+                y={cy - lowH * 0.85}
+                width={Math.max(1, barW - 0.8)}
+                height={lowH * 1.7}
+                fill="rgba(245, 158, 11, 0.85)"
+              />
+              {b.mid > 0.35 && (
+                <rect
+                  x={x}
+                  y={cy - midH * 0.5}
+                  width={Math.max(1, barW - 0.8)}
+                  height={midH}
+                  fill="rgba(253, 224, 71, 0.55)"
+                />
+              )}
+            </g>
+          );
+        })}
+
+        {/* Deck B Waveform (Intro) */}
+        {toWave.map((b, i) => {
+          const x = i * barW;
+          const lowH = Math.max(1, b.low * (laneH * 0.46));
+          const midH = Math.max(1, b.mid * (laneH * 0.42));
+          const hiH = Math.max(0.5, b.high * (laneH * 0.32));
+          const cy = topPad + laneH + gap + laneH * 0.5;
+          const peak = Math.max(lowH, midH, hiH);
+          return (
+            <g key={`b-${i}`}>
+              <rect
+                x={x}
+                y={cy - peak}
+                width={Math.max(1, barW - 0.8)}
+                height={peak * 2}
+                fill="rgba(56, 189, 248, 0.35)"
+              />
+              <rect
+                x={x}
+                y={cy - lowH * 0.85}
+                width={Math.max(1, barW - 0.8)}
+                height={lowH * 1.7}
+                fill="rgba(6, 182, 212, 0.85)"
+              />
+              {b.mid > 0.35 && (
+                <rect
+                  x={x}
+                  y={cy - midH * 0.5}
+                  width={Math.max(1, barW - 0.8)}
+                  height={midH}
+                  fill="rgba(165, 243, 252, 0.55)"
+                />
+              )}
+            </g>
+          );
+        })}
+
+        {/* Mix-Out / Mix-In start vertical line */}
+        <line
+          x1={startFrac * width}
+          y1={topPad - 8}
+          x2={startFrac * width}
+          y2={topPad + laneH * 2 + gap + 6}
+          stroke="#fbbf24"
+          strokeWidth={2}
+        />
+        <text
+          x={startFrac * width + 4}
+          y={14}
+          fill="#fbbf24"
+          fontSize="10"
+          fontWeight="700"
+        >
+          START MIX (Bar {transition.mixOut.bar} → Bar {transition.mixIn.bar})
+        </text>
+
+        {/* Bass Swap / Cut vertical marker */}
+        <line
+          x1={swapFrac * width}
+          y1={topPad - 4}
+          x2={swapFrac * width}
+          y2={topPad + laneH * 2 + gap + 4}
+          stroke="#34d399"
+          strokeWidth={1.75}
+          strokeDasharray="4 3"
+        />
+        <text
+          x={Math.min(width - 104, swapFrac * width + 5)}
+          y={topPad + laneH + 14}
+          fill="#34d399"
+          fontSize="9.5"
+          fontWeight="700"
+        >
+          {transition.style === 'echo_out'
+            ? `ECHO/CUT +${bassSwapAtBar}b`
+            : transition.style === 'drop_swap'
+              ? `DROP CUT +${bassSwapAtBar}b`
+              : `BASS SWAP +${bassSwapAtBar}b`}
+        </text>
+
+        {/* Overlap End vertical line */}
+        <line
+          x1={endFrac * width}
+          y1={topPad - 4}
+          x2={endFrac * width}
+          y2={topPad + laneH * 2 + gap + 4}
+          stroke="#38bdf8"
+          strokeWidth={1.5}
+          strokeDasharray="3 3"
+        />
+        <text
+          x={endFrac * width - 4}
+          y={14}
+          textAnchor="end"
+          fill="#38bdf8"
+          fontSize="9.5"
+          fontWeight="700"
+        >
+          DECK A OUT
+        </text>
+
+        {/* Live Playhead Needles */}
+        {playheadAX !== null && (
+          <g>
+            <line
+              x1={playheadAX}
+              y1={topPad}
+              x2={playheadAX}
+              y2={topPad + laneH}
+              stroke="#ffffff"
+              strokeWidth={2}
+            />
+            <polygon
+              points={`${playheadAX - 4},${topPad} ${playheadAX + 4},${topPad} ${playheadAX},${topPad + 5}`}
+              fill="#fb7185"
+            />
+          </g>
+        )}
+        {playheadBX !== null && (
+          <g>
+            <line
+              x1={playheadBX}
+              y1={topPad + laneH + gap}
+              x2={playheadBX}
+              y2={topPad + laneH * 2 + gap}
+              stroke="#ffffff"
+              strokeWidth={2}
+            />
+            <polygon
+              points={`${playheadBX - 4},${topPad + laneH + gap} ${playheadBX + 4},${topPad + laneH + gap} ${playheadBX},${topPad + laneH + gap + 5}`}
+              fill="#fb7185"
+            />
+          </g>
+        )}
+      </svg>
+    </div>
+  );
+};
+
+const SetArcSparkline: React.FC<{
+  blueprint: MixBlueprintPlan;
+  activeTransitionIdx: number;
+  onSelectTransition: (idx: number) => void;
+}> = ({ blueprint, activeTransitionIdx, onSelectTransition }) => {
+  const n = blueprint.entries.length;
+  if (n < 2) return null;
+  const w = 640;
+  const h = 38;
+  const padX = 16;
+  const padY = 6;
+  const spanX = w - padX * 2;
+  const spanY = h - padY * 2;
+  const pts = blueprint.entries.map((e, idx) => {
+    const x = padX + (idx / Math.max(1, n - 1)) * spanX;
+    const normE = Math.max(1, Math.min(10, e.item.energyRating || 5)) / 10;
+    const y = padY + (1 - normE) * spanY;
+    return { x, y, entry: e, idx };
+  });
+
+  const polyline = pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+
+  return (
+    <div className="px-4 py-1 bg-[#f8fafc] dark:bg-slate-900/50 border-b border-[#d6deea] dark:border-slate-800 flex items-center gap-3 shrink-0">
+      <span className="text-[10.5px] font-semibold uppercase tracking-wider text-[#64748b] dark:text-slate-400 whitespace-nowrap shrink-0">
+        Set Energy Arc
+      </span>
+      <svg viewBox={`0 0 ${w} ${h}`} className="flex-1 h-[32px] max-w-[780px] overflow-visible">
+        <polyline
+          fill="none"
+          stroke="rgba(148, 163, 184, 0.4)"
+          strokeWidth={1.5}
+          points={polyline}
+        />
+        {blueprint.transitions.map((tr, i) => {
+          const p0 = pts[i];
+          const p1 = pts[i + 1];
+          if (!p0 || !p1) return null;
+          const isActive = i === activeTransitionIdx;
+          const stroke =
+            tr.warnings.length > 0
+              ? '#f59e0b'
+              : tr.audit.score >= 82
+                ? '#10b981'
+                : '#0891b2';
+          return (
+            <line
+              key={tr.key}
+              x1={p0.x}
+              y1={p0.y}
+              x2={p1.x}
+              y2={p1.y}
+              stroke={stroke}
+              strokeWidth={isActive ? 3.5 : 2}
+              className="cursor-pointer"
+              onClick={() => onSelectTransition(i)}
+            >
+              <title>
+                Mix #{i + 1} → #{i + 2}: {Math.round(tr.audit.score)}/100 · {tr.styleLabel} ({tr.overlapBars}b)
+              </title>
+            </line>
+          );
+        })}
+        {pts.map((p) => {
+          const isLinked = p.idx === activeTransitionIdx || p.idx === activeTransitionIdx + 1;
+          return (
+            <circle
+              key={p.entry.item.track.id}
+              cx={p.x}
+              cy={p.y}
+              r={isLinked ? 4.2 : 2.8}
+              fill={isLinked ? '#0891b2' : '#64748b'}
+              stroke="#ffffff"
+              strokeWidth={1}
+              className="cursor-pointer"
+              onClick={() =>
+                onSelectTransition(Math.min(blueprint.transitions.length - 1, p.idx))
+              }
+            >
+              <title>
+                #{p.idx + 1} {p.entry.item.track.title || p.entry.item.track.filename} ·{' '}
+                {p.entry.item.bpm.toFixed(1)} BPM · {p.entry.item.camelotKey} · E
+                {p.entry.item.energyRating}/10
+              </title>
+            </circle>
+          );
+        })}
+      </svg>
+      <span className="text-[10.5px] text-[#64748b] dark:text-slate-400 hidden sm:inline whitespace-nowrap">
+        Click any segment to jump
+      </span>
+    </div>
+  );
+};
+
+export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
+  lib,
+  rows,
+  playlists,
+  currentList,
+  cfg,
+  audioSources,
+  playingTrackId,
+  isPlaying,
+  playPosMs,
+  previewEndedNonce,
+  externalActiveTransitionIdx = null,
+  dualDeckPos = null,
+  onPlayTrack,
+  onStageBlueprintDualDeck,
+  onWriteMixCues,
+  onSaveMixOrderPlaylist,
+  onStatus,
+  onAlert,
+}) => {
+  const leafPlaylists = useMemo(() => {
+    const withTracks = playlists.filter((p) => p.count > 0);
+    return withTracks.length > 0 ? withTracks : playlists;
+  }, [playlists]);
+
+  const [selectedPlaylistId, setSelectedPlaylistId] = useState<number | null>(() => {
+    if (currentList !== null && playlists.some((p) => p.id === currentList)) {
+      return currentList;
+    }
+    return leafPlaylists[0]?.id ?? null;
+  });
+
+  // Sync default playlist selection when library first loads
+  useEffect(() => {
+    if (selectedPlaylistId !== null && leafPlaylists.some((p) => p.id === selectedPlaylistId)) {
+      return;
+    }
+    if (currentList !== null && leafPlaylists.some((p) => p.id === currentList)) {
+      setSelectedPlaylistId(currentList);
+    } else if (leafPlaylists.length > 0) {
+      setSelectedPlaylistId(leafPlaylists[0].id);
+    } else {
+      setSelectedPlaylistId(null);
+    }
+  }, [currentList, leafPlaylists, selectedPlaylistId]);
+
+  const selectedPlaylist = useMemo(
+    () => leafPlaylists.find((p) => p.id === selectedPlaylistId) || null,
+    [leafPlaylists, selectedPlaylistId]
+  );
+
+  const playlistTracks = useMemo(() => {
+    if (!lib || selectedPlaylistId === null) return [];
+    const ids = lib.playlistTracks(selectedPlaylistId);
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    return ids.map((id) => byId.get(id)).filter((t): t is TrackRow => Boolean(t));
+  }, [lib, rows, selectedPlaylistId]);
+
+  // Mix planning rules
+  const [curve, setCurve] = useState<MixCurveStyle>(
+    cfg.playlist_creator?.curve || 'warm_peak_cool'
+  );
+  const [harmonicRule, setHarmonicRule] = useState<HarmonicRuleStyle>(
+    cfg.playlist_creator?.harmonicRule || 'strict_camelot'
+  );
+  const [maxBpmJumpPct, setMaxBpmJumpPct] = useState<number>(
+    cfg.playlist_creator?.maxBpmJumpPct || 6
+  );
+  const [pinnedOpenerId, setPinnedOpenerId] = useState<number | null>(null);
+
+  // Analyzed pool & ordered mix sequence
+  const [analyzedItems, setAnalyzedItems] = useState<AnalyzedTrackMixItem[]>([]);
+  const [orderedEntries, setOrderedEntries] = useState<OrderedMixEntry[]>([]);
+  const [overrides, setOverrides] = useState<Record<string, TransitionOverride>>({});
+  const [activeTransitionIdx, setActiveTransitionIdx] = useState<number>(0);
+
+  // Auto-load next track during preview
+  const [autoLoadNext, setAutoLoadNext] = useState<boolean>(true);
+  const [autoJumpAtMixOut, setAutoJumpAtMixOut] = useState<boolean>(false);
+  const lastHandledEndNonceRef = useRef<number>(previewEndedNonce);
+  const lastMixOutJumpKeyRef = useRef<string>('');
+  const queueIdSeqRef = useRef<number>(1);
+
+  // Output bar state
+  const [saveTitle, setSaveTitle] = useState<string>('');
+  const [saveMode, setSaveMode] = useState<'create' | 'overwrite'>('create');
+  const [padMode, setPadMode] = useState<MixCuePadMode>('free_slots');
+
+  // Analysis progress & cancellation
+  const [analyzing, setAnalyzing] = useState<boolean>(false);
+  const [progress, setProgress] = useState<{ done: number; total: number; detail: string }>({
+    done: 0,
+    total: 1,
+    detail: '',
+  });
+  const cancelRef = useRef<boolean>(false);
+
+  // Reset stale Mix Blueprint state whenever a completely different Engine DJ database is opened
+  const prevLibRef = useRef(lib);
+  useEffect(() => {
+    if (prevLibRef.current !== lib) {
+      prevLibRef.current = lib;
+      cancelRef.current = true;
+      setAnalyzing(false);
+      setAnalyzedItems([]);
+      setOrderedEntries([]);
+      setOverrides({});
+      setActiveTransitionIdx(0);
+      setPinnedOpenerId(null);
+      setSaveTitle('');
+      setSaveMode('create');
+    }
+  }, [lib]);
+
+  // Whenever user picks a different playlist, clear stale plan and load its name into the save bar
+  const handleSelectPlaylist = useCallback(
+    (nextId: number | null) => {
+      setSelectedPlaylistId(nextId);
+      setAnalyzedItems([]);
+      setOrderedEntries([]);
+      setOverrides({});
+      setActiveTransitionIdx(0);
+      setPinnedOpenerId(null);
+      if (nextId === null) setSaveMode('create');
+      const pl = leafPlaylists.find((p) => p.id === nextId);
+      setSaveTitle(pl ? `${pl.title} (Mix Order)` : '');
+    },
+    [leafPlaylists]
+  );
+
+  // Initialize saveTitle when first playlist resolves
+  useEffect(() => {
+    if (!saveTitle && selectedPlaylist) {
+      setSaveTitle(`${selectedPlaylist.title} (Mix Order)`);
+    }
+  }, [saveTitle, selectedPlaylist]);
+
+  // Build full Transition Blueprints synchronously whenever order or overrides change
+  const blueprint: MixBlueprintPlan | null = useMemo(() => {
+    if (!lib || orderedEntries.length === 0) return null;
+    return buildMixBlueprint(
+      lib,
+      saveTitle.trim() || selectedPlaylist?.title || 'Mix Blueprint',
+      orderedEntries,
+      overrides
+    );
+  }, [lib, orderedEntries, overrides, saveTitle, selectedPlaylist?.title]);
+
+  const activeTransition: TransitionBlueprint | null = useMemo(() => {
+    if (!blueprint || blueprint.transitions.length === 0) return null;
+    const clamped = Math.max(0, Math.min(blueprint.transitions.length - 1, activeTransitionIdx));
+    return blueprint.transitions[clamped] || null;
+  }, [activeTransitionIdx, blueprint]);
+
+  // Sync inspector highlight when Dual Deck player auto-advances to the next transition
+  useEffect(() => {
+    if (
+      externalActiveTransitionIdx !== null &&
+      externalActiveTransitionIdx !== undefined &&
+      blueprint &&
+      externalActiveTransitionIdx >= 0 &&
+      externalActiveTransitionIdx < blueprint.transitions.length
+    ) {
+      setActiveTransitionIdx(externalActiveTransitionIdx);
+    }
+  }, [blueprint, externalActiveTransitionIdx]);
+
+  const buildDualDeckQueue = useCallback(
+    (startIndex: number): BlueprintMixQueue | null => {
+      if (!blueprint || blueprint.entries.length < 2) return null;
+      const steps = blueprint.entries.map((entry, idx) => {
+        const incoming = idx > 0 ? blueprint.transitions[idx - 1] : null;
+        const outgoing = idx < blueprint.transitions.length ? blueprint.transitions[idx] : null;
+        const bpm = entry.item.bpm > 40 && entry.item.bpm < 260 ? entry.item.bpm : 124;
+        const barSec = (60 / bpm) * 4;
+        return {
+          track: entry.item.track,
+          mixInSec: incoming ? incoming.mixIn.sec : 0,
+          mixOutSec: outgoing
+            ? outgoing.mixOut.sec
+            : Math.max(0, entry.item.durationSec - 16),
+          overlapSec: outgoing ? outgoing.overlapSec : 16,
+          mixInBar: incoming ? incoming.mixIn.bar : 1,
+          mixOutBar: outgoing ? outgoing.mixOut.bar : undefined,
+          overlapBars: outgoing ? outgoing.overlapBars : undefined,
+          styleLabel: outgoing ? TRANSITION_STYLE_META[outgoing.style].shortLabel : undefined,
+          bpmPitchPct: outgoing ? outgoing.bpmPitchPct : null,
+          barSec,
+        };
+      });
+      queueIdSeqRef.current += 1;
+      return {
+        id: queueIdSeqRef.current,
+        playlistName: blueprint.playlistName,
+        steps,
+        startIndex: Math.max(0, Math.min(steps.length - 2, startIndex)),
+      };
+    },
+    [blueprint]
+  );
+
+  const handleLoadMixIntoDualDecks = useCallback(
+    (startIndex = 0) => {
+      const q = buildDualDeckQueue(startIndex);
+      if (!q) {
+        onAlert(
+          'Need at Least 2 Tracks',
+          'Build a Mix Blueprint with at least 2 tracks before loading it into Dual Decks.'
+        );
+        return;
+      }
+      setActiveTransitionIdx(q.startIndex);
+      onStageBlueprintDualDeck(q);
+    },
+    [buildDualDeckQueue, onAlert, onStageBlueprintDualDeck]
+  );
+
+  // Auto-load & play next blueprint track when single-deck preview ends
+  useEffect(() => {
+    if (previewEndedNonce === lastHandledEndNonceRef.current) return;
+    lastHandledEndNonceRef.current = previewEndedNonce;
+    if (!autoLoadNext || !blueprint || playingTrackId === null) return;
+    const idx = blueprint.entries.findIndex((e) => e.item.track.id === playingTrackId);
+    if (idx < 0 || idx >= blueprint.entries.length - 1) return;
+    const nextEntry = blueprint.entries[idx + 1];
+    const transition = blueprint.transitions[idx];
+    const nextStartSec = transition ? transition.mixIn.sec : 0;
+    const nextTransIdx = Math.min(blueprint.transitions.length - 1, idx + 1);
+    setActiveTransitionIdx(nextTransIdx);
+    onPlayTrack(nextEntry.item.track, nextStartSec);
+    onStatus(
+      `Auto-loaded #${String(idx + 2).padStart(2, '0')} "${
+        nextEntry.item.track.title || nextEntry.item.track.filename
+      }" @ Mix-In ${fmtSec(nextStartSec)}.`
+    );
+  }, [autoLoadNext, blueprint, onPlayTrack, onStatus, playingTrackId, previewEndedNonce]);
+
+  // Optional Mix-Out Auto-Jump: seamlessly jump into the next track's Mix-In point right at Mix-Out
+  useEffect(() => {
+    if (!autoLoadNext || !autoJumpAtMixOut || !isPlaying || !blueprint || playingTrackId === null) {
+      return;
+    }
+    const idx = blueprint.entries.findIndex((e) => e.item.track.id === playingTrackId);
+    if (idx < 0 || idx >= blueprint.transitions.length) return;
+    const tr = blueprint.transitions[idx];
+    const curSec = playPosMs / 1000;
+    const jumpKey = `${tr.key}@${Math.round(tr.mixOut.sec)}`;
+    if (
+      curSec >= tr.mixOut.sec + Math.min(6, tr.overlapSec * 0.35) &&
+      lastMixOutJumpKeyRef.current !== jumpKey
+    ) {
+      lastMixOutJumpKeyRef.current = jumpKey;
+      const nextEntry = blueprint.entries[idx + 1];
+      const nextTransIdx = Math.min(blueprint.transitions.length - 1, idx + 1);
+      setActiveTransitionIdx(nextTransIdx);
+      onPlayTrack(nextEntry.item.track, tr.mixIn.sec);
+      onStatus(
+        `Mix-Out handoff → #${String(idx + 2).padStart(2, '0')} "${
+          nextEntry.item.track.title || nextEntry.item.track.filename
+        }" @ Mix-In ${fmtSec(tr.mixIn.sec)}.`
+      );
+    }
+  }, [autoJumpAtMixOut, autoLoadNext, blueprint, isPlaying, onPlayTrack, onStatus, playPosMs, playingTrackId]);
+
+  // Clear jump guard whenever active track changes
+  useEffect(() => {
+    lastMixOutJumpKeyRef.current = '';
+  }, [playingTrackId]);
+
+  const mixOpts = useMemo(
+    () => ({
+      curve,
+      harmonicRule,
+      maxBpmJumpPct,
+      allowHalfDoubleTime: true,
+      openerTrackId: pinnedOpenerId,
+    }),
+    [curve, harmonicRule, maxBpmJumpPct, pinnedOpenerId]
+  );
+
+  const handleAnalyzeAndBuild = useCallback(async () => {
+    if (!lib) {
+      onAlert('No Engine DJ Library', 'Connect or open an Engine DJ m.db library first.');
+      return;
+    }
+    if (playlistTracks.length < 2) {
+      onAlert(
+        'Need at Least 2 Tracks',
+        'Select a playlist containing at least 2 tracks to build a Mix Blueprint.'
+      );
+      return;
+    }
+    cancelRef.current = false;
+    setAnalyzing(true);
+    setProgress({ done: 0, total: playlistTracks.length, detail: 'Starting phrase & harmonic scan...' });
+    try {
+      const res = await analyzeTracksForMixPlaylist(
+        lib,
+        playlistTracks,
+        cfg,
+        audioSources,
+        (done, total, detail) => {
+          setProgress({ done, total, detail });
+        },
+        () => cancelRef.current
+      );
+      if (cancelRef.current || res.items.length < 2) {
+        onStatus('Mix Blueprint analysis cancelled.');
+        return;
+      }
+      setAnalyzedItems(res.items);
+      const solved = buildOptimalMixOrder(res.items, mixOpts);
+      setOrderedEntries(solved.entries);
+      setOverrides({});
+      setActiveTransitionIdx(0);
+      if (selectedPlaylist) {
+        setSaveTitle(`${selectedPlaylist.title} (Mix Order)`);
+      }
+      onStatus(
+        `Mix Blueprint built for "${selectedPlaylist?.title || 'Playlist'}" — ${solved.entries.length} tracks · Flow ${Math.round(solved.avgTransitionScore)}/100.`
+      );
+    } catch (err) {
+      onAlert(
+        'Analysis Error',
+        err instanceof Error ? err.message : 'Failed to analyze tracks for Mix Blueprint.'
+      );
+    } finally {
+      setAnalyzing(false);
+    }
+  }, [audioSources, cfg, lib, mixOpts, onAlert, onStatus, playlistTracks, selectedPlaylist]);
+
+  const handleReoptimizeOrder = useCallback(() => {
+    if (analyzedItems.length < 2) return;
+    const solved = buildOptimalMixOrder(analyzedItems, mixOpts);
+    setOrderedEntries(solved.entries);
+    setActiveTransitionIdx(0);
+    onStatus(
+      `Re-ordered ${solved.entries.length} tracks · Flow ${Math.round(solved.avgTransitionScore)}/100.`
+    );
+  }, [analyzedItems, mixOpts, onStatus]);
+
+  const handleMoveTrack = useCallback(
+    (index: number, delta: -1 | 1) => {
+      const target = index + delta;
+      if (target < 0 || target >= orderedEntries.length) return;
+      const nextItems = orderedEntries.map((e) => e.item);
+      const [moved] = nextItems.splice(index, 1);
+      nextItems.splice(target, 0, moved);
+      const reaudited = auditMixOrder(nextItems, mixOpts);
+      setOrderedEntries(reaudited.entries);
+      if (delta < 0 && target > 0) {
+        setActiveTransitionIdx(target - 1);
+      } else if (target < nextItems.length - 1) {
+        setActiveTransitionIdx(target);
+      }
+    },
+    [mixOpts, orderedEntries]
+  );
+
+  const patchOverride = useCallback(
+    (transKey: string, patch: Partial<TransitionOverride>) => {
+      setOverrides((prev) => {
+        const cur = prev[transKey] || {};
+        return {
+          ...prev,
+          [transKey]: {
+            ...cur,
+            ...patch,
+          },
+        };
+      });
+    },
+    []
+  );
+
+  const nudgeBar = useCallback(
+    (transKey: string, field: 'mixOutBarDelta' | 'mixInBarDelta', delta: number) => {
+      setOverrides((prev) => {
+        const cur = prev[transKey] || {};
+        const nextVal = (cur[field] || 0) + delta;
+        return {
+          ...prev,
+          [transKey]: {
+            ...cur,
+            [field]: nextVal,
+          },
+        };
+      });
+    },
+    []
+  );
+
+  const handleAutoFixTransition = useCallback(
+    (tr: TransitionBlueprint) => {
+      const nextPatch: Partial<TransitionOverride> = {};
+      if (tr.vocalClashRisk === 'high') {
+        nextPatch.style = 'breakdown_bridge';
+        nextPatch.overlapBars = 8;
+        nextPatch.mixOutBarDelta = (overrides[tr.key]?.mixOutBarDelta || 0) + 8;
+      } else if (tr.bpmPitchPct !== null && Math.abs(tr.bpmPitchPct) > 5.5) {
+        nextPatch.style = 'echo_out';
+        nextPatch.overlapBars = 8;
+      } else if (tr.bassClashRisk === 'high') {
+        nextPatch.style = 'bass_swap';
+        nextPatch.overlapBars = tr.overlapBars === 32 ? 16 : tr.overlapBars;
+      } else {
+        nextPatch.style = 'echo_out';
+        nextPatch.overlapBars = 8;
+      }
+      patchOverride(tr.key, nextPatch);
+      onStatus(
+        `Auto-adjusted Transition #${tr.index + 1} → #${tr.index + 2} (${
+          TRANSITION_STYLE_META[nextPatch.style || tr.style].shortLabel
+        }, ${nextPatch.overlapBars || tr.overlapBars}b) to minimize clash.`
+      );
+    },
+    [onStatus, overrides, patchOverride]
+  );
+
+  const handleWriteCuesClick = useCallback(async () => {
+    if (!lib || !blueprint) return;
+    const res = buildMixCueUpdates(lib, blueprint, padMode);
+    if (res.updates.size === 0) {
+      onAlert(
+        'No Free Pad Slots',
+        'Every track already uses all 8 hot cue pads. Switch pad mode to "Pads 7 & 8" if you want Mix In / Mix Out placed on Pads 7 & 8.'
+      );
+      return;
+    }
+    await onWriteMixCues(res.updates, {
+      tracksUpdated: res.tracksUpdated,
+      cuesPlaced: res.cuesPlaced,
+      skippedFullTracks: res.skippedFullTracks,
+      padMode,
+    });
+  }, [blueprint, lib, onAlert, onWriteMixCues, padMode]);
+
+  const handleSavePlaylistClick = useCallback(async () => {
+    if (!blueprint || blueprint.entries.length === 0) return;
+    const cleanTitle =
+      saveTitle.trim() ||
+      (selectedPlaylist ? `${selectedPlaylist.title} (Mix Order)` : 'Mix Blueprint Set');
+    await onSaveMixOrderPlaylist({
+      title: cleanTitle,
+      parentFolderId: selectedPlaylist?.parent ?? null,
+      overwritePlaylistId: saveMode === 'overwrite' ? selectedPlaylist?.id ?? null : null,
+      saveMode,
+      orderedTrackIds: blueprint.entries.map((e) => e.item.track.id),
+    });
+  }, [blueprint, onSaveMixOrderPlaylist, saveMode, saveTitle, selectedPlaylist]);
+
+  const handleExportHtmlSheet = useCallback(() => {
+    if (!blueprint) return;
+    const html = exportPrintableMixSheetHtml(blueprint);
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const baseName = sanitizeFileName(
+      saveTitle.trim() || selectedPlaylist?.title || 'mix_blueprint',
+      'mix_blueprint'
+    );
+    a.href = url;
+    a.download = `${baseName}_mix_sheet.html`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    onStatus(`Exported printable Mix Sheet (${baseName}_mix_sheet.html).`);
+  }, [blueprint, onStatus, saveTitle, selectedPlaylist]);
+
+  const handleExportM3u8 = useCallback(() => {
+    if (!blueprint) return;
+    const cleanName = saveTitle.trim() || selectedPlaylist?.title || 'Mix Blueprint';
+    const content = exportM3u8(
+      cleanName,
+      blueprint.entries.map((e) => e.item.track)
+    );
+    const blob = new Blob([content], { type: 'audio/x-mpegurl;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${sanitizeFileName(cleanName, 'mix_blueprint')}.m3u8`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    onStatus(`Exported ${sanitizeFileName(cleanName, 'mix_blueprint')}.m3u8`);
+  }, [blueprint, onStatus, saveTitle, selectedPlaylist]);
+
+  const customOverrideCount = Object.keys(overrides).length;
+
+  return (
+    <div className="flex-1 min-h-0 flex flex-col bg-[#f5f7fb] dark:bg-slate-950 text-[#182232] dark:text-slate-100 overflow-hidden">
+      {/* Top Planner Control Strip */}
+      <div className="px-4 py-2.5 bg-white dark:bg-slate-900 border-b border-[#d6deea] dark:border-slate-800 shrink-0 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="flex items-center gap-1.5 pr-1">
+              <GitMerge className="w-4 h-4 text-[#0e7490] dark:text-cyan-400" />
+              <span className="text-[13px] font-bold tracking-tight">Mix Blueprint</span>
+            </div>
+
+            {/* Source Playlist Picker */}
+            <div className="flex items-center gap-1.5">
+              <label className="text-[11.5px] font-medium text-[#526077] dark:text-slate-400">
+                Playlist:
+              </label>
+              <select
+                value={selectedPlaylistId ?? ''}
+                onChange={(e) =>
+                  handleSelectPlaylist(e.target.value ? Number(e.target.value) : null)
+                }
+                disabled={analyzing || leafPlaylists.length === 0}
+                {...infoTip(
+                  'Source Engine DJ Playlist',
+                  'Pick any synced Engine DJ playlist to calculate an optimal mix order and exact Mix-Out / Mix-In cue points for every transition.'
+                )}
+                className="h-7 px-2 rounded border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[12px] font-medium max-w-[230px]"
+              >
+                {leafPlaylists.length === 0 ? (
+                  <option value="">No playlists loaded</option>
+                ) : (
+                  leafPlaylists.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.title}
+                    </option>
+                  ))
+                )}
+              </select>
+              <span className="text-[11px] font-mono-num text-[#64748b] dark:text-slate-400">
+                {playlistTracks.length} track{playlistTracks.length === 1 ? '' : 's'}
+              </span>
+            </div>
+
+            {/* Energy Curve */}
+            <div className="flex items-center gap-1.5">
+              <label className="text-[11.5px] font-medium text-[#526077] dark:text-slate-400">
+                Arc:
+              </label>
+              <select
+                value={curve}
+                onChange={(e) => setCurve(e.target.value as MixCurveStyle)}
+                disabled={analyzing}
+                className="h-7 px-2 rounded border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[12px]"
+              >
+                {MIX_CURVE_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Harmonic Rule */}
+            <div className="flex items-center gap-1.5">
+              <label className="text-[11.5px] font-medium text-[#526077] dark:text-slate-400">
+                Keys:
+              </label>
+              <select
+                value={harmonicRule}
+                onChange={(e) => setHarmonicRule(e.target.value as HarmonicRuleStyle)}
+                disabled={analyzing}
+                className="h-7 px-2 rounded border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[12px]"
+              >
+                {HARMONIC_RULE_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* BPM Tolerance */}
+            <div className="flex items-center gap-1.5">
+              <label className="text-[11.5px] font-medium text-[#526077] dark:text-slate-400">
+                Max BPM:
+              </label>
+              <select
+                value={maxBpmJumpPct}
+                onChange={(e) => setMaxBpmJumpPct(Number(e.target.value))}
+                disabled={analyzing}
+                className="h-7 px-1.5 rounded border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[12px] font-mono-num"
+              >
+                <option value={3}>±3%</option>
+                <option value={5}>±5%</option>
+                <option value={6}>±6%</option>
+                <option value={8}>±8%</option>
+                <option value={12}>±12%</option>
+              </select>
+            </div>
+
+            {/* Pin Opener */}
+            {playlistTracks.length >= 2 && (
+              <div className="flex items-center gap-1.5">
+                <label className="text-[11.5px] font-medium text-[#526077] dark:text-slate-400">
+                  Opener:
+                </label>
+                <select
+                  value={pinnedOpenerId ?? ''}
+                  onChange={(e) =>
+                    setPinnedOpenerId(e.target.value ? Number(e.target.value) : null)
+                  }
+                  disabled={analyzing}
+                  className="h-7 px-2 rounded border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[12px] max-w-[175px]"
+                >
+                  <option value="">Auto Best Opener</option>
+                  {playlistTracks.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.title || t.filename}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            {analyzedItems.length >= 2 && !analyzing && (
+              <button
+                type="button"
+                onClick={handleReoptimizeOrder}
+                {...infoTip(
+                  'Re-Solve Mix Order',
+                  'Instantly re-runs harmonic & energy set ordering using the updated Arc, Key, BPM, or Opener settings without re-scanning audio.'
+                )}
+                className="h-7 px-2.5 rounded border border-[#c8d2e1] dark:border-slate-700 bg-[#f8fafc] hover:bg-[#eef2f7] dark:bg-slate-800 dark:hover:bg-slate-700 text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Re-Order
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleAnalyzeAndBuild()}
+              disabled={analyzing || !lib || playlistTracks.length < 2}
+              className="h-7 px-3 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:opacity-45 text-white text-[12px] font-semibold inline-flex items-center gap-1.5 shadow-sm cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              {analyzing ? 'Analysing...' : 'Analyse & Build Mix Blueprint'}
+            </button>
+          </div>
+        </div>
+
+        {analyzing && (
+          <WorkspaceProgressBar
+            label="Building Mix Blueprint"
+            done={progress.done}
+            total={progress.total}
+            detail={progress.detail}
+            tone="cyan"
+            compact
+            onCancel={() => {
+              cancelRef.current = true;
+            }}
+          />
+        )}
+      </div>
+
+      {/* Main Content Area */}
+      {!blueprint ? (
+        <div className="flex-1 min-h-0 flex items-center justify-center p-6 overflow-y-auto">
+          <div className="max-w-2xl w-full bg-white dark:bg-slate-900 border border-[#d6deea] dark:border-slate-800 rounded-xl p-6 shadow-sm space-y-5">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-lg bg-[#e0f2fe] dark:bg-cyan-950/60 text-[#0284c7] dark:text-cyan-400 flex items-center justify-center shrink-0">
+                <GitMerge className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="text-[16px] font-bold">
+                  Playlist-to-Set Mix Blueprint &amp; Transition Planner
+                </h2>
+                <p className="text-[12.5px] text-[#526077] dark:text-slate-400 mt-1 leading-relaxed">
+                  Pick any Engine DJ playlist above and click{' '}
+                  <strong>Analyse &amp; Build Mix Blueprint</strong>. The planner solves the
+                  smoothest harmonic &amp; energy track order and maps the exact phrase-locked{' '}
+                  <strong>Mix-Out</strong> and <strong>Mix-In</strong> cue points for every
+                  consecutive transition.
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-[12px]">
+              <div className="p-3 rounded-lg bg-[#f8fafc] dark:bg-slate-800/60 border border-[#e2e8f0] dark:border-slate-700/70">
+                <div className="font-semibold flex items-center gap-1.5 text-[#0e7490] dark:text-cyan-400 mb-1">
+                  <ListMusic className="w-3.5 h-3.5" />
+                  1. Smart Set Order
+                </div>
+                <p className="text-[#526077] dark:text-slate-400 text-[11.5px]">
+                  Optimises Camelot key flow, BPM pitch jumps (including 0.5x/2x), and energy arc,
+                  with manual up/down reorder controls.
+                </p>
+              </div>
+              <div className="p-3 rounded-lg bg-[#f8fafc] dark:bg-slate-800/60 border border-[#e2e8f0] dark:border-slate-700/70">
+                <div className="font-semibold flex items-center gap-1.5 text-amber-600 dark:text-amber-400 mb-1">
+                  <Sliders className="w-3.5 h-3.5" />
+                  2. Exact Mix Points
+                </div>
+                <p className="text-[#526077] dark:text-slate-400 text-[11.5px]">
+                  Locks Mix-Out &amp; Mix-In to exact beatgrid phrase bars, detects vocal/bass
+                  clashes, and recommends overlap length &amp; EQ swap bar.
+                </p>
+              </div>
+              <div className="p-3 rounded-lg bg-[#f8fafc] dark:bg-slate-800/60 border border-[#e2e8f0] dark:border-slate-700/70">
+                <div className="font-semibold flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 mb-1">
+                  <Disc3 className="w-3.5 h-3.5" />
+                  3. Audition &amp; Stamp
+                </div>
+                <p className="text-[#526077] dark:text-slate-400 text-[11.5px]">
+                  Preview transitions live on Dual Decks, stamp cyan/amber Mix-In &amp; Mix-Out hot
+                  cues to m.db, or print a gig cue sheet.
+                </p>
+              </div>
+            </div>
+
+            {selectedPlaylist && (
+              <div className="flex items-center justify-between pt-1 border-t border-[#e2e8f0] dark:border-slate-800 text-[12px]">
+                <span className="text-[#526077] dark:text-slate-400">
+                  Ready to analyse: <strong>{selectedPlaylist.title}</strong> ({playlistTracks.length}{' '}
+                  tracks)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleAnalyzeAndBuild()}
+                  disabled={analyzing || playlistTracks.length < 2}
+                  className="px-3.5 py-1.5 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:opacity-45 text-white font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  Build Blueprint Now
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+          {/* Set KPI Bar */}
+          <div className="px-4 py-1.5 bg-[#eef2f7] dark:bg-slate-900/70 border-b border-[#d6deea] dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11.5px] shrink-0">
+            <div className="flex flex-wrap items-center gap-4 font-mono-num">
+              <span>
+                <strong className="font-sans text-[#475569] dark:text-slate-400">Tracks:</strong>{' '}
+                {blueprint.entries.length}
+              </span>
+              <span>
+                <strong className="font-sans text-[#475569] dark:text-slate-400">Live Mix Time:</strong>{' '}
+                {fmtSec(blueprint.effectiveMixDurationSec)}{' '}
+                <span className="text-[#64748b] dark:text-slate-500">
+                  (raw {fmtSec(blueprint.totalDurationSec)})
+                </span>
+              </span>
+              <span>
+                <strong className="font-sans text-[#475569] dark:text-slate-400">Flow Score:</strong>{' '}
+                <span className="font-bold text-[#0e7490] dark:text-cyan-400">
+                  {blueprint.avgScore}/100
+                </span>
+              </span>
+              <span>
+                <strong className="font-sans text-[#475569] dark:text-slate-400">Alerts:</strong>{' '}
+                <span
+                  className={
+                    blueprint.clashCount > 0
+                      ? 'font-bold text-amber-600 dark:text-amber-400'
+                      : 'font-bold text-emerald-600 dark:text-emerald-400'
+                  }
+                >
+                  {blueprint.clashCount}
+                </span>
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={blueprint.entries.length < 2}
+                onClick={() => handleLoadMixIntoDualDecks(0)}
+                {...infoTip(
+                  'Load Mix Blueprint into Dual Decks',
+                  'Opens the Dual Deck A/B player with your full Mix Blueprint queued from Track #1 → #2, cued to Mix-Out & Mix-In with Auto-Load Next enabled.'
+                )}
+                className="px-2.5 py-0.5 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:opacity-45 text-white text-[11px] font-semibold inline-flex items-center gap-1.5 shadow-xs cursor-pointer transition-colors"
+              >
+                <Disc3 className="w-3.5 h-3.5" />
+                Load Mix into Dual Decks
+              </button>
+              <button
+                type="button"
+                onClick={() => setAutoLoadNext((v) => !v)}
+                {...infoTip(
+                  'Auto-Load Next Track',
+                  'When previewing your Mix Blueprint, automatically loads and plays the next track in mix order at its Mix-In cue point.'
+                )}
+                className={`px-2 py-0.5 rounded border text-[11px] font-semibold cursor-pointer transition-colors ${
+                  autoLoadNext
+                    ? 'bg-emerald-100 text-emerald-800 border-emerald-300 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-700'
+                    : 'bg-white dark:bg-slate-800 text-[#475569] dark:text-slate-300 border-[#cbd5e1] dark:border-slate-700'
+                }`}
+              >
+                Auto-Load Next: {autoLoadNext ? 'ON' : 'OFF'}
+              </button>
+              {autoLoadNext && (
+                <button
+                  type="button"
+                  onClick={() => setAutoJumpAtMixOut((v) => !v)}
+                  {...infoTip(
+                    'Jump at Mix-Out Point',
+                    'When ON, single-deck preview automatically jumps into the next track at its Mix-In point right after Mix-Out so you can audition the entire set quickly.'
+                  )}
+                  className={`px-2 py-0.5 rounded border text-[11px] font-semibold cursor-pointer transition-colors ${
+                    autoJumpAtMixOut
+                      ? 'bg-cyan-100 text-cyan-800 border-cyan-300 dark:bg-cyan-950/60 dark:text-cyan-300 dark:border-cyan-700'
+                      : 'bg-white dark:bg-slate-800 text-[#475569] dark:text-slate-300 border-[#cbd5e1] dark:border-slate-700'
+                  }`}
+                >
+                  Jump @ Mix-Out: {autoJumpAtMixOut ? 'ON' : 'OFF'}
+                </button>
+              )}
+              {customOverrideCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setOverrides({})}
+                  className="text-[11px] font-semibold text-[#0e7490] dark:text-cyan-400 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  Reset {customOverrideCount} custom nudge{customOverrideCount === 1 ? '' : 's'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Interactive Set Energy & Flow Arc */}
+          <SetArcSparkline
+            blueprint={blueprint}
+            activeTransitionIdx={activeTransitionIdx}
+            onSelectTransition={(idx) => setActiveTransitionIdx(idx)}
+          />
+
+          {/* 2-Pane Split: Left Set Order + Transitions | Right Active Transition Inspector */}
+          <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+            {/* Left Pane: Mix Sequence & Transition Cards */}
+            <div className="h-[44%] min-h-[140px] max-h-[48%] lg:h-auto lg:min-h-0 lg:max-h-none lg:w-[42%] xl:w-[40%] shrink-0 border-b lg:border-b-0 lg:border-r border-[#d6deea] dark:border-slate-800 overflow-y-auto p-3 space-y-1.5 bg-[#f8fafc] dark:bg-slate-950/60">
+              {blueprint.entries.map((entry, idx) => {
+                const trOut = idx < blueprint.transitions.length ? blueprint.transitions[idx] : null;
+                const trIn = idx > 0 ? blueprint.transitions[idx - 1] : null;
+                const isPlaying = playingTrackId === entry.item.track.id;
+
+                return (
+                  <React.Fragment key={entry.item.track.id}>
+                    {/* Track Card */}
+                    <div
+                      className={`rounded-lg border px-2.5 py-2 bg-white dark:bg-slate-900 transition-colors ${
+                        isPlaying
+                          ? 'border-[#0891b2] dark:border-cyan-500 ring-1 ring-[#0891b2]/25'
+                          : 'border-[#d6deea] dark:border-slate-800'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-start gap-2 min-w-0">
+                          <span className="w-6 h-6 rounded bg-[#eef2f7] dark:bg-slate-800 text-[11px] font-mono-num font-bold flex items-center justify-center shrink-0 mt-0.5 text-[#334155] dark:text-slate-300">
+                            {String(idx + 1).padStart(2, '0')}
+                          </span>
+                          <div className="min-w-0">
+                            <div className="text-[12.5px] font-semibold truncate">
+                              {entry.item.track.title || entry.item.track.filename}
+                            </div>
+                            <div className="text-[11px] text-[#64748b] dark:text-slate-400 truncate">
+                              {entry.item.track.artist || 'Unknown Artist'}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          <span className="px-1.5 py-0.5 rounded bg-[#e0f2fe] dark:bg-cyan-950/70 text-[#0369a1] dark:text-cyan-300 text-[10.5px] font-mono-num font-bold">
+                            {entry.item.camelotKey || '-'}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-[#f1f5f9] dark:bg-slate-800 text-[10.5px] font-mono-num font-semibold">
+                            {entry.item.bpm.toFixed(1)}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-[#f1f5f9] dark:bg-slate-800 text-[10.5px] font-mono-num text-[#475569] dark:text-slate-300">
+                            E{entry.item.energyRating}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="mt-1.5 flex items-center justify-between gap-2 text-[10.5px] text-[#526077] dark:text-slate-400 font-mono-num">
+                        <div className="flex items-center gap-2.5 flex-wrap">
+                          {trIn ? (
+                            <span className="text-[#0e7490] dark:text-cyan-400">
+                              IN {fmtSec(trIn.mixIn.sec)} (B{trIn.mixIn.bar})
+                            </span>
+                          ) : (
+                            <span className="text-[#64748b] dark:text-slate-500">OPENER</span>
+                          )}
+                          {trOut ? (
+                            <span className="text-amber-700 dark:text-amber-400">
+                              OUT {fmtSec(trOut.mixOut.sec)} (B{trOut.mixOut.bar})
+                            </span>
+                          ) : (
+                            <span className="text-[#64748b] dark:text-slate-500">CLOSER</span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onPlayTrack(
+                                entry.item.track,
+                                trIn ? trIn.mixIn.sec : 0
+                              )
+                            }
+                            title="Preview track"
+                            className="p-1 rounded hover:bg-[#e2e8f0] dark:hover:bg-slate-800 text-[#334155] dark:text-slate-300 cursor-pointer"
+                          >
+                            <Play className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleMoveTrack(idx, -1)}
+                            disabled={idx === 0}
+                            title="Move track earlier in mix"
+                            className="p-1 rounded hover:bg-[#e2e8f0] dark:hover:bg-slate-800 disabled:opacity-30 cursor-pointer"
+                          >
+                            <ArrowUp className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleMoveTrack(idx, 1)}
+                            disabled={idx === blueprint.entries.length - 1}
+                            title="Move track later in mix"
+                            className="p-1 rounded hover:bg-[#e2e8f0] dark:hover:bg-slate-800 disabled:opacity-30 cursor-pointer"
+                          >
+                            <ArrowDown className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Transition Connector Button */}
+                    {trOut && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveTransitionIdx(idx)}
+                        className={`w-full text-left px-3 py-1.5 rounded-md border flex items-center justify-between gap-2 text-[11.5px] transition-all cursor-pointer ${
+                          activeTransitionIdx === idx
+                            ? 'bg-[#e0f2fe] dark:bg-cyan-950/60 border-[#0891b2] dark:border-cyan-500 shadow-sm'
+                            : 'bg-white/70 dark:bg-slate-900/50 border-dashed border-[#cbd5e1] dark:border-slate-700 hover:border-[#0891b2]/60'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className={`px-1.5 py-0.5 rounded border text-[10.5px] font-mono-num font-bold ${scoreColorClasses(
+                              trOut.audit.score
+                            )}`}
+                          >
+                            {Math.round(trOut.audit.score)}
+                          </span>
+                          <span className="font-semibold truncate">
+                            Mix #{idx + 1} → #{idx + 2} · {TRANSITION_STYLE_META[trOut.style].shortLabel}
+                          </span>
+                          <span className="text-[10.5px] font-mono-num text-[#64748b] dark:text-slate-400">
+                            {trOut.overlapBars}b
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {trOut.bpmPitchPct !== null && (
+                            <span className="text-[10.5px] font-mono-num text-[#475569] dark:text-slate-400">
+                              {trOut.bpmPitchPct > 0 ? '+' : ''}
+                              {trOut.bpmPitchPct}%
+                            </span>
+                          )}
+                          {trOut.warnings.length > 0 ? (
+                            <AlertTriangle className="w-3.5 h-3.5 text-amber-500" />
+                          ) : (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
+                          )}
+                        </div>
+                      </button>
+                    )}
+                  </React.Fragment>
+                );
+              })}
+            </div>
+
+            {/* Right Pane: Active Transition Inspector */}
+            <div className="flex-1 min-h-0 min-w-0 overflow-y-auto p-4 space-y-3.5 bg-white dark:bg-slate-900">
+              {activeTransition ? (
+                <>
+                  {/* Transition Header */}
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <div className="inline-flex items-center rounded border border-[#cbd5e1] dark:border-slate-700 bg-[#eef2f7] dark:bg-slate-800 overflow-hidden">
+                          <button
+                            type="button"
+                            disabled={activeTransition.index <= 0}
+                            onClick={() =>
+                              setActiveTransitionIdx((i) => Math.max(0, i - 1))
+                            }
+                            title="Previous transition"
+                            className="px-1.5 py-0.5 hover:bg-[#e2e8f0] dark:hover:bg-slate-700 disabled:opacity-35 cursor-pointer"
+                          >
+                            <ChevronLeft className="w-3.5 h-3.5" />
+                          </button>
+                          <span className="text-[11px] font-mono-num font-bold uppercase tracking-wider px-2 py-0.5 text-[#334155] dark:text-slate-300">
+                            Transition #{activeTransition.index + 1} → #{activeTransition.index + 2}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={
+                              activeTransition.index >= blueprint.transitions.length - 1
+                            }
+                            onClick={() =>
+                              setActiveTransitionIdx((i) =>
+                                Math.min(blueprint.transitions.length - 1, i + 1)
+                              )
+                            }
+                            title="Next transition"
+                            className="px-1.5 py-0.5 hover:bg-[#e2e8f0] dark:hover:bg-slate-700 disabled:opacity-35 cursor-pointer"
+                          >
+                            <ChevronRight className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                        <span
+                          className={`text-[11px] font-mono-num font-bold px-2 py-0.5 rounded border ${scoreColorClasses(
+                            activeTransition.audit.score
+                          )}`}
+                        >
+                          Score {Math.round(activeTransition.audit.score)}/100
+                        </span>
+                        <span className="text-[11.5px] font-medium text-[#0e7490] dark:text-cyan-400">
+                          {activeTransition.from.camelotKey} → {activeTransition.to.camelotKey} (
+                          {activeTransition.camelotRelation})
+                        </span>
+                        {activeTransition.bpmPitchPct !== null && (
+                          <span className="text-[11.5px] font-mono-num text-[#475569] dark:text-slate-300">
+                            Pitch B:{' '}
+                            <strong>
+                              {activeTransition.bpmPitchPct > 0 ? '+' : ''}
+                              {activeTransition.bpmPitchPct}%
+                            </strong>
+                            {activeTransition.bpmMatchMode === 'half_time'
+                              ? ' (½x)'
+                              : activeTransition.bpmMatchMode === 'double_time'
+                                ? ' (2x)'
+                                : ''}
+                          </span>
+                        )}
+                      </div>
+                      <h3 className="text-[14.5px] font-bold mt-1.5 leading-snug">
+                        <span className="text-amber-700 dark:text-amber-400">
+                          {activeTransition.from.track.title || activeTransition.from.track.filename}
+                        </span>{' '}
+                        <span className="text-[#94a3b8]">→</span>{' '}
+                        <span className="text-[#0e7490] dark:text-cyan-400">
+                          {activeTransition.to.track.title || activeTransition.to.track.filename}
+                        </span>
+                      </h3>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => handleLoadMixIntoDualDecks(activeTransition.index)}
+                      className="px-3 py-1.5 rounded-md bg-[#0f172a] hover:bg-[#1e293b] dark:bg-cyan-600 dark:hover:bg-cyan-500 text-white text-[12px] font-semibold inline-flex items-center gap-1.5 shadow-sm cursor-pointer shrink-0"
+                    >
+                      <Disc3 className="w-3.5 h-3.5" />
+                      Audition A → B on Dual Decks
+                    </button>
+                  </div>
+
+                  {/* Overlapping Dual Waveform Visualizer */}
+                  <DualOverlapWaveform
+                    transition={activeTransition}
+                    playingTrackId={playingTrackId}
+                    playPosMs={playPosMs}
+                    dualDeckPos={dualDeckPos}
+                    onSeekA={(sec) => onPlayTrack(activeTransition.from.track, sec)}
+                    onSeekB={(sec) => onPlayTrack(activeTransition.to.track, sec)}
+                  />
+
+                  {/* Mix-Out & Mix-In Fine-Tuning Cards */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {/* Deck A Mix-Out Card */}
+                    <div className="rounded-lg border border-amber-300/80 dark:border-amber-700/60 bg-amber-50/40 dark:bg-amber-950/20 p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">
+                          Deck A · Mix-Out Point
+                        </span>
+                        <span className="text-[14px] font-mono-num font-bold text-amber-900 dark:text-amber-200">
+                          {fmtSec(activeTransition.mixOut.sec)}{' '}
+                          <span className="text-[11.5px] font-semibold opacity-80">
+                            (Bar {activeTransition.mixOut.bar})
+                          </span>
+                        </span>
+                      </div>
+                      <p className="text-[11.5px] text-[#475569] dark:text-slate-300">
+                        {activeTransition.mixOut.reason}
+                      </p>
+                      {activeTransition.mixOut.existingCueMatch && (
+                        <div className="text-[11px] text-amber-800 dark:text-amber-300 inline-flex items-center gap-1">
+                          <Tag className="w-3 h-3" />
+                          Near existing cue: <strong>{activeTransition.mixOut.existingCueMatch}</strong>
+                        </div>
+                      )}
+                      <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1">
+                        <div className="flex items-center gap-1">
+                          {[-8, -4, 4, 8].map((d) => (
+                            <button
+                              key={d}
+                              type="button"
+                              onClick={() => nudgeBar(activeTransition.key, 'mixOutBarDelta', d)}
+                              className="px-1.5 py-0.5 rounded border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 hover:bg-amber-100 dark:hover:bg-amber-900/40 text-[11px] font-mono-num font-semibold cursor-pointer"
+                            >
+                              {d > 0 ? `+${d}b` : `${d}b`}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const barSec =
+                                (60 / Math.max(40, activeTransition.from.bpm || 124)) * 4;
+                              onPlayTrack(
+                                activeTransition.from.track,
+                                Math.max(0, activeTransition.mixOut.sec - barSec * 4)
+                              );
+                            }}
+                            title="Play 4 bars before Mix-Out so you hear the approach into START MIX"
+                            className="px-2 py-0.5 rounded border border-amber-400 dark:border-amber-700 bg-white dark:bg-slate-900 hover:bg-amber-100 dark:hover:bg-amber-900/40 text-amber-800 dark:text-amber-300 text-[11px] font-semibold cursor-pointer"
+                          >
+                            -4b Lead-In
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onPlayTrack(
+                                activeTransition.from.track,
+                                Math.max(0, activeTransition.mixOut.sec)
+                              )
+                            }
+                            className="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Volume2 className="w-3 h-3" />
+                            Play Mix-Out
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Deck B Mix-In Card */}
+                    <div className="rounded-lg border border-cyan-300/80 dark:border-cyan-700/60 bg-cyan-50/40 dark:bg-cyan-950/20 p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-bold uppercase tracking-wider text-cyan-800 dark:text-cyan-300">
+                          Deck B · Mix-In Point
+                        </span>
+                        <span className="text-[14px] font-mono-num font-bold text-cyan-900 dark:text-cyan-200">
+                          {fmtSec(activeTransition.mixIn.sec)}{' '}
+                          <span className="text-[11.5px] font-semibold opacity-80">
+                            (Bar {activeTransition.mixIn.bar})
+                          </span>
+                        </span>
+                      </div>
+                      <p className="text-[11.5px] text-[#475569] dark:text-slate-300">
+                        {activeTransition.mixIn.reason}
+                      </p>
+                      {activeTransition.mixIn.existingCueMatch && (
+                        <div className="text-[11px] text-cyan-800 dark:text-cyan-300 inline-flex items-center gap-1">
+                          <Tag className="w-3 h-3" />
+                          Near existing cue: <strong>{activeTransition.mixIn.existingCueMatch}</strong>
+                        </div>
+                      )}
+                      <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1">
+                        <div className="flex items-center gap-1">
+                          {[-8, -4, 4, 8].map((d) => (
+                            <button
+                              key={d}
+                              type="button"
+                              onClick={() => nudgeBar(activeTransition.key, 'mixInBarDelta', d)}
+                              className="px-1.5 py-0.5 rounded border border-cyan-300 dark:border-cyan-700 bg-white dark:bg-slate-900 hover:bg-cyan-100 dark:hover:bg-cyan-900/40 text-[11px] font-mono-num font-semibold cursor-pointer"
+                            >
+                              {d > 0 ? `+${d}b` : `${d}b`}
+                            </button>
+                          ))}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onPlayTrack(
+                              activeTransition.to.track,
+                              Math.max(0, activeTransition.mixIn.sec)
+                            )
+                          }
+                          className="px-2 py-0.5 rounded bg-[#0891b2] hover:bg-[#0e7490] text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Volume2 className="w-3 h-3" />
+                          Play Mix-In
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Overlap Length, Style & Clash Radar */}
+                  <div className="rounded-lg border border-[#d6deea] dark:border-slate-800 bg-[#f8fafc] dark:bg-slate-950/60 p-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2.5">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[11.5px] font-semibold text-[#475569] dark:text-slate-400">
+                            Overlap:
+                          </span>
+                          {([8, 16, 32] as OverlapBars[]).map((bars) => (
+                            <button
+                              key={bars}
+                              type="button"
+                              onClick={() =>
+                                patchOverride(activeTransition.key, { overlapBars: bars })
+                              }
+                              className={`px-2 py-0.5 rounded text-[11.5px] font-mono-num font-semibold border cursor-pointer ${
+                                activeTransition.overlapBars === bars
+                                  ? 'bg-[#0891b2] text-white border-[#0891b2]'
+                                  : 'bg-white dark:bg-slate-900 border-[#cbd5e1] dark:border-slate-700 hover:bg-[#eef2f7]'
+                              }`}
+                            >
+                              {bars}b
+                            </button>
+                          ))}
+                          <span className="text-[11px] font-mono-num text-[#64748b] dark:text-slate-400">
+                            ({Math.round(activeTransition.overlapSec)}s)
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[11.5px] font-semibold text-[#475569] dark:text-slate-400">
+                            Style:
+                          </span>
+                          <select
+                            value={activeTransition.style}
+                            onChange={(e) =>
+                              patchOverride(activeTransition.key, {
+                                style: e.target.value as TransitionStyle,
+                              })
+                            }
+                            className="h-6 px-2 rounded border border-[#cbd5e1] dark:border-slate-700 bg-white dark:bg-slate-900 text-[11.5px] font-medium"
+                          >
+                            {(Object.keys(TRANSITION_STYLE_META) as TransitionStyle[]).map((st) => (
+                              <option key={st} value={st}>
+                                {TRANSITION_STYLE_META[st].label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 text-[11px]">
+                        <span
+                          className={`px-2 py-0.5 rounded border font-semibold ${clashBadgeClasses(
+                            activeTransition.vocalClashRisk
+                          )}`}
+                        >
+                          Vocal Clash: {activeTransition.vocalClashRisk.toUpperCase()}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded border font-semibold ${clashBadgeClasses(
+                            activeTransition.bassClashRisk
+                          )}`}
+                        >
+                          Bass Clash: {activeTransition.bassClashRisk.toUpperCase()}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* DJ Coaching Cue Note */}
+                    <div className="rounded-md bg-white dark:bg-slate-900 border border-[#e2e8f0] dark:border-slate-800 px-3 py-2 text-[12px] leading-relaxed">
+                      <span className="font-bold text-[#0e7490] dark:text-cyan-400 mr-1.5">
+                        Mix Cue:
+                      </span>
+                      {activeTransition.coachingTip}
+                    </div>
+
+                    {activeTransition.warnings.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold uppercase tracking-wider text-amber-700 dark:text-amber-400">
+                            Transition Alerts ({activeTransition.warnings.length})
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleAutoFixTransition(activeTransition)}
+                            className="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Wand2 className="w-3 h-3" />
+                            Auto-Fix Clash
+                          </button>
+                        </div>
+                        {activeTransition.warnings.map((w, i) => (
+                          <div
+                            key={i}
+                            className="flex items-start gap-1.5 text-[11.5px] text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 rounded px-2.5 py-1"
+                          >
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                            <span>{w}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <div className="text-[12.5px] text-[#64748b] dark:text-slate-400 p-4">
+                  Select any transition connector on the left to inspect its Mix-Out and Mix-In
+                  points.
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Bottom Save & Export Action Bar */}
+          <div className="px-4 py-2 bg-white dark:bg-slate-900 border-t border-[#d6deea] dark:border-slate-800 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="text-[11.5px] font-semibold text-[#475569] dark:text-slate-400">
+                Save Name:
+              </label>
+              <input
+                type="text"
+                value={saveTitle}
+                onChange={(e) => setSaveTitle(e.target.value)}
+                placeholder="Mix Blueprint playlist name"
+                className="h-7 px-2.5 rounded border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[12px] w-[210px]"
+              />
+              <select
+                value={saveMode}
+                onChange={(e) => setSaveMode(e.target.value as 'create' | 'overwrite')}
+                className="h-7 px-2 rounded border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[11.5px]"
+              >
+                <option value="create">Save as New Playlist</option>
+                {selectedPlaylist && (
+                  <option value="overwrite">Reorder "{selectedPlaylist.title}"</option>
+                )}
+              </select>
+              <select
+                value={padMode}
+                onChange={(e) => setPadMode(e.target.value as MixCuePadMode)}
+                {...infoTip(
+                  'Hot Cue Pad Placement',
+                  'Free Slots preserves all existing hot cues and places Mix In / Mix Out on empty pads. Pads 7 & 8 always stamps Mix In on Pad 7 and Mix Out on Pad 8.'
+                )}
+                className="h-7 px-2 rounded border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[11.5px]"
+              >
+                <option value="free_slots">Mix Cues → Free Pads (safe)</option>
+                <option value="pads_7_8">Mix Cues → Pads 7 &amp; 8</option>
+              </select>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={blueprint.entries.length < 2}
+                onClick={() => handleLoadMixIntoDualDecks(0)}
+                {...infoTip(
+                  'Load Created Mix Blueprint into Dual Decks',
+                  'Loads your full Mix Blueprint into Dual Deck A/B preview starting at Track #1 → #2 with exact Mix-Out/Mix-In cues and Auto-Load Next.'
+                )}
+                className="h-7 px-2.5 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:opacity-45 text-white text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Disc3 className="w-3.5 h-3.5" />
+                Load into Dual Decks
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleWriteCuesClick()}
+                className="h-7 px-2.5 rounded bg-amber-600 hover:bg-amber-700 text-white text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Tag className="w-3.5 h-3.5" />
+                Write Mix Cues to m.db
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSavePlaylistClick()}
+                className="h-7 px-2.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Save className="w-3.5 h-3.5" />
+                Save Mix Order
+              </button>
+              <button
+                type="button"
+                onClick={handleExportHtmlSheet}
+                className="h-7 px-2.5 rounded border border-[#c8d2e1] dark:border-slate-700 bg-[#f8fafc] hover:bg-[#eef2f7] dark:bg-slate-800 dark:hover:bg-slate-700 text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <FileText className="w-3.5 h-3.5" />
+                Mix Sheet (.html)
+              </button>
+              <button
+                type="button"
+                onClick={handleExportM3u8}
+                className="h-7 px-2.5 rounded border border-[#c8d2e1] dark:border-slate-700 bg-[#f8fafc] hover:bg-[#eef2f7] dark:bg-slate-800 dark:hover:bg-slate-700 text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                .m3u8
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

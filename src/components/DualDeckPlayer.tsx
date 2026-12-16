@@ -53,10 +53,43 @@ interface DeckRuntime {
   error: string;
 }
 
+export interface BlueprintMixStep {
+  track: TrackRow;
+  mixInSec: number;
+  mixOutSec: number;
+  overlapSec: number;
+  mixInBar?: number;
+  mixOutBar?: number;
+  overlapBars?: number;
+  styleLabel?: string;
+  bpmPitchPct?: number | null;
+  barSec?: number;
+}
+
+export interface BlueprintMixQueue {
+  id: number;
+  playlistName: string;
+  steps: BlueprintMixStep[];
+  startIndex: number;
+}
+
+export interface DualDeckPlaybackTick {
+  trackAId: number | null;
+  posAMs: number;
+  trackBId: number | null;
+  posBMs: number;
+}
+
 interface DualDeckPlayerProps {
   lib: EngineLibrary | null;
   deckATrack: TrackRow | null;
   deckBTrack: TrackRow | null;
+  deckASeekSec?: number;
+  deckBSeekSec?: number;
+  deckSeekNonce?: number;
+  blueprintQueue?: BlueprintMixQueue | null;
+  onBlueprintStepChange?: (transitionIdx: number) => void;
+  onDeckPlaybackTick?: (tick: DualDeckPlaybackTick) => void;
   selectedTrack: TrackRow | null;
   onAssignDeckA: (track: TrackRow) => void;
   onAssignDeckB: (track: TrackRow) => void;
@@ -170,6 +203,12 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
   lib,
   deckATrack,
   deckBTrack,
+  deckASeekSec,
+  deckBSeekSec,
+  deckSeekNonce = 0,
+  blueprintQueue = null,
+  onBlueprintStepChange,
+  onDeckPlaybackTick,
   selectedTrack,
   onAssignDeckA,
   onAssignDeckB,
@@ -207,12 +246,107 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
   const [recTrackLog, setRecTrackLog] = useState<MixTrackLogEntry[]>([]);
   const [vuLevel, setVuLevel] = useState<number>(0);
 
-  // Auto-Beatmatch mixer controls
+  // Auto-Beatmatch & Mix Blueprint auto-load controls
   const [autoBeatmatch, setAutoBeatmatch] = useState<boolean>(true);
+  const [autoLoadNext, setAutoLoadNext] = useState<boolean>(true);
+  const [autoMixActive, setAutoMixActive] = useState<boolean>(false);
+  const [queueState, setQueueState] = useState<{
+    deckAIdx: number;
+    deckBIdx: number;
+    nextIdx: number;
+  }>({ deckAIdx: 0, deckBIdx: 1, nextIdx: 2 });
+  const queueStateRef = useRef(queueState);
+  const autoLoadNextRef = useRef<boolean>(true);
+  const blueprintQueueRef = useRef<BlueprintMixQueue | null>(blueprintQueue);
+  const crossfaderRef = useRef<number>(50);
+  const pendingSeekRef = useRef<{ A?: number; B?: number }>({});
+  const loadSeqRef = useRef<{ A: number; B: number }>({ A: 0, B: 0 });
+  const lastHandledSeekNonceRef = useRef<{ A: number; B: number }>({ A: -1, B: -1 });
+  const autoMixRef = useRef<{
+    active: boolean;
+    outSlot: 'A' | 'B';
+    inSlot: 'A' | 'B';
+    mixOutSec: number;
+    mixInSec: number;
+    overlapSec: number;
+    inTriggered: boolean;
+  }>({
+    active: false,
+    outSlot: 'A',
+    inSlot: 'B',
+    mixOutSec: 0,
+    mixInSec: 0,
+    overlapSec: 16,
+    inTriggered: false,
+  });
+  const deckATrackRef = useRef<TrackRow | null>(deckATrack);
+  const deckBTrackRef = useRef<TrackRow | null>(deckBTrack);
+  const onAssignDeckARef = useRef(onAssignDeckA);
+  const onAssignDeckBRef = useRef(onAssignDeckB);
+  const onBlueprintStepChangeRef = useRef(onBlueprintStepChange);
+  const onDeckPlaybackTickRef = useRef(onDeckPlaybackTick);
+  const onStatusRef = useRef(onStatus);
+  const lastTickEmitMsRef = useRef<number>(0);
   const [collapsed, setCollapsed] = useState<boolean>(false);
   const [dragOverSlot, setDragOverSlot] = useState<'A' | 'B' | null>(null);
   const [activeCueDeck, setActiveCueDeck] = useState<'A' | 'B'>('A');
   const [lastCueHit, setLastCueHit] = useState<{ slot: 'A' | 'B'; idx: number } | null>(null);
+
+  useEffect(() => {
+    queueStateRef.current = queueState;
+  }, [queueState]);
+
+  useEffect(() => {
+    autoLoadNextRef.current = autoLoadNext;
+  }, [autoLoadNext]);
+
+  useEffect(() => {
+    deckATrackRef.current = deckATrack;
+  }, [deckATrack]);
+
+  useEffect(() => {
+    deckBTrackRef.current = deckBTrack;
+  }, [deckBTrack]);
+
+  useEffect(() => {
+    blueprintQueueRef.current = blueprintQueue;
+    autoMixRef.current.active = false;
+    setAutoMixActive(false);
+    if (blueprintQueue && blueprintQueue.steps.length >= 2) {
+      const start = Math.max(
+        0,
+        Math.min(blueprintQueue.steps.length - 2, blueprintQueue.startIndex)
+      );
+      const next = { deckAIdx: start, deckBIdx: start + 1, nextIdx: start + 2 };
+      queueStateRef.current = next;
+      setQueueState(next);
+      setCollapsed(false);
+      setMasterSlot('A');
+      setCrossfader(0);
+      setEqA(DEFAULT_EQ);
+      setEqB(DEFAULT_EQ);
+      if (audioARef.current && !audioARef.current.paused) {
+        audioARef.current.pause();
+        setDeckA((p) => ({ ...p, playing: false }));
+      }
+      if (audioBRef.current && !audioBRef.current.paused) {
+        audioBRef.current.pause();
+        setDeckB((p) => ({ ...p, playing: false }));
+      }
+    }
+  }, [blueprintQueue]);
+
+  useEffect(() => {
+    crossfaderRef.current = crossfader;
+  }, [crossfader]);
+
+  useEffect(() => {
+    onAssignDeckARef.current = onAssignDeckA;
+    onAssignDeckBRef.current = onAssignDeckB;
+    onBlueprintStepChangeRef.current = onBlueprintStepChange;
+    onDeckPlaybackTickRef.current = onDeckPlaybackTick;
+    onStatusRef.current = onStatus;
+  }, [onAssignDeckA, onAssignDeckB, onBlueprintStepChange, onDeckPlaybackTick, onStatus]);
 
   useEffect(() => {
     loopARef.current = loopA;
@@ -503,7 +637,75 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
     audioARef.current = elA;
     audioBRef.current = elB;
 
+    const autoAdvanceSlot = (finishedSlot: 'A' | 'B', autoStartOtherDeck: boolean) => {
+      const bq = blueprintQueueRef.current;
+      if (!bq || !autoLoadNextRef.current) return;
+      const cur = queueStateRef.current;
+      const otherSlot: 'A' | 'B' = finishedSlot === 'A' ? 'B' : 'A';
+      const otherEl = otherSlot === 'A' ? audioARef.current : audioBRef.current;
+      const otherSetter = otherSlot === 'A' ? setDeckA : setDeckB;
+      const otherIdx = otherSlot === 'A' ? cur.deckAIdx : cur.deckBIdx;
+
+      if (autoStartOtherDeck && otherEl && otherEl.src && otherEl.paused) {
+        void otherEl
+          .play()
+          .then(() => {
+            otherSetter((prev) => ({
+              ...prev,
+              playing: true,
+              posMs: otherEl.currentTime * 1000,
+              error: '',
+            }));
+          })
+          .catch(() => {});
+      }
+
+      // Keep the audible incoming deck as Tempo Master so loading the next track never warps live audio
+      setMasterSlot(otherSlot);
+
+      if (cur.nextIdx >= bq.steps.length) return;
+      const nextStep = bq.steps[cur.nextIdx];
+      if (!nextStep) return;
+
+      const updated =
+        finishedSlot === 'A'
+          ? { deckAIdx: cur.nextIdx, deckBIdx: cur.deckBIdx, nextIdx: cur.nextIdx + 1 }
+          : { deckAIdx: cur.deckAIdx, deckBIdx: cur.nextIdx, nextIdx: cur.nextIdx + 1 };
+      queueStateRef.current = updated;
+      setQueueState(updated);
+
+      if (finishedSlot === 'A') {
+        pendingSeekRef.current.A = nextStep.mixInSec;
+        if (deckATrackRef.current?.id === nextStep.track.id && audioARef.current) {
+          audioARef.current.currentTime = nextStep.mixInSec;
+          setDeckA((p) => ({ ...p, playing: false, posMs: nextStep.mixInSec * 1000 }));
+          pendingSeekRef.current.A = undefined;
+        } else {
+          onAssignDeckARef.current(nextStep.track);
+        }
+      } else {
+        pendingSeekRef.current.B = nextStep.mixInSec;
+        if (deckBTrackRef.current?.id === nextStep.track.id && audioBRef.current) {
+          audioBRef.current.currentTime = nextStep.mixInSec;
+          setDeckB((p) => ({ ...p, playing: false, posMs: nextStep.mixInSec * 1000 }));
+          pendingSeekRef.current.B = undefined;
+        } else {
+          onAssignDeckBRef.current(nextStep.track);
+        }
+      }
+
+      if (otherIdx >= 0 && otherIdx < bq.steps.length - 1) {
+        onBlueprintStepChangeRef.current?.(otherIdx);
+      }
+
+      const num = String(cur.nextIdx + 1).padStart(2, '0');
+      onStatusRef.current(
+        `Auto-loaded Mix Blueprint #${num} "${nextStep.track.title || nextStep.track.filename}" on Deck ${finishedSlot} (cued @ Mix-In ${fmtTime(nextStep.mixInSec * 1000)}).`
+      );
+    };
+
     const bind = (
+      slot: 'A' | 'B',
       el: HTMLAudioElement,
       setter: React.Dispatch<React.SetStateAction<DeckRuntime>>
     ) => {
@@ -524,8 +726,10 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
               ? el.duration * 1000
               : prev.lenMs,
         }));
-      const onEnd = () =>
+      const onEnd = () => {
         setter((prev) => ({ ...prev, playing: false, posMs: 0 }));
+        autoAdvanceSlot(slot, true);
+      };
 
       el.addEventListener('timeupdate', onTime);
       el.addEventListener('loadedmetadata', onMeta);
@@ -538,8 +742,8 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
       };
     };
 
-    const cleanA = bind(elA, setDeckA);
-    const cleanB = bind(elB, setDeckB);
+    const cleanA = bind('A', elA, setDeckA);
+    const cleanB = bind('B', elB, setDeckB);
     return () => {
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
         try {
@@ -628,6 +832,146 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
 
       const secA = elA.currentTime || 0;
       const secB = elB.currentTime || 0;
+
+      // Emit throttled dual-deck playhead telemetry (~4 Hz) for live Mix Blueprint waveform needles
+      if (onDeckPlaybackTickRef.current && (!elA.paused || !elB.paused)) {
+        const now = Date.now();
+        if (now - lastTickEmitMsRef.current >= 220) {
+          lastTickEmitMsRef.current = now;
+          onDeckPlaybackTickRef.current({
+            trackAId: deckATrackRef.current?.id ?? null,
+            posAMs: secA * 1000,
+            trackBId: deckBTrackRef.current?.id ?? null,
+            posBMs: secB * 1000,
+          });
+        }
+      }
+
+      // Automated Blueprint Transition Preview (cues incoming deck at Mix-Out and smoothly crossfades across overlap)
+      const am = autoMixRef.current;
+      if (am.active) {
+        const outEl = am.outSlot === 'A' ? elA : elB;
+        const inEl = am.inSlot === 'A' ? elA : elB;
+        const inSetter = am.inSlot === 'A' ? setDeckA : setDeckB;
+        const outSec = am.outSlot === 'A' ? secA : secB;
+        if (outEl.paused && !am.inTriggered) {
+          am.active = false;
+          setAutoMixActive(false);
+        } else if (outSec >= am.mixOutSec) {
+          if (!am.inTriggered) {
+            am.inTriggered = true;
+            if (inEl.src) {
+              const dur = inEl.duration && !Number.isNaN(inEl.duration) ? inEl.duration : undefined;
+              const targetSeek = dur !== undefined ? Math.min(Math.max(0, dur - 0.25), am.mixInSec) : Math.max(0, am.mixInSec);
+              inEl.currentTime = targetSeek;
+              if (autoBeatmatch && beatModelA && beatModelB) {
+                inEl.playbackRate = ratePlan.targetRate;
+              }
+              void inEl
+                .play()
+                .then(() => {
+                  inSetter((p) => ({ ...p, playing: true, posMs: inEl.currentTime * 1000, error: '' }));
+                })
+                .catch(() => {});
+            }
+          }
+          const span = Math.max(2, am.overlapSec);
+          const progress = Math.max(0, Math.min(1, (outSec - am.mixOutSec) / span));
+          const targetXf =
+            am.outSlot === 'A'
+              ? Math.round(progress * 100)
+              : Math.round((1 - progress) * 100);
+          if (Math.abs(targetXf - crossfaderRef.current) >= 1) {
+            crossfaderRef.current = targetXf;
+            setCrossfader(targetXf);
+          }
+          if (progress >= 1) {
+            am.active = false;
+            setAutoMixActive(false);
+          }
+        }
+      }
+
+      // Auto-load next Mix Blueprint track onto outgoing deck once faded out past the overlap
+      const bq = blueprintQueueRef.current;
+      if (bq && autoLoadNextRef.current) {
+        const cur = queueStateRef.current;
+        if (cur.nextIdx < bq.steps.length) {
+          const stepA = bq.steps[cur.deckAIdx];
+          const stepB = bq.steps[cur.deckBIdx];
+          const xf = crossfaderRef.current;
+          if (
+            stepA &&
+            cur.deckAIdx < cur.deckBIdx &&
+            !elB.paused &&
+            xf >= 85 &&
+            secA >= stepA.mixOutSec + Math.max(4, stepA.overlapSec) + 2
+          ) {
+            const nextStep = bq.steps[cur.nextIdx];
+            if (nextStep) {
+              elA.pause();
+              setDeckA((p) => ({ ...p, playing: false }));
+              setMasterSlot('B');
+              const updated = {
+                deckAIdx: cur.nextIdx,
+                deckBIdx: cur.deckBIdx,
+                nextIdx: cur.nextIdx + 1,
+              };
+              queueStateRef.current = updated;
+              setQueueState(updated);
+              pendingSeekRef.current.A = nextStep.mixInSec;
+              if (deckATrackRef.current?.id === nextStep.track.id) {
+                elA.currentTime = nextStep.mixInSec;
+                setDeckA((p) => ({ ...p, playing: false, posMs: nextStep.mixInSec * 1000 }));
+                pendingSeekRef.current.A = undefined;
+              } else {
+                onAssignDeckARef.current(nextStep.track);
+              }
+              if (cur.deckBIdx < bq.steps.length - 1) {
+                onBlueprintStepChangeRef.current?.(cur.deckBIdx);
+              }
+              onStatusRef.current(
+                `Crossed to Deck B — auto-loaded #${String(cur.nextIdx + 1).padStart(2, '0')} "${nextStep.track.title || nextStep.track.filename}" on Deck A @ Mix-In ${fmtTime(nextStep.mixInSec * 1000)}.`
+              );
+            }
+          } else if (
+            stepB &&
+            cur.deckBIdx < cur.deckAIdx &&
+            !elA.paused &&
+            xf <= 15 &&
+            secB >= stepB.mixOutSec + Math.max(4, stepB.overlapSec) + 2
+          ) {
+            const nextStep = bq.steps[cur.nextIdx];
+            if (nextStep) {
+              elB.pause();
+              setDeckB((p) => ({ ...p, playing: false }));
+              setMasterSlot('A');
+              const updated = {
+                deckAIdx: cur.deckAIdx,
+                deckBIdx: cur.nextIdx,
+                nextIdx: cur.nextIdx + 1,
+              };
+              queueStateRef.current = updated;
+              setQueueState(updated);
+              pendingSeekRef.current.B = nextStep.mixInSec;
+              if (deckBTrackRef.current?.id === nextStep.track.id) {
+                elB.currentTime = nextStep.mixInSec;
+                setDeckB((p) => ({ ...p, playing: false, posMs: nextStep.mixInSec * 1000 }));
+                pendingSeekRef.current.B = undefined;
+              } else {
+                onAssignDeckBRef.current(nextStep.track);
+              }
+              if (cur.deckAIdx < bq.steps.length - 1) {
+                onBlueprintStepChangeRef.current?.(cur.deckAIdx);
+              }
+              onStatusRef.current(
+                `Crossed to Deck A — auto-loaded #${String(cur.nextIdx + 1).padStart(2, '0')} "${nextStep.track.title || nextStep.track.filename}" on Deck B @ Mix-In ${fmtTime(nextStep.mixInSec * 1000)}.`
+              );
+            }
+          }
+        }
+      }
+
       const barA = currentBarBeat(beatModelA, secA);
       const barB = currentBarBeat(beatModelB, secB);
 
@@ -768,6 +1112,8 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
       const setter = slot === 'A' ? setDeckA : setDeckB;
       if (!el) return;
 
+      const seq = ++loadSeqRef.current[slot];
+
       if (!track) {
         el.pause();
         el.removeAttribute('src');
@@ -790,7 +1136,10 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
       }));
 
       const src = await resolveAudioForTrack(track);
+      if (seq !== loadSeqRef.current[slot]) return;
       if (!src) {
+        el.pause();
+        el.removeAttribute('src');
         setter((prev) => ({
           ...prev,
           loading: false,
@@ -800,20 +1149,41 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
       }
 
       if (el.src !== src.url) {
+        el.pause();
         el.src = src.url;
-        await new Promise<void>((resolve) => {
-          if (el.readyState >= 1) resolve();
-          else {
-            const onReady = () => {
-              el.removeEventListener('loadedmetadata', onReady);
-              resolve();
-            };
-            el.addEventListener('loadedmetadata', onReady);
+        const loadErr = await new Promise<string | null>((resolve) => {
+          if (el.readyState >= 1) {
+            resolve(null);
+            return;
           }
+          let done = false;
+          const finish = (errMsg: string | null) => {
+            if (done) return;
+            done = true;
+            window.clearTimeout(timer);
+            el.removeEventListener('loadedmetadata', onReady);
+            el.removeEventListener('error', onError);
+            resolve(errMsg);
+          };
+          const onReady = () => finish(null);
+          const onError = () => finish('Audio decode failed');
+          const timer = window.setTimeout(() => finish('Audio load timed out'), 10000);
+          el.addEventListener('loadedmetadata', onReady);
+          el.addEventListener('error', onError);
         });
+        if (seq !== loadSeqRef.current[slot]) return;
+        if (loadErr) {
+          setter((prev) => ({ ...prev, loading: false, error: loadErr }));
+          return;
+        }
       }
 
-      setter((prev) => ({ ...prev, loading: false }));
+      setter((prev) => ({
+        ...prev,
+        loading: false,
+        lenMs:
+          el.duration && !Number.isNaN(el.duration) ? el.duration * 1000 : prev.lenMs,
+      }));
 
       applyPitchLock(el, keyLock);
 
@@ -825,13 +1195,24 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
           : 1;
 
       if (seekSec !== undefined) {
-        el.currentTime = Math.max(0, seekSec);
+        const clampedSeek = Math.max(
+          0,
+          el.duration && !Number.isNaN(el.duration)
+            ? Math.min(Math.max(0, el.duration - 0.25), seekSec)
+            : seekSec
+        );
+        el.currentTime = clampedSeek;
+        setter((prev) => ({ ...prev, posMs: clampedSeek * 1000 }));
       }
 
       if (autoPlay) {
         try {
           ensureEqGraph();
           await el.play();
+          if (seq !== loadSeqRef.current[slot]) {
+            el.pause();
+            return;
+          }
           setter((prev) => ({
             ...prev,
             playing: true,
@@ -839,6 +1220,7 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
             error: '',
           }));
         } catch (err) {
+          if (seq !== loadSeqRef.current[slot]) return;
           setter((prev) => ({
             ...prev,
             error: err instanceof Error ? err.message : 'Playback blocked',
@@ -858,14 +1240,161 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
     ]
   );
 
-  // Sync external deck assignments
+  // Sync external deck assignments (consuming deckASeekSec / deckBSeekSec only when deckSeekNonce advances)
   useEffect(() => {
-    void loadTrackIntoAudio('A', deckATrack);
-  }, [deckATrack?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+    const nonceChanged = deckSeekNonce !== lastHandledSeekNonceRef.current.A;
+    lastHandledSeekNonceRef.current.A = deckSeekNonce;
+    const seek =
+      pendingSeekRef.current.A !== undefined
+        ? pendingSeekRef.current.A
+        : nonceChanged
+          ? deckASeekSec
+          : 0;
+    pendingSeekRef.current.A = undefined;
+    void loadTrackIntoAudio('A', deckATrack, seek);
+  }, [deckATrack?.id, deckSeekNonce]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    void loadTrackIntoAudio('B', deckBTrack);
-  }, [deckBTrack?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+    const nonceChanged = deckSeekNonce !== lastHandledSeekNonceRef.current.B;
+    lastHandledSeekNonceRef.current.B = deckSeekNonce;
+    const seek =
+      pendingSeekRef.current.B !== undefined
+        ? pendingSeekRef.current.B
+        : nonceChanged
+          ? deckBSeekSec
+          : 0;
+    pendingSeekRef.current.B = undefined;
+    void loadTrackIntoAudio('B', deckBTrack, seek);
+  }, [deckBTrack?.id, deckSeekNonce]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const cueBlueprintMixPoints = useCallback(
+    async (autoStartTransition: boolean) => {
+      const bq = blueprintQueueRef.current;
+      if (!bq || bq.steps.length < 2) return;
+      const cur = queueStateRef.current;
+      const aIsOut = cur.deckAIdx <= cur.deckBIdx;
+      const outSlot: 'A' | 'B' = aIsOut ? 'A' : 'B';
+      const inSlot: 'A' | 'B' = aIsOut ? 'B' : 'A';
+      const outStep = bq.steps[aIsOut ? cur.deckAIdx : cur.deckBIdx];
+      const inStep = bq.steps[aIsOut ? cur.deckBIdx : cur.deckAIdx];
+      if (!outStep || !inStep) return;
+
+      const leadBarsSec = outStep.barSec ? outStep.barSec * 4 : 8;
+      const leadInOut = Math.max(0, outStep.mixOutSec - leadBarsSec);
+
+      autoMixRef.current.active = false;
+      setAutoMixActive(false);
+      setMasterSlot(outSlot);
+      setCrossfader(outSlot === 'A' ? 0 : 100);
+      crossfaderRef.current = outSlot === 'A' ? 0 : 100;
+
+      const outEl = outSlot === 'A' ? audioARef.current : audioBRef.current;
+      const inEl = inSlot === 'A' ? audioARef.current : audioBRef.current;
+      if (inEl && !inEl.paused) {
+        inEl.pause();
+        (inSlot === 'A' ? setDeckA : setDeckB)((p) => ({ ...p, playing: false }));
+      }
+      if (outEl && !outEl.paused && !autoStartTransition) {
+        outEl.pause();
+        (outSlot === 'A' ? setDeckA : setDeckB)((p) => ({ ...p, playing: false }));
+      }
+
+      await Promise.all([
+        loadTrackIntoAudio(outSlot, outStep.track, leadInOut, autoStartTransition),
+        loadTrackIntoAudio(inSlot, inStep.track, inStep.mixInSec, false),
+      ]);
+
+      if (autoStartTransition) {
+        const stillPlaying = outEl && !outEl.paused;
+        if (stillPlaying) {
+          autoMixRef.current = {
+            active: true,
+            outSlot,
+            inSlot,
+            mixOutSec: outStep.mixOutSec,
+            mixInSec: inStep.mixInSec,
+            overlapSec: Math.max(4, outStep.overlapSec || 16),
+            inTriggered: false,
+          };
+          setAutoMixActive(true);
+          onStatus(
+            `Previewing Mix #${Math.min(cur.deckAIdx, cur.deckBIdx) + 1} → #${Math.max(cur.deckAIdx, cur.deckBIdx) + 1}: Deck ${outSlot} leading in (-4b) → Deck ${inSlot} drops @ ${fmtTime(outStep.mixOutSec * 1000)}.`
+          );
+        }
+      } else {
+        onStatus(
+          `Cued Mix Points — Deck ${outSlot} @ ${fmtTime(leadInOut * 1000)} (-4b before Mix-Out) · Deck ${inSlot} @ Mix-In ${fmtTime(inStep.mixInSec * 1000)}.`
+        );
+      }
+    },
+    [loadTrackIntoAudio, onStatus]
+  );
+
+  const jumpBlueprintTransition = useCallback(
+    (delta: -1 | 1) => {
+      if (!blueprintQueue || blueprintQueue.steps.length < 2) return;
+      const curBase = Math.min(queueState.deckAIdx, queueState.deckBIdx);
+      const nextBase = Math.max(
+        0,
+        Math.min(blueprintQueue.steps.length - 2, curBase + delta)
+      );
+      const stepA = blueprintQueue.steps[nextBase];
+      const stepB = blueprintQueue.steps[nextBase + 1];
+      if (!stepA || !stepB) return;
+
+      autoMixRef.current.active = false;
+      setAutoMixActive(false);
+      if (audioARef.current && !audioARef.current.paused) {
+        audioARef.current.pause();
+        setDeckA((p) => ({ ...p, playing: false }));
+      }
+      if (audioBRef.current && !audioBRef.current.paused) {
+        audioBRef.current.pause();
+        setDeckB((p) => ({ ...p, playing: false }));
+      }
+
+      const updated = { deckAIdx: nextBase, deckBIdx: nextBase + 1, nextIdx: nextBase + 2 };
+      queueStateRef.current = updated;
+      setQueueState(updated);
+
+      const leadInA = Math.max(0, stepA.mixOutSec - (stepA.barSec ? stepA.barSec * 4 : 8));
+      pendingSeekRef.current.A = leadInA;
+      pendingSeekRef.current.B = stepB.mixInSec;
+      setMasterSlot('A');
+      setCrossfader(0);
+      crossfaderRef.current = 0;
+
+      if (deckATrack?.id === stepA.track.id && audioARef.current) {
+        audioARef.current.currentTime = leadInA;
+        setDeckA((p) => ({ ...p, playing: false, posMs: leadInA * 1000 }));
+        pendingSeekRef.current.A = undefined;
+      } else {
+        onAssignDeckA(stepA.track);
+      }
+      if (deckBTrack?.id === stepB.track.id && audioBRef.current) {
+        audioBRef.current.currentTime = stepB.mixInSec;
+        setDeckB((p) => ({ ...p, playing: false, posMs: stepB.mixInSec * 1000 }));
+        pendingSeekRef.current.B = undefined;
+      } else {
+        onAssignDeckB(stepB.track);
+      }
+      onBlueprintStepChange?.(nextBase);
+      onStatus(
+        `Loaded Transition #${nextBase + 1} → #${nextBase + 2}: Deck A @ ${fmtTime(leadInA * 1000)} → Deck B @ ${fmtTime(stepB.mixInSec * 1000)}.`
+      );
+    },
+    [
+      blueprintQueue,
+      deckATrack?.id,
+      deckBTrack?.id,
+      onAssignDeckA,
+      onAssignDeckB,
+      onBlueprintStepChange,
+      onStatus,
+      queueState.deckAIdx,
+      queueState.deckBIdx,
+    ]
+  );
 
   const alignFollowerPhase = useCallback(
     (alignMode: 'beat' | 'bar' = 'bar', quiet = false) => {
@@ -1564,7 +2093,113 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
   const bothLoaded = Boolean(beatModelA && beatModelB);
 
   return (
-    <div className="mx-4 px-3 py-1.5 rounded-md bg-[#ffffff] dark:bg-[#161f2e] border border-[#d6deea] dark:border-slate-700 shadow-2xs shrink-0 space-y-1.5">
+    <div className="mx-4 px-3 py-1.5 rounded-md bg-[#ffffff] dark:bg-[#161f2e] border border-[#d6deea] dark:border-slate-700 shadow-2xs shrink-0 max-h-[46vh] overflow-y-auto space-y-1.5">
+      {blueprintQueue && blueprintQueue.steps.length >= 2 && (() => {
+        const aIsOut = queueState.deckAIdx <= queueState.deckBIdx;
+        const outStep = blueprintQueue.steps[aIsOut ? queueState.deckAIdx : queueState.deckBIdx];
+        const inStep = blueprintQueue.steps[aIsOut ? queueState.deckBIdx : queueState.deckAIdx];
+        return (
+          <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-[#f0f9ff] dark:bg-cyan-950/35 border border-[#bae6fd] dark:border-cyan-800/70 text-[11px]">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 min-w-0">
+              <span className="font-bold uppercase tracking-wider text-[#0369a1] dark:text-cyan-300 whitespace-nowrap">
+                Mix Blueprint: {blueprintQueue.playlistName}
+              </span>
+              <span className="font-mono-num text-[#334155] dark:text-slate-300 whitespace-nowrap">
+                Deck A #{queueState.deckAIdx + 1} · Deck B #{queueState.deckBIdx + 1}
+              </span>
+              {outStep && inStep && (
+                <span className="font-mono-num text-[#0e7490] dark:text-cyan-300 whitespace-nowrap">
+                  OUT {fmtTime(outStep.mixOutSec * 1000)}
+                  {outStep.mixOutBar ? ` (B${outStep.mixOutBar})` : ''} → IN{' '}
+                  {fmtTime(inStep.mixInSec * 1000)}
+                  {inStep.mixInBar ? ` (B${inStep.mixInBar})` : ''}
+                  {outStep.overlapBars ? ` · ${outStep.overlapBars}b` : ''}
+                  {outStep.styleLabel ? ` ${outStep.styleLabel}` : ''}
+                </span>
+              )}
+              <span className="text-[#475569] dark:text-slate-400 truncate max-w-[230px]">
+                {queueState.nextIdx < blueprintQueue.steps.length
+                  ? `Next auto-load: #${queueState.nextIdx + 1} ${
+                      blueprintQueue.steps[queueState.nextIdx].track.title ||
+                      blueprintQueue.steps[queueState.nextIdx].track.filename
+                    }`
+                  : 'Final tracks loaded'}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  if (autoMixActive) {
+                    autoMixRef.current.active = false;
+                    setAutoMixActive(false);
+                    onStatus('Stopped automated crossfade — manual mixer control active.');
+                  } else {
+                    void cueBlueprintMixPoints(true);
+                  }
+                }}
+                {...infoTip(
+                  autoMixActive ? 'Stop Auto-Mix Preview' : 'Preview A → B Transition Automatically',
+                  'Plays the outgoing deck from 4 bars before Mix-Out, starts the incoming deck beat-synced at Mix-In, and smoothly crossfades across the planned overlap.'
+                )}
+                className={`px-2 py-0.5 rounded border text-[10.5px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap ${
+                  autoMixActive
+                    ? 'bg-rose-600 border-rose-700 text-white'
+                    : 'bg-[#0891b2] hover:bg-[#0e7490] border-[#0e7490] text-white'
+                }`}
+              >
+                {autoMixActive ? <Square size={9} /> : <Play size={10} />}
+                {autoMixActive ? 'Stop Auto-Mix' : 'Preview Transition'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void cueBlueprintMixPoints(false)}
+                {...infoTip(
+                  'Cue Mix Points',
+                  'Re-cues the outgoing deck 4 bars before Mix-Out and the incoming deck right at Mix-In for manual DJ practice.'
+                )}
+                className="px-2 py-0.5 rounded border border-[#bae6fd] dark:border-cyan-800 bg-white dark:bg-slate-900 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950 text-[10.5px] font-semibold cursor-pointer whitespace-nowrap"
+              >
+                Cue Mix Points
+              </button>
+              <button
+                type="button"
+                onClick={() => setAutoLoadNext((v) => !v)}
+                {...infoTip(
+                  'Auto-Load Next Blueprint Track',
+                  'Automatically cues the next track from your Mix Blueprint onto the outgoing deck when a track finishes or crosses out past the overlap.'
+                )}
+                className={`px-2 py-0.5 rounded border text-[10.5px] font-semibold cursor-pointer whitespace-nowrap ${
+                  autoLoadNext
+                    ? 'bg-[#d1fae5] dark:bg-emerald-950/70 border-[#34d399] dark:border-emerald-700 text-[#065f46] dark:text-emerald-300'
+                    : 'bg-white dark:bg-slate-800 border-[#cbd5e1] dark:border-slate-600 text-[#4b586e] dark:text-slate-300'
+                }`}
+              >
+                Auto-Load Next: {autoLoadNext ? 'ON' : 'OFF'}
+              </button>
+              <button
+                type="button"
+                disabled={Math.min(queueState.deckAIdx, queueState.deckBIdx) <= 0}
+                onClick={() => jumpBlueprintTransition(-1)}
+                className="px-1.5 py-0.5 rounded border border-[#bae6fd] dark:border-cyan-800 bg-white dark:bg-slate-900 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950 disabled:opacity-35 font-semibold cursor-pointer"
+              >
+                ← Prev Mix
+              </button>
+              <button
+                type="button"
+                disabled={
+                  Math.min(queueState.deckAIdx, queueState.deckBIdx) >=
+                  blueprintQueue.steps.length - 2
+                }
+                onClick={() => jumpBlueprintTransition(1)}
+                className="px-1.5 py-0.5 rounded border border-[#bae6fd] dark:border-cyan-800 bg-white dark:bg-slate-900 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950 disabled:opacity-35 font-semibold cursor-pointer"
+              >
+                Next Mix →
+              </button>
+            </div>
+          </div>
+        );
+      })()}
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           <Disc3 size={14} className="text-[#0891b2] dark:text-cyan-400 shrink-0" />
@@ -1808,8 +2443,18 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
             min={0}
             max={100}
             value={crossfader}
-            onDoubleClick={() => setCrossfader(50)}
-            onChange={(e) => setCrossfader(Number(e.target.value))}
+            onDoubleClick={() => {
+              autoMixRef.current.active = false;
+              setAutoMixActive(false);
+              setCrossfader(50);
+            }}
+            onChange={(e) => {
+              if (autoMixRef.current.active) {
+                autoMixRef.current.active = false;
+                setAutoMixActive(false);
+              }
+              setCrossfader(Number(e.target.value));
+            }}
             aria-label="Deck A to Deck B crossfader"
             {...infoTip('Dual Deck Crossfader', 'Blends audio output between Deck A and Deck B (double-click slider to reset to 50/50 center).')}
             className="rcg-crossfader w-full"

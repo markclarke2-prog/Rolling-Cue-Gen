@@ -522,12 +522,31 @@ export async function triggerOnlinePackageDownload(
     new Set([dlUrl, ...fallbackUrls].map((u) => String(u || '').trim()).filter(Boolean))
   );
 
+  // GitHub Release download URLs redirect to release-assets.githubusercontent.com (no CORS for fetch)
+  // and serve Content-Disposition: attachment — trigger synchronously so browser user-gesture isn't lost.
+  const firstUrl = candidates[0] || '';
+  if (/^https?:\/\/github\.com\/[^/]+\/[^/]+\/releases\/download\//i.test(firstUrl)) {
+    const cleanName =
+      expectedFilename || safeUrlTail(firstUrl) || 'Rollin-Cue-Generator-Setup.exe';
+    const a = document.createElement('a');
+    a.href = firstUrl;
+    a.download = cleanName;
+    a.rel = 'noopener noreferrer';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    return 'downloaded';
+  }
+
   for (const candidateUrl of candidates) {
     const cleanUrlPath = candidateUrl.split('?')[0];
     const isDirectPackage =
       /\.(zip|exe|msi|json)$/i.test(cleanUrlPath) &&
       /^https?:\/\//i.test(candidateUrl);
     if (!isDirectPackage) continue;
+    if (/^https?:\/\/github\.com\/[^/]+\/[^/]+\/releases\/download\//i.test(candidateUrl)) {
+      continue;
+    }
 
     const cleanName =
       expectedFilename ||

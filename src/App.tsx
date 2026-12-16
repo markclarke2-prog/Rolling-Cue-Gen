@@ -9,6 +9,7 @@ import {
   Download,
   Folder,
   FolderOpen,
+  GitMerge,
   HelpCircle,
   ListMusic,
   Lock,
@@ -158,12 +159,18 @@ import { ConfirmModal, DialogState } from './components/ConfirmModal';
 import { BeatgridAdjustAction, CueCanvas } from './components/CueCanvas';
 import { BeatgridWaveformAuditWorkspace } from './components/BeatgridWaveformAuditWorkspace';
 import { CuePreviewDialog } from './components/CuePreviewDialog';
-import { DualDeckPlayer } from './components/DualDeckPlayer';
+import {
+  BlueprintMixQueue,
+  DualDeckPlaybackTick,
+  DualDeckPlayer,
+} from './components/DualDeckPlayer';
 import { InfoTooltipLayer, infoTip } from './components/InfoTooltip';
 import { DexiconWorkspace } from './components/LexiconWorkspace';
 import { MidiMapperModal } from './components/MidiMapperModal';
+import { MixBlueprintWorkspace } from './components/MixBlueprintWorkspace';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { PlaylistCreatorWorkspace } from './components/PlaylistCreatorWorkspace';
+import { MixCuePadMode } from './core/mixBlueprint';
 import { AUDIO_TYPES, SettingsModal } from './components/SettingsModal';
 import { WorkspaceProgressBar } from './components/WorkspaceProgressBar';
 import { GENRE_CUE_PROFILE_SUMMARY } from './core/genreCueProfiles';
@@ -188,10 +195,10 @@ interface TrackViewState {
 export default function App() {
   const [cfg, setCfg] = useState<AppSettings>(() => loadSettings());
   const [workspaceMode, setWorkspaceMode] = useState<
-    'cue_gen' | 'dexicon' | 'playlist_creator' | 'beatgrid_audit'
+    'cue_gen' | 'dexicon' | 'playlist_creator' | 'mix_blueprint' | 'beatgrid_audit'
   >('cue_gen');
   const [visitedWorkspaces, setVisitedWorkspaces] = useState<
-    Set<'cue_gen' | 'dexicon' | 'playlist_creator' | 'beatgrid_audit'>
+    Set<'cue_gen' | 'dexicon' | 'playlist_creator' | 'mix_blueprint' | 'beatgrid_audit'>
   >(() => new Set(['cue_gen']));
 
   useEffect(() => {
@@ -284,6 +291,14 @@ export default function App() {
   const [showCueStripWithDualDeck, setShowCueStripWithDualDeck] = useState<boolean>(false);
   const [deckATrackId, setDeckATrackId] = useState<number | null>(null);
   const [deckBTrackId, setDeckBTrackId] = useState<number | null>(null);
+  const [deckASeekSec, setDeckASeekSec] = useState<number | undefined>(undefined);
+  const [deckBSeekSec, setDeckBSeekSec] = useState<number | undefined>(undefined);
+  const [deckSeekNonce, setDeckSeekNonce] = useState<number>(0);
+  const [blueprintDualQueue, setBlueprintDualQueue] = useState<BlueprintMixQueue | null>(null);
+  const [blueprintActiveTransIdx, setBlueprintActiveTransIdx] = useState<number | null>(null);
+  const [dualDeckPos, setDualDeckPos] = useState<DualDeckPlaybackTick | null>(null);
+  const singlePlaySeqRef = useRef<number>(0);
+  const [previewEndedNonce, setPreviewEndedNonce] = useState<number>(0);
   const [showRadarDrawer, setShowRadarDrawer] = useState<boolean>(false);
   const [activeCueIdx, setActiveCueIdx] = useState<number | null>(null);
   const cueHitTimerRef = useRef<number | null>(null);
@@ -509,6 +524,13 @@ export default function App() {
 
       setLib(opened);
       setDbPath(name);
+      setBlueprintDualQueue(null);
+      setBlueprintActiveTransIdx(null);
+      setDualDeckPos(null);
+      setDeckATrackId(null);
+      setDeckBTrackId(null);
+      setDeckASeekSec(undefined);
+      setDeckBSeekSec(undefined);
       if (!opts?.isDemo) {
         setCfg((prev) => {
           const prevRecents = Array.isArray(prev.recent_locations) ? prev.recent_locations : [];
@@ -862,9 +884,17 @@ export default function App() {
 
   const handleStageDualDeckTransition = useCallback(
     (deckA: TrackRow, deckB: TrackRow) => {
+      if (audioElRef.current && !audioElRef.current.paused) {
+        audioElRef.current.pause();
+        setIsPlaying(false);
+      }
       setShowDualDeck(true);
+      setBlueprintDualQueue(null);
+      setDeckASeekSec(undefined);
+      setDeckBSeekSec(undefined);
       setDeckATrackId(deckA.id);
       setDeckBTrackId(deckB.id);
+      setDeckSeekNonce((n) => n + 1);
       setStatus(
         `Staged transition "${deckA.title || deckA.filename}" (Deck A) → "${
           deckB.title || deckB.filename
@@ -873,6 +903,30 @@ export default function App() {
     },
     []
   );
+
+  const handleStageBlueprintDualDeck = useCallback((queue: BlueprintMixQueue) => {
+    if (queue.steps.length < 2) return;
+    if (audioElRef.current && !audioElRef.current.paused) {
+      audioElRef.current.pause();
+      setIsPlaying(false);
+    }
+    const start = Math.max(0, Math.min(queue.steps.length - 2, queue.startIndex));
+    const stepA = queue.steps[start];
+    const stepB = queue.steps[start + 1];
+    const leadBarsSec = stepA.barSec ? stepA.barSec * 4 : 8;
+    const leadInA = Math.max(0, stepA.mixOutSec - leadBarsSec);
+    setShowDualDeck(true);
+    setBlueprintDualQueue(queue);
+    setBlueprintActiveTransIdx(start);
+    setDeckATrackId(stepA.track.id);
+    setDeckBTrackId(stepB.track.id);
+    setDeckASeekSec(leadInA);
+    setDeckBSeekSec(stepB.mixInSec);
+    setDeckSeekNonce((n) => n + 1);
+    setStatus(
+      `Loaded Mix Blueprint #${start + 1} → #${start + 2} into Dual Decks (Auto-Load Next ON) — Deck A @ ${fmtTime(leadInA * 1000)}, Deck B @ ${fmtTime(stepB.mixInSec * 1000)}.`
+    );
+  }, []);
 
   const handleUpdatePlaylistCreatorSettings = useCallback(
     (patch: Partial<PlaylistCreatorSettings>) => {
@@ -1023,6 +1077,52 @@ export default function App() {
     }
   };
 
+  const handleWriteMixBlueprintCues = async (
+    updates: Map<number, Uint8Array>,
+    summary: {
+      tracksUpdated: number;
+      cuesPlaced: number;
+      skippedFullTracks: number;
+      padMode: MixCuePadMode;
+    }
+  ) => {
+    if (!lib || updates.size === 0) return;
+    try {
+      const bak = lib.backup('Write Mix Blueprint Mix-In/Mix-Out cues');
+      const written = lib.writeQuickCues(updates);
+      const diskRes = await persistDbChanges(bak, {
+        quiet: true,
+        downloadFallbackOnReadonly: true,
+      });
+      refreshLibraryState(lib, currentList);
+      setBandVersion((v) => v + 1);
+      const skippedNote =
+        summary.skippedFullTracks > 0
+          ? `\nSkipped ${summary.skippedFullTracks} track(s) with all 8 cue pads full.`
+          : '';
+      const diskNote = diskRes.saved
+        ? `Written directly to Engine DJ database: ${lib.dbPath}`
+        : diskRes.downloaded
+          ? `Exported updated m.db file — replace your Engine Library/Database2/m.db with Engine DJ closed.`
+          : diskRes.error
+            ? `Disk write warning: ${diskRes.error}. Changes are in session — click "Save m.db..." to export.`
+            : `Changes kept in session — click "Save m.db..." to export.`;
+      setStatus(
+        `Stamped ${summary.cuesPlaced} Mix-In / Mix-Out hot cues across ${written} track(s).`
+      );
+      showAlert(
+        APP_NAME,
+        `Stamped ${summary.cuesPlaced} Mix-In / Mix-Out hot cues onto ${written} track(s) (${
+          summary.padMode === 'pads_7_8' ? 'Pads 7 & 8' : 'free pad slots, existing cues preserved'
+        }).${skippedNote}\n\nBackup created: ${diskRes.backupPath || bak}\n${diskNote}`
+      );
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setStatus(`Failed to write Mix Blueprint cues: ${msg}`);
+      showAlert('Engine DJ Database Write Error', msg, 'error');
+    }
+  };
+
   const handleClearMixMarks = async (trackIds: number[]) => {
     if (!lib || !trackIds.length) return;
     try {
@@ -1065,6 +1165,7 @@ export default function App() {
     const onEnded = () => {
       setIsPlaying(false);
       setPlayPosMs(0);
+      setPreviewEndedNonce((n) => n + 1);
     };
     const onLoadedMetadata = () => {
       if (audio.duration && !Number.isNaN(audio.duration)) {
@@ -1082,6 +1183,18 @@ export default function App() {
       audio.removeEventListener('loadedmetadata', onLoadedMetadata);
     };
   }, []);
+
+  // Ensure single-deck audio stops cleanly whenever Dual Decks opens, and clear telemetry on close
+  useEffect(() => {
+    if (showDualDeck) {
+      if (audioElRef.current && !audioElRef.current.paused) {
+        audioElRef.current.pause();
+        setIsPlaying(false);
+      }
+    } else {
+      setDualDeckPos(null);
+    }
+  }, [showDualDeck]);
 
   // Split pane dragging
   useEffect(() => {
@@ -1228,7 +1341,10 @@ export default function App() {
       const audio = audioElRef.current;
       if (!audio) return false;
 
+      const seq = ++singlePlaySeqRef.current;
+
       const src = await resolveAudioForTrack(track);
+      if (seq !== singlePlaySeqRef.current) return false;
       if (!src) {
         setNowPlayingText('Audio file not attached');
         setStatus(
@@ -1238,25 +1354,49 @@ export default function App() {
       }
 
       if (playingTrackId !== track.id || audio.src !== src.url) {
+        audio.pause();
         audio.src = src.url;
-        await new Promise<void>((resolve) => {
-          if (audio.readyState >= 1) resolve();
-          else {
-            const onReady = () => {
-              audio.removeEventListener('loadedmetadata', onReady);
-              resolve();
-            };
-            audio.addEventListener('loadedmetadata', onReady);
+        const loadErr = await new Promise<string | null>((resolve) => {
+          if (audio.readyState >= 1) {
+            resolve(null);
+            return;
           }
+          let done = false;
+          const finish = (errMsg: string | null) => {
+            if (done) return;
+            done = true;
+            window.clearTimeout(timer);
+            audio.removeEventListener('loadedmetadata', onReady);
+            audio.removeEventListener('error', onError);
+            resolve(errMsg);
+          };
+          const onReady = () => finish(null);
+          const onError = () => finish('Audio decode failed');
+          const timer = window.setTimeout(() => finish('Audio load timed out'), 10000);
+          audio.addEventListener('loadedmetadata', onReady);
+          audio.addEventListener('error', onError);
         });
+        if (seq !== singlePlaySeqRef.current) return false;
+        if (loadErr) {
+          setStatus(`Cannot preview ${track.title || track.filename}: ${loadErr}.`);
+          return false;
+        }
       }
 
       if (seekSec !== undefined) {
-        audio.currentTime = Math.max(0, seekSec);
+        const clamped =
+          audio.duration && !Number.isNaN(audio.duration)
+            ? Math.min(Math.max(0, audio.duration - 0.2), Math.max(0, seekSec))
+            : Math.max(0, seekSec);
+        audio.currentTime = clamped;
       }
 
       try {
         await audio.play();
+        if (seq !== singlePlaySeqRef.current) {
+          audio.pause();
+          return false;
+        }
         setPlayingTrackId(track.id);
         setIsPlaying(true);
         setNowPlayingText(
@@ -1265,6 +1405,7 @@ export default function App() {
         setStatus(`Previewing ${track.path.split(/[\\/]/).pop() || track.title}`);
         return true;
       } catch (e) {
+        if (seq !== singlePlaySeqRef.current) return false;
         setStatus(`Cannot preview: ${e instanceof Error ? e.message : String(e)}`);
         return false;
       }
@@ -1278,6 +1419,7 @@ export default function App() {
       (playingTrackId !== null &&
       (workspaceMode === 'dexicon' ||
         workspaceMode === 'beatgrid_audit' ||
+        workspaceMode === 'mix_blueprint' ||
         !firstId ||
         firstId === playingTrackId)
         ? rows.find((r) => r.id === playingTrackId)
@@ -4924,7 +5066,7 @@ export default function App() {
 
       {/* Workspace Mode Switcher Bar */}
       <div className="mx-4 mt-1.5 px-3 py-1.5 rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 flex flex-wrap items-center justify-between gap-2 shrink-0 text-[12.5px] shadow-2xs">
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
           <span className="text-[11px] font-semibold uppercase tracking-wider text-[#4b586e] dark:text-slate-400 mr-1">
             Workspace:
           </span>
@@ -4966,6 +5108,19 @@ export default function App() {
           >
             <Wand2 size={13} />
             Playlist Creator
+          </button>
+          <button
+            type="button"
+            onClick={() => setWorkspaceMode('mix_blueprint')}
+            {...infoTip('Mix Blueprint', 'Takes any playlist, builds an optimal harmonic/energy mix order, and calculates exact phrase-locked Mix-Out & Mix-In points with Dual Deck audition and Engine DJ cue stamping.')}
+            className={`px-3 py-1 rounded font-medium flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+              workspaceMode === 'mix_blueprint'
+                ? 'bg-[#0891b2] text-white'
+                : 'bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200'
+            }`}
+          >
+            <GitMerge size={13} />
+            Mix Blueprint
           </button>
           <button
             type="button"
@@ -5054,7 +5209,7 @@ export default function App() {
 
       {/* Persistent Workspaces (lazy keep-alive): mount on first visit and stay alive so running analyses, audits, and state continue seamlessly when switching tabs */}
       {visitedWorkspaces.has('dexicon') && (
-        <div className={workspaceMode === 'dexicon' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
+        <div className={workspaceMode === 'dexicon' ? 'flex-1 min-h-0 flex flex-col overflow-hidden' : 'hidden'}>
           <AppErrorBoundary name="Dexicon Workspace">
             <DexiconWorkspace
               lib={lib}
@@ -5118,7 +5273,7 @@ export default function App() {
       )}
 
       {visitedWorkspaces.has('playlist_creator') && (
-        <div className={workspaceMode === 'playlist_creator' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
+        <div className={workspaceMode === 'playlist_creator' ? 'flex-1 min-h-0 flex flex-col overflow-hidden' : 'hidden'}>
           <AppErrorBoundary name="Playlist Creator">
             <PlaylistCreatorWorkspace
               lib={lib}
@@ -5147,8 +5302,50 @@ export default function App() {
         </div>
       )}
 
+      {visitedWorkspaces.has('mix_blueprint') && (
+        <div className={workspaceMode === 'mix_blueprint' ? 'flex-1 min-h-0 flex flex-col overflow-hidden' : 'hidden'}>
+          <AppErrorBoundary name="Mix Blueprint">
+            <MixBlueprintWorkspace
+              lib={lib}
+              rows={rows}
+              playlists={playlists}
+              currentList={currentList}
+              cfg={cfg}
+              audioSources={{ getAudioForTrack, resolveAudioForTrack }}
+              playingTrackId={playingTrackId}
+              isPlaying={isPlaying}
+              playPosMs={playPosMs}
+              previewEndedNonce={previewEndedNonce}
+              externalActiveTransitionIdx={blueprintActiveTransIdx}
+              dualDeckPos={dualDeckPos}
+              onPlayTrack={(t, seekSec) => {
+                setSelectedTracks(new Set([t.id]));
+                void playTrackAt(t, seekSec);
+              }}
+              onStageBlueprintDualDeck={handleStageBlueprintDualDeck}
+              onWriteMixCues={handleWriteMixBlueprintCues}
+              onSaveMixOrderPlaylist={(payload) =>
+                handleCommitMixPlaylist({
+                  title: payload.title,
+                  parentFolderId: payload.parentFolderId,
+                  overwritePlaylistId: payload.overwritePlaylistId,
+                  saveMode: payload.saveMode,
+                  markMixOrderInDb: false,
+                  orderedTrackIds: payload.orderedTrackIds,
+                  updates: new Map(),
+                  beatUpdates: new Map(),
+                  writeCuesAndBeatgrids: false,
+                })
+              }
+              onStatus={setStatus}
+              onAlert={showAlert}
+            />
+          </AppErrorBoundary>
+        </div>
+      )}
+
       {visitedWorkspaces.has('beatgrid_audit') && (
-        <div className={workspaceMode === 'beatgrid_audit' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
+        <div className={workspaceMode === 'beatgrid_audit' ? 'flex-1 min-h-0 flex flex-col overflow-hidden' : 'hidden'}>
           <AppErrorBoundary name="Beatgrid & Waveform Audit">
             <BeatgridWaveformAuditWorkspace
               lib={lib}
@@ -5173,7 +5370,7 @@ export default function App() {
         </div>
       )}
 
-      <div className={workspaceMode === 'cue_gen' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
+      <div className={workspaceMode === 'cue_gen' ? 'flex-1 min-h-0 flex flex-col overflow-hidden' : 'hidden'}>
       {/* Options Row */}
       <div className="px-4 py-1.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 shrink-0 text-[13px]">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
@@ -6134,6 +6331,14 @@ export default function App() {
           lib={lib}
           deckATrack={deckATrack}
           deckBTrack={deckBTrack}
+          deckASeekSec={deckASeekSec}
+          deckBSeekSec={deckBSeekSec}
+          deckSeekNonce={deckSeekNonce}
+          blueprintQueue={blueprintDualQueue}
+          onBlueprintStepChange={(idx) => setBlueprintActiveTransIdx(idx)}
+          onDeckPlaybackTick={
+            workspaceMode === 'mix_blueprint' ? setDualDeckPos : undefined
+          }
           selectedTrack={primarySelectedTrack}
           onAssignDeckA={(t) => setDeckATrackId(t.id)}
           onAssignDeckB={(t) => setDeckBTrackId(t.id)}

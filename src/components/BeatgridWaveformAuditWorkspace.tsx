@@ -151,12 +151,24 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
     detail: string;
   }>({ done: 0, total: 0, detail: '' });
 
-  // Sync default playlist selection if user hasn't picked one yet
+  // Reset stale audit state only when a completely different Engine DJ database is opened
+  const prevLibRef = useRef(lib);
   useEffect(() => {
+    if (prevLibRef.current !== lib) {
+      prevLibRef.current = lib;
+      cancelScanRef.current = true;
+      setScanning(false);
+      setResults([]);
+      setCheckedIds(new Set());
+      setActiveTrackId(null);
+      setPreScanTrackId(null);
+      setSelectedPlaylistId(currentList !== null ? currentList : 'all');
+      return;
+    }
     if (currentList !== null && results.length === 0 && !scanning) {
       setSelectedPlaylistId(currentList);
     }
-  }, [currentList, results.length, scanning]);
+  }, [lib, currentList, results.length, scanning]);
 
   // Expand folders by default so playlists are immediately pickable
   useEffect(() => {

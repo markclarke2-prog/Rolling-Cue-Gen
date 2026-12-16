@@ -1,9 +1,8 @@
 {
-  "version": "2.1.2",
-  "url": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/download/v2.1.2/Rollin.Cue.Generator.Setup.2.1.2.exe",
-  "sha256": "afe683b4cadeb725cafb54d824b60fea29e11f2a18586743c36662129c5d6e40",
-  "size": 88552371,
-  "releasePage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v2.1.2",
-  "notes": "Rollin Cue Generator v2.1.2 release."
+  "version": "3.0.0",
+  "url": "Rollin-Cue-Generator-3.0.0.zip",
+  "sha256": "dbd2283ca0349a91e9937d416bffaf0e775d465857ba9766121966de4cead960",
+  "size": 916200,
+  "releasePage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases",
+  "notes": "Rollin Cue Generator v3.0.0 — New Mix Blueprint workspace with one-click Load Mix into Dual Decks preview, automated A→B Transition Preview, Auto-Load Next with Tempo Master handoff, clickable Set Energy Arc, Auto-Fix Clash, maximized startup keeping the top bar, and end-to-end audio & workspace stability fixes."
 }
-

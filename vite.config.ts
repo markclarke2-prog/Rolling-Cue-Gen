@@ -11,7 +11,7 @@ import {buildInstallerKitZip} from './scripts/installerZip';
 export default defineConfig(() => {
   const rootPkgPath = path.resolve(__dirname, 'package.json');
   const rootPkg = JSON.parse(fs.readFileSync(rootPkgPath, 'utf8'));
-  const appVersion = String(rootPkg.version || '2.1.2');
+  const appVersion = String(rootPkg.version || '3.0.0');
 
   const syncInstallerVersion = () => {
     const instPkgPath = path.resolve(__dirname, 'windows-installer/package.json');
@@ -175,7 +175,7 @@ export default defineConfig(() => {
             // Only update update.json to point at the .zip if a Windows .exe installer isn't already present here
             const hasExe = fs.existsSync(path.join(targetDir, exeName));
             const manifestPath = path.join(targetDir, 'update.json');
-            let existingNotes = `Rollin Cue Generator v2.1.2 (v${appVersion}) — Persistent workspaces that stay active and keep running analyses/audits when switching tabs, Playlist Creator now clears the previous track pool & mix list whenever a new playlist is selected, and automatically loads the selected playlist name directly into the save bar and .m3u8 export filename.`;
+            let existingNotes = `Rollin Cue Generator v${appVersion} — New Mix Blueprint workspace with one-click Load Mix into Dual Decks preview, automated A→B Transition Preview, Auto-Load Next with Tempo Master handoff, clickable Set Energy Arc, Auto-Fix Clash, maximized startup keeping the top bar, and end-to-end audio & workspace stability fixes.`;
             let existingReleasePage =
               'https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases';
             if (fs.existsSync(manifestPath)) {

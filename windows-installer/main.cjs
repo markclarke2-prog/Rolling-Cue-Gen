@@ -604,7 +604,7 @@ function registerEngineIpc() {
   }
 
   function readAppVersionString() {
-    let appVersion = '2.1.2';
+    let appVersion = '3.0.0';
     try {
       const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
       if (pkg && pkg.version) appVersion = String(pkg.version);
@@ -1619,6 +1619,7 @@ function createWindow() {
     minHeight: 680,
     show: false,
     frame: true,
+    fullscreen: false,
     title: 'Rollin Cue Generator',
     backgroundColor: '#f4f6fa',
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
@@ -1652,8 +1653,18 @@ function createWindow() {
   mainWindow.on('enter-full-screen', emitWindowFillState);
   mainWindow.on('leave-full-screen', emitWindowFillState);
 
-  mainWindow.maximize();
-  mainWindow.show();
+  let revealed = false;
+  const revealMaximized = () => {
+    if (revealed || !mainWindow || mainWindow.isDestroyed()) return;
+    revealed = true;
+    if (mainWindow.isFullScreen()) mainWindow.setFullScreen(false);
+    mainWindow.maximize();
+    mainWindow.show();
+    emitWindowFillState();
+  };
+
+  mainWindow.once('ready-to-show', revealMaximized);
+  setTimeout(revealMaximized, 1500);
 
   mainWindow.webContents.on('render-process-gone', (_event, details) => {
     logDesktopCrash('render-process-gone', JSON.stringify(details));
