@@ -1,9 +1,30 @@
-const { app, BrowserWindow, dialog, ipcMain, protocol, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, net, protocol, shell } = require('electron');
 const { spawn } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+
+function logDesktopCrash(tag, err) {
+  try {
+    const dir = app.getPath('userData');
+    fs.mkdirSync(dir, { recursive: true });
+    const line = `[${new Date().toISOString()}] [${tag}] ${
+      err instanceof Error ? `${err.message}\n${err.stack || ''}` : String(err)
+    }\n`;
+    fs.appendFileSync(path.join(dir, 'crash.log'), line, 'utf8');
+  } catch {
+    // ignore log write failures
+  }
+}
+
+process.on('uncaughtException', (err) => {
+  logDesktopCrash('uncaughtException', err);
+});
+
+process.on('unhandledRejection', (reason) => {
+  logDesktopCrash('unhandledRejection', reason);
+});
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -583,7 +604,7 @@ function registerEngineIpc() {
   }
 
   function readAppVersionString() {
-    let appVersion = '2.1.0';
+    let appVersion = '2.1.2';
     try {
       const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
       if (pkg && pkg.version) appVersion = String(pkg.version);
@@ -1177,8 +1198,18 @@ function registerEngineIpc() {
     }
     const low = abs.toLowerCase();
     if (low.endsWith('.exe') || low.endsWith('.msi')) {
+      const quitSoon = () => {
+        setTimeout(() => {
+          try {
+            app.quit();
+          } catch {
+            // ignore
+          }
+        }, 450);
+      };
       const openErr = await shell.openPath(abs);
       if (!openErr) {
+        quitSoon();
         return { ok: true, launched: true };
       }
       if (low.endsWith('.exe')) {
@@ -1189,6 +1220,7 @@ function registerEngineIpc() {
             stdio: 'ignore',
           });
           child.unref();
+          quitSoon();
           return { ok: true, launched: true };
         } catch (err) {
           return {
@@ -1230,26 +1262,27 @@ function registerEngineIpc() {
     const { folderPath } = ensureUpdateFolderOnDisk(payload?.folderPath);
     let lastError = 'Download failed.';
 
+    const fetchFn =
+      net && typeof net.fetch === 'function' ? net.fetch.bind(net) : fetch;
+
     for (let i = 0; i < candidates.length; i += 1) {
       const candidateUrl = candidates[i];
       const cleanPath = candidateUrl.split('?')[0];
       if (!/\.(exe|msi|zip)$/i.test(cleanPath)) {
         continue;
       }
+
+      let partPath = '';
       try {
-        const resp = await fetch(candidateUrl, { redirect: 'follow' });
+        const resp = await fetchFn(candidateUrl, {
+          redirect: 'follow',
+          headers: {
+            'User-Agent': `Rollin-Cue-Generator/${readAppVersionString()}`,
+            Accept: 'application/octet-stream,*/*',
+          },
+        });
         if (!resp.ok) {
           lastError = `Download failed (${resp.status}) at ${candidateUrl}.`;
-          continue;
-        }
-        const arrBuf = await resp.arrayBuffer();
-        const buf = Buffer.from(arrBuf);
-        if (/\.zip$/i.test(cleanPath) && (buf.length < 64 || buf[0] !== 0x50 || buf[1] !== 0x4b)) {
-          lastError = 'Downloaded file was not a valid ZIP archive.';
-          continue;
-        }
-        if (/\.exe$/i.test(cleanPath) && (buf.length < 1024 || buf[0] !== 0x4d || buf[1] !== 0x5a)) {
-          lastError = 'Downloaded file was not a valid Windows .exe installer.';
           continue;
         }
 
@@ -1260,15 +1293,81 @@ function registerEngineIpc() {
         const safeName =
           rawName.replace(/[<>:"/\\|?*]+/g, '_') || 'Rollin-Cue-Generator-update.zip';
         const filePath = path.join(folderPath, safeName);
-        const actualSha = crypto.createHash('sha256').update(buf).digest('hex').toLowerCase();
+        partPath = `${filePath}.part`;
+
+        const hash = crypto.createHash('sha256');
+        let totalBytes = 0;
+        const headBytes = [];
+
+        const writer = fs.createWriteStream(partPath);
+        try {
+          if (resp.body && typeof resp.body.getReader === 'function') {
+            const reader = resp.body.getReader();
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (!value || value.length === 0) continue;
+              const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+              totalBytes += chunk.length;
+              hash.update(chunk);
+              if (headBytes.length < 4) {
+                for (let b = 0; b < chunk.length && headBytes.length < 4; b += 1) {
+                  headBytes.push(chunk[b]);
+                }
+              }
+              if (!writer.write(chunk)) {
+                await new Promise((resolve, reject) => {
+                  writer.once('drain', resolve);
+                  writer.once('error', reject);
+                });
+              }
+            }
+          } else {
+            const arrBuf = await resp.arrayBuffer();
+            const chunk = Buffer.from(arrBuf);
+            totalBytes = chunk.length;
+            hash.update(chunk);
+            for (let b = 0; b < chunk.length && headBytes.length < 4; b += 1) {
+              headBytes.push(chunk[b]);
+            }
+            writer.write(chunk);
+          }
+          await new Promise((resolve, reject) => {
+            writer.end((err) => (err ? reject(err) : resolve()));
+          });
+        } catch (streamErr) {
+          try {
+            writer.destroy();
+          } catch {
+            // ignore
+          }
+          throw streamErr;
+        }
+
+        if (/\.zip$/i.test(cleanPath) && (totalBytes < 64 || headBytes[0] !== 0x50 || headBytes[1] !== 0x4b)) {
+          try { fs.unlinkSync(partPath); } catch { /* ignore */ }
+          lastError = 'Downloaded file was not a valid ZIP archive.';
+          continue;
+        }
+        if (/\.exe$/i.test(cleanPath) && (totalBytes < 1024 || headBytes[0] !== 0x4d || headBytes[1] !== 0x5a)) {
+          try { fs.unlinkSync(partPath); } catch { /* ignore */ }
+          lastError = 'Downloaded file was not a valid Windows .exe installer.';
+          continue;
+        }
+
+        const actualSha = hash.digest('hex').toLowerCase();
         const usedFallback = i > 0;
 
         if (!usedFallback && expectedSha256 && actualSha !== expectedSha256) {
+          try { fs.unlinkSync(partPath); } catch { /* ignore */ }
           lastError = 'Downloaded file checksum did not match update.json.';
           continue;
         }
 
-        fs.writeFileSync(filePath, buf);
+        if (fs.existsSync(filePath)) {
+          try { fs.unlinkSync(filePath); } catch { /* ignore */ }
+        }
+        fs.renameSync(partPath, filePath);
         return {
           ok: true,
           filePath,
@@ -1279,6 +1378,10 @@ function registerEngineIpc() {
           sha256Match: !usedFallback && expectedSha256 ? actualSha === expectedSha256 : undefined,
         };
       } catch (err) {
+        if (partPath && fs.existsSync(partPath)) {
+          try { fs.unlinkSync(partPath); } catch { /* ignore */ }
+        }
+        logDesktopCrash('updater:downloadToFolder', err);
         lastError = err instanceof Error ? err.message : String(err);
       }
     }
@@ -1551,6 +1654,13 @@ function createWindow() {
 
   mainWindow.maximize();
   mainWindow.show();
+
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    logDesktopCrash('render-process-gone', JSON.stringify(details));
+    if (mainWindow && !mainWindow.isDestroyed() && details.reason !== 'clean-exit') {
+      mainWindow.loadURL('app://rollin-cue/index.html');
+    }
+  });
 
   mainWindow.loadURL('app://rollin-cue/index.html');
 

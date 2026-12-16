@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   ArrowDown,
@@ -82,6 +82,14 @@ interface PlaylistCreatorWorkspaceProps {
 
 type TrackViewScope = 'selected_playlists' | 'ticked_only' | 'all' | number;
 
+function sanitizePlaylistFilename(name: string): string {
+  return name
+    .replace(/[<>:"/\\|?*\x00-\x1f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[.\s]+|[.\s]+$/g, '')
+    .slice(0, 120);
+}
+
 export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> = ({
   lib,
   rows,
@@ -125,20 +133,19 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
 
   const [poolFilter, setPoolFilter] = useState<string>('');
   const [showMixRules, setShowMixRules] = useState<boolean>(() => !showDualDeck);
-  const [showPlaylistWindow, setShowPlaylistWindow] = useState<boolean>(() =>
-    Boolean(
-      lib &&
-        playlists.length > 0 &&
-        externalSelectedIds.size === 0 &&
-        currentList === null
-    )
-  );
+  const [showPlaylistWindow, setShowPlaylistWindow] = useState<boolean>(false);
   const [pinnedOpenerId, setPinnedOpenerId] = useState<number | null>(null);
   const [saveTargetMode, setSaveTargetMode] = useState<'create' | 'mark_only' | 'overwrite'>('create');
   const [overwritePlaylistId, setOverwritePlaylistId] = useState<number | null>(() =>
     currentList ?? playlists[0]?.id ?? null
   );
-  const [playlistName, setPlaylistName] = useState<string>('');
+  const [playlistName, setPlaylistName] = useState<string>(() => {
+    if (lib && currentList !== null) {
+      return playlists.find((p) => p.id === currentList)?.title || '';
+    }
+    return '';
+  });
+  const playlistNameManuallyEditedRef = useRef<boolean>(false);
   const [targetFolderId, setTargetFolderId] = useState<number | null>(null);
   const [committing, setCommitting] = useState<boolean>(false);
   const [commitProgress, setCommitProgress] = useState<{
@@ -169,13 +176,48 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
     }
   }, [showDualDeck]);
 
-  // Keep selectedPlaylistIds synced if currentList changes externally while no explicit playlists were picked
+  // Keep selectedPlaylistIds & save bar synced when a library first loads with an active playlist
+  // Reset stale Playlist Creator state only if a completely different Engine DJ database is opened
+  const prevLibRef = useRef(lib);
   useEffect(() => {
+    if (prevLibRef.current !== lib) {
+      prevLibRef.current = lib;
+      cancelRef.current = true;
+      setAnalyzing(false);
+      setAnalysisResult(null);
+      setManualOrderIds(null);
+      setPinnedOpenerId(null);
+      setPoolFilter('');
+      if (lib && currentList !== null) {
+        const ids = lib.playlistTracks(currentList);
+        const title = playlists.find((p) => p.id === currentList)?.title || '';
+        setSelectedPlaylistIds([currentList]);
+        setViewScope('selected_playlists');
+        setPoolIds(new Set(ids));
+        setOverwritePlaylistId(currentList);
+        setPlaylistName(title);
+      } else {
+        setSelectedPlaylistIds([]);
+        setViewScope('all');
+        setPoolIds(new Set());
+        setOverwritePlaylistId(playlists[0]?.id ?? null);
+        setPlaylistName('');
+      }
+      playlistNameManuallyEditedRef.current = false;
+      return;
+    }
     if (lib && currentList !== null && selectedPlaylistIds.length === 0) {
+      const ids = lib.playlistTracks(currentList);
+      const title = playlists.find((p) => p.id === currentList)?.title || '';
       setSelectedPlaylistIds([currentList]);
       setViewScope('selected_playlists');
+      setPoolIds(new Set(ids));
+      setOverwritePlaylistId(currentList);
+      if (title && !playlistNameManuallyEditedRef.current) {
+        setPlaylistName(title);
+      }
     }
-  }, [lib, currentList, selectedPlaylistIds.length]);
+  }, [lib, currentList, playlists, selectedPlaylistIds.length]);
 
   // Clean up poolIds if library reloads
   useEffect(() => {
@@ -320,16 +362,54 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
     onStatus(`Loaded ${externalSelectedIds.size} selected track(s) into Playlist Creator.`);
   };
 
+  const buildCombinedPlaylistLabel = useCallback(
+    (plIds: number[]): string => {
+      const names = plIds
+        .map((id) => playlistById.get(id)?.title?.trim())
+        .filter((n): n is string => Boolean(n));
+      if (names.length === 0) return '';
+      if (names.length === 1) return names[0];
+      if (names.length <= 3) return names.join(' + ');
+      return `${names.slice(0, 2).join(' + ')} + ${names.length - 2} more`;
+    },
+    [playlistById]
+  );
+
+  const loadNewPlaylistSelection = useCallback(
+    (
+      plIds: number[],
+      trackIds: number[],
+      nextScope: TrackViewScope,
+      preferredName?: string
+    ) => {
+      cancelRef.current = true;
+      setAnalyzing(false);
+      setAnalysisResult(null);
+      setManualOrderIds(null);
+      setPinnedOpenerId(null);
+      setPoolFilter('');
+      setPoolIds(new Set(trackIds));
+      setSelectedPlaylistIds(plIds);
+      setViewScope(nextScope);
+      if (plIds.length > 0) {
+        setOverwritePlaylistId(plIds[0]);
+      }
+      const resolvedName = (preferredName ?? '').trim() || buildCombinedPlaylistLabel(plIds);
+      setPlaylistName(resolvedName);
+      playlistNameManuallyEditedRef.current = false;
+    },
+    [buildCombinedPlaylistLabel]
+  );
+
   const handleSelectCurrentPlaylist = () => {
     if (!lib || currentList === null) {
       onStatus('Pick a playlist in Cue Generator first, or open Choose Playlists...');
       return;
     }
     const ids = lib.playlistTracks(currentList);
-    setSelectedPlaylistIds([currentList]);
-    setViewScope('selected_playlists');
-    setPoolIds(new Set(ids));
-    onStatus(`Selected ${ids.length} track(s) from "${playlistById.get(currentList)?.title || 'active playlist'}".`);
+    const activeTitle = playlistById.get(currentList)?.title || '';
+    loadNewPlaylistSelection([currentList], ids, 'selected_playlists', activeTitle);
+    onStatus(`Loaded ${ids.length} track(s) from "${activeTitle || 'active playlist'}".`);
   };
 
   const handleApplyFromPlaylistWindow = (
@@ -338,25 +418,31 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
     suggestedTitle: string | undefined,
     chosenPlaylistIds: number[]
   ) => {
-    setPoolIds((prev) => {
-      if (mode === 'replace') return new Set(trackIds);
-      const next = new Set(prev);
-      for (const id of trackIds) next.add(id);
-      return next;
-    });
-    if (chosenPlaylistIds.length > 0) {
-      setSelectedPlaylistIds((prev) => {
-        if (mode === 'replace') return chosenPlaylistIds;
-        const merged = new Set([...prev, ...chosenPlaylistIds]);
-        return Array.from(merged);
-      });
-      setViewScope('selected_playlists');
-    }
     if (mode === 'replace') {
-      setManualOrderIds(null);
-      setPinnedOpenerId(null);
-      if (suggestedTitle && !playlistName.trim()) {
-        setPlaylistName(suggestedTitle);
+      const resolvedName =
+        buildCombinedPlaylistLabel(chosenPlaylistIds) || suggestedTitle || '';
+      loadNewPlaylistSelection(
+        chosenPlaylistIds,
+        trackIds,
+        'selected_playlists',
+        resolvedName
+      );
+    } else {
+      setPoolIds((prev) => {
+        const next = new Set(prev);
+        for (const id of trackIds) next.add(id);
+        return next;
+      });
+      if (chosenPlaylistIds.length > 0) {
+        setSelectedPlaylistIds((prev) => {
+          const merged = Array.from(new Set([...prev, ...chosenPlaylistIds]));
+          if (!playlistNameManuallyEditedRef.current && !playlistName.trim()) {
+            const label = buildCombinedPlaylistLabel(merged) || suggestedTitle || '';
+            if (label) setPlaylistName(label);
+          }
+          return merged;
+        });
+        setViewScope('selected_playlists');
       }
     }
     onStatus(
@@ -442,10 +528,14 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
     if (payload.kind === 'playlist') {
       const plIds = lib.playlistTracks(payload.playlistId);
       if (plIds.length > 0) {
+        const droppedTitle = playlistById.get(payload.playlistId)?.title?.trim() || '';
         setPoolIds((prev) => new Set([...prev, ...plIds]));
         setSelectedPlaylistIds((prev) =>
           prev.includes(payload.playlistId) ? prev : [...prev, payload.playlistId]
         );
+        if (!playlistName.trim() && droppedTitle) {
+          setPlaylistName(droppedTitle);
+        }
         const plTracks = plIds
           .map((id) => rowById.get(id))
           .filter((r): r is TrackRow => Boolean(r));
@@ -573,15 +663,75 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
     }
   };
 
+  const resolvePlaylistSaveName = useCallback(
+    (forExportFile: boolean): string => {
+      if (saveTargetMode === 'overwrite') {
+        const targetId =
+          overwritePlaylistId !== null && playlists.some((p) => p.id === overwritePlaylistId)
+            ? overwritePlaylistId
+            : selectedPlaylistIds[0] ?? playlists[0]?.id ?? null;
+        const overwriteTitle = targetId !== null ? playlistById.get(targetId)?.title?.trim() : '';
+        if (overwriteTitle) return overwriteTitle;
+      }
+
+      const typed = playlistName.trim();
+      if (typed) return typed;
+
+      if (typeof viewScope === 'number') {
+        const scopedTitle = playlistById.get(viewScope)?.title?.trim();
+        if (scopedTitle) {
+          return forExportFile || saveTargetMode === 'mark_only'
+            ? scopedTitle
+            : `${scopedTitle} (Mix Order)`;
+        }
+      }
+
+      if (selectedPlaylistNames.length === 1) {
+        return forExportFile || saveTargetMode === 'mark_only'
+          ? selectedPlaylistNames[0]
+          : `${selectedPlaylistNames[0]} (Mix Order)`;
+      }
+
+      if (selectedPlaylistNames.length > 1) {
+        const joined =
+          selectedPlaylistNames.length <= 3
+            ? selectedPlaylistNames.join(' + ')
+            : `${selectedPlaylistNames.slice(0, 2).join(' + ')} + ${selectedPlaylistNames.length - 2} more`;
+        return joined;
+      }
+
+      if (currentList !== null) {
+        const activeTitle = playlistById.get(currentList)?.title?.trim();
+        if (activeTitle) {
+          return forExportFile || saveTargetMode === 'mark_only'
+            ? activeTitle
+            : `${activeTitle} (Mix Order)`;
+        }
+      }
+
+      return 'Auto Mix Playlist';
+    },
+    [
+      saveTargetMode,
+      overwritePlaylistId,
+      playlists,
+      selectedPlaylistIds,
+      playlistById,
+      playlistName,
+      viewScope,
+      selectedPlaylistNames,
+      currentList,
+    ]
+  );
+
+  const exportFileBaseName = useMemo(
+    () => sanitizePlaylistFilename(resolvePlaylistSaveName(true)) || 'Auto Mix Playlist',
+    [resolvePlaylistSaveName]
+  );
+
   const handleSavePlaylist = async () => {
     if (!lib || !orderedSummary || orderedSummary.entries.length === 0 || committing) return;
-    const defaultLabel =
-      selectedPlaylistNames.length === 1
-        ? saveTargetMode === 'mark_only'
-          ? selectedPlaylistNames[0]
-          : `${selectedPlaylistNames[0]} (Mix Order)`
-        : 'Auto Mix Playlist';
-    const cleanName = playlistName.trim() || defaultLabel;
+    const cleanName = resolvePlaylistSaveName(false);
     const orderedIds = orderedSummary.entries.map((e) => e.item.track.id);
     const activeSet = new Set(orderedIds);
 
@@ -625,24 +775,66 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
     }
   };
 
-  const handleExportMixM3u8 = () => {
+  const handleExportMixM3u8 = async () => {
     if (!orderedSummary || orderedSummary.entries.length === 0) return;
-    const baseName =
-      playlistName.trim() ||
-      (selectedPlaylistNames.length === 1
-        ? `${selectedPlaylistNames[0]} (Mix Order)`
-        : 'Auto Mix Playlist');
+    const baseName = resolvePlaylistSaveName(true);
     const orderedTracks = orderedSummary.entries.map((e) => e.item.track);
     const m3u = exportM3u8(baseName, orderedTracks);
-    const safeName = baseName.replace(/[^a-z0-9_-]+/gi, '_').toLowerCase() || 'mix_playlist';
+    const safeName = sanitizePlaylistFilename(baseName) || 'Auto Mix Playlist';
+    const fileName = `${safeName}.m3u8`;
+
+    const winWithPicker = window as Window & {
+      showSaveFilePicker?: (opts: {
+        suggestedName?: string;
+        types?: { description?: string; accept: Record<string, string[]> }[];
+      }) => Promise<{
+        name?: string;
+        createWritable: () => Promise<{
+          write: (data: Blob | string) => Promise<void>;
+          close: () => Promise<void>;
+        }>;
+      }>;
+    };
+
+    if (
+      typeof winWithPicker.showSaveFilePicker === 'function' &&
+      window.self === window.top
+    ) {
+      try {
+        const handle = await winWithPicker.showSaveFilePicker({
+          suggestedName: fileName,
+          types: [
+            {
+              description: 'M3U8 Playlist',
+              accept: { 'audio/x-mpegurl': ['.m3u8'] },
+            },
+          ],
+        });
+        const writable = await handle.createWritable();
+        await writable.write(new Blob([m3u], { type: 'audio/x-mpegurl;charset=utf-8' }));
+        await writable.close();
+        onStatus(
+          `Saved ${orderedTracks.length} track(s) in mix order to ${handle.name || fileName}`
+        );
+        return;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
+        // Fall through to standard browser download
+      }
+    }
+
     const blob = new Blob([m3u], { type: 'audio/x-mpegurl;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${safeName}.m3u8`;
+    a.download = fileName;
+    document.body.appendChild(a);
     a.click();
+    a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 5000);
-    onStatus(`Exported ${orderedTracks.length} track(s) in mix order to ${safeName}.m3u8`);
+    onStatus(`Exported ${orderedTracks.length} track(s) in mix order to ${fileName}`);
   };
 
   const scoreToneCls = (score: number) => {
@@ -720,8 +912,12 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
                 } else {
                   const plId = Number(val);
                   if (!Number.isNaN(plId)) {
-                    setViewScope(plId);
-                    setSelectedPlaylistIds([plId]);
+                    const plTrackIds = lib ? lib.playlistTracks(plId) : [];
+                    const plTitle = playlistById.get(plId)?.title?.trim() || '';
+                    loadNewPlaylistSelection([plId], plTrackIds, plId, plTitle);
+                    onStatus(
+                      `Loaded ${plTrackIds.length} track(s) from "${plTitle || 'playlist'}" (previous mix list cleared).`
+                    );
                   }
                 }
               }}
@@ -1592,7 +1788,11 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
                   <input
                     type="text"
                     value={playlistName}
-                    onChange={(e) => setPlaylistName(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setPlaylistName(val);
+                      playlistNameManuallyEditedRef.current = val.trim().length > 0;
+                    }}
                     placeholder={
                       selectedPlaylistNames.length === 1
                         ? `${selectedPlaylistNames[0]} (Mix Order)`
@@ -1623,7 +1823,11 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
                 <input
                   type="text"
                   value={playlistName}
-                  onChange={(e) => setPlaylistName(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setPlaylistName(val);
+                    playlistNameManuallyEditedRef.current = val.trim().length > 0;
+                  }}
                   placeholder={
                     selectedPlaylistNames.length === 1
                       ? `Tag label: ${selectedPlaylistNames[0]}`
@@ -1666,10 +1870,10 @@ export const PlaylistCreatorWorkspace: React.FC<PlaylistCreatorWorkspaceProps> =
               <button
                 type="button"
                 disabled={!orderedSummary || orderedSummary.entries.length === 0}
-                onClick={handleExportMixM3u8}
+                onClick={() => void handleExportMixM3u8()}
                 {...infoTip(
                   'Export .m3u8 Mix File',
-                  'Downloads your ordered mix playlist as a standard .m3u8 file without modifying Engine DJ m.db.'
+                  `Saves your ordered mix playlist as "${exportFileBaseName}.m3u8" without modifying Engine DJ m.db.`
                 )}
                 className="px-2.5 py-1.5 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 disabled:opacity-45 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 text-[12px] font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap"
               >

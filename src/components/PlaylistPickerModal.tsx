@@ -167,10 +167,14 @@ export const PlaylistPickerModal: React.FC<PlaylistPickerModalProps> = ({
 
   const suggestedName = useMemo(() => {
     const names = Array.from(tickedPlaylists)
-      .map((id) => playlists.find((p) => p.id === id)?.title)
+      .map((id) => playlists.find((p) => p.id === id)?.title?.trim())
       .filter((n): n is string => Boolean(n));
-    if (names.length === 1) return `${names[0]} (Mix Order)`;
-    if (names.length > 1) return `${names[0]} + ${names.length - 1} Mix`;
+    if (names.length === 1) return names[0];
+    if (names.length > 1) {
+      return names.length <= 3
+        ? names.join(' + ')
+        : `${names.slice(0, 2).join(' + ')} + ${names.length - 2} more`;
+    }
     return undefined;
   }, [tickedPlaylists, playlists]);
 

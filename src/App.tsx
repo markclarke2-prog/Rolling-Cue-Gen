@@ -153,6 +153,7 @@ import {
   scanFileListForUpdates,
   triggerOnlinePackageDownload,
 } from './core/updater';
+import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { ConfirmModal, DialogState } from './components/ConfirmModal';
 import { BeatgridAdjustAction, CueCanvas } from './components/CueCanvas';
 import { BeatgridWaveformAuditWorkspace } from './components/BeatgridWaveformAuditWorkspace';
@@ -189,6 +190,18 @@ export default function App() {
   const [workspaceMode, setWorkspaceMode] = useState<
     'cue_gen' | 'dexicon' | 'playlist_creator' | 'beatgrid_audit'
   >('cue_gen');
+  const [visitedWorkspaces, setVisitedWorkspaces] = useState<
+    Set<'cue_gen' | 'dexicon' | 'playlist_creator' | 'beatgrid_audit'>
+  >(() => new Set(['cue_gen']));
+
+  useEffect(() => {
+    setVisitedWorkspaces((prev) => {
+      if (prev.has(workspaceMode)) return prev;
+      const next = new Set(prev);
+      next.add(workspaceMode);
+      return next;
+    });
+  }, [workspaceMode]);
   const [lib, setLib] = useState<EngineLibrary | null>(null);
   const [dbPath, setDbPath] = useState<string>(() => {
     const saved = loadSettings().db_path;
@@ -5039,110 +5052,128 @@ export default function App() {
         </div>
       )}
 
-      {workspaceMode === 'dexicon' ? (
-        <DexiconWorkspace
-          lib={lib}
-          rows={rows}
-          playlists={playlists}
-          currentList={currentList}
-          playingTrackId={playingTrackId}
-          favoritePlaylists={favoritePlaylists}
-          playlistColors={playlistColors}
-          smartlists={smartlists}
-          onToggleFavoritePlaylist={toggleFavoritePlaylist}
-          onSetPlaylistColor={setPlaylistColor}
-          onSaveSmartlist={handleSaveSmartlist}
-          onDeleteSmartlist={handleDeleteSmartlist}
-          onStageDualDeck={handleStageDualDeck}
-          onSelectPlaylist={(lid) => selectPlaylistNode(`pl${lid}`)}
-          onRefreshLibrary={(rememberLid) => {
-            if (lib) {
-              const effective = rememberLid !== undefined ? rememberLid : currentList;
-              refreshLibraryState(lib, effective);
-              if (effective !== null && lib.playlists().some((p) => p.id === effective)) {
-                const ids = lib.playlistTracks(effective);
-                const plName = lib.playlists().find((p) => p.id === effective)?.title || '';
-                setVisibleIds(new Set(ids));
-                setTracksHeader(`${plName}  -  ${ids.length} track(s)`);
+      {/* Persistent Workspaces (lazy keep-alive): mount on first visit and stay alive so running analyses, audits, and state continue seamlessly when switching tabs */}
+      {visitedWorkspaces.has('dexicon') && (
+        <div className={workspaceMode === 'dexicon' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
+          <AppErrorBoundary name="Dexicon Workspace">
+            <DexiconWorkspace
+              lib={lib}
+              rows={rows}
+              playlists={playlists}
+              currentList={currentList}
+              playingTrackId={playingTrackId}
+              favoritePlaylists={favoritePlaylists}
+              playlistColors={playlistColors}
+              smartlists={smartlists}
+              onToggleFavoritePlaylist={toggleFavoritePlaylist}
+              onSetPlaylistColor={setPlaylistColor}
+              onSaveSmartlist={handleSaveSmartlist}
+              onDeleteSmartlist={handleDeleteSmartlist}
+              onStageDualDeck={handleStageDualDeck}
+              onSelectPlaylist={(lid) => selectPlaylistNode(`pl${lid}`)}
+              onRefreshLibrary={(rememberLid) => {
+                if (lib) {
+                  const effective = rememberLid !== undefined ? rememberLid : currentList;
+                  refreshLibraryState(lib, effective);
+                  if (effective !== null && lib.playlists().some((p) => p.id === effective)) {
+                    const ids = lib.playlistTracks(effective);
+                    const plName = lib.playlists().find((p) => p.id === effective)?.title || '';
+                    setVisibleIds(new Set(ids));
+                    setTracksHeader(`${plName}  -  ${ids.length} track(s)`);
+                  }
+                }
+              }}
+              onSaveToDisk={handleExportDb}
+              onPlayTrack={(t) => void playTrackAt(t)}
+              onDeleteTracks={(ids, opts) =>
+                handleDeleteTracks(ids, { ...opts, deleteDiskFiles: false })
               }
-            }
-          }}
-          onSaveToDisk={handleExportDb}
-          onPlayTrack={(t) => void playTrackAt(t)}
-          onDeleteTracks={(ids, opts) =>
-            handleDeleteTracks(ids, { ...opts, deleteDiskFiles: false })
-          }
-          onDeletePlaylists={(ids, opts) =>
-            handleDeletePlaylists(ids, { ...opts, deleteDiskFiles: false })
-          }
-          plTicks={plTicks}
-          onTogglePlTick={(lid) => togglePlTick(lid)}
-          onSetPlTicks={setPlTicks}
-          onCuePlaylists={(ids) => handleGenerateTickedPlaylists(ids)}
-          onCueTracks={(ids) => handleGenerateForTrackIds(ids)}
-          busy={busy}
-          onStatus={setStatus}
-          onAlert={showAlert}
-          onConfirm={askConfirm}
-          onOpenFindLibrary={() => void handleFindMyLibrary()}
-          onBrowseDb={() => {
-            if (!isDesktopApp() && window.self !== window.top) {
-              dbInputRef.current?.click();
-            } else {
-              void handleBrowseDb();
-            }
-          }}
-          onImportAudioFiles={() => addFilesInputRef.current?.click()}
-          onImportDroppedFiles={(files) => void handleImportFiles(files)}
-          onSelectedIdsChange={handleDexiconSelectedIds}
-          audioSources={{ getAudioForTrack, resolveAudioForTrack }}
-        />
-      ) : workspaceMode === 'playlist_creator' ? (
-        <PlaylistCreatorWorkspace
-          lib={lib}
-          rows={rows}
-          playlists={playlists}
-          currentList={currentList}
-          externalSelectedIds={selectedTracks}
-          cfg={cfg}
-          audioSources={{ getAudioForTrack, resolveAudioForTrack }}
-          playingTrackId={playingTrackId}
-          showDualDeck={showDualDeck}
-          onLoadDeckTrack={handleStageDualDeck}
-          onUpdateMixSettings={handleUpdatePlaylistCreatorSettings}
-          onOpenSettings={() => setShowSettings(true)}
-          onPlayTrack={(t) => {
-            setSelectedTracks(new Set([t.id]));
-            void playTrackAt(t);
-          }}
-          onStageDualDeckTransition={handleStageDualDeckTransition}
-          onCommitPlaylist={handleCommitMixPlaylist}
-          onClearMixMarks={handleClearMixMarks}
-          onExportDb={() => handleExportDb()}
-          onStatus={setStatus}
-        />
-      ) : workspaceMode === 'beatgrid_audit' ? (
-        <BeatgridWaveformAuditWorkspace
-          lib={lib}
-          rows={rows}
-          playlists={playlists}
-          currentList={currentList}
-          cfg={cfg}
-          audioSources={{ getAudioForTrack, resolveAudioForTrack }}
-          audioRevision={bandVersion}
-          playingTrackId={playingTrackId}
-          playPosMs={playPosMs}
-          onPlayTrack={(t, seekSec) => void playTrackAt(t, seekSec)}
-          onUnlockTrackGrid={handleUnlockTrackGrid}
-          onUnlockTrackGrids={handleUnlockTrackGrids}
-          onBindAudioFiles={handleBindAuditAudioFiles}
-          onFixesApplied={handleAuditFixesApplied}
-          onStatus={setStatus}
-          onAlert={showAlert}
-          onConfirm={askConfirm}
-        />
-      ) : (
-      <>
+              onDeletePlaylists={(ids, opts) =>
+                handleDeletePlaylists(ids, { ...opts, deleteDiskFiles: false })
+              }
+              plTicks={plTicks}
+              onTogglePlTick={(lid) => togglePlTick(lid)}
+              onSetPlTicks={setPlTicks}
+              onCuePlaylists={(ids) => handleGenerateTickedPlaylists(ids)}
+              onCueTracks={(ids) => handleGenerateForTrackIds(ids)}
+              busy={busy}
+              onStatus={setStatus}
+              onAlert={showAlert}
+              onConfirm={askConfirm}
+              onOpenFindLibrary={() => void handleFindMyLibrary()}
+              onBrowseDb={() => {
+                if (!isDesktopApp() && window.self !== window.top) {
+                  dbInputRef.current?.click();
+                } else {
+                  void handleBrowseDb();
+                }
+              }}
+              onImportAudioFiles={() => addFilesInputRef.current?.click()}
+              onImportDroppedFiles={(files) => void handleImportFiles(files)}
+              onSelectedIdsChange={handleDexiconSelectedIds}
+              audioSources={{ getAudioForTrack, resolveAudioForTrack }}
+            />
+          </AppErrorBoundary>
+        </div>
+      )}
+
+      {visitedWorkspaces.has('playlist_creator') && (
+        <div className={workspaceMode === 'playlist_creator' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
+          <AppErrorBoundary name="Playlist Creator">
+            <PlaylistCreatorWorkspace
+              lib={lib}
+              rows={rows}
+              playlists={playlists}
+              currentList={currentList}
+              externalSelectedIds={selectedTracks}
+              cfg={cfg}
+              audioSources={{ getAudioForTrack, resolveAudioForTrack }}
+              playingTrackId={playingTrackId}
+              showDualDeck={showDualDeck}
+              onLoadDeckTrack={handleStageDualDeck}
+              onUpdateMixSettings={handleUpdatePlaylistCreatorSettings}
+              onOpenSettings={() => setShowSettings(true)}
+              onPlayTrack={(t) => {
+                setSelectedTracks(new Set([t.id]));
+                void playTrackAt(t);
+              }}
+              onStageDualDeckTransition={handleStageDualDeckTransition}
+              onCommitPlaylist={handleCommitMixPlaylist}
+              onClearMixMarks={handleClearMixMarks}
+              onExportDb={() => handleExportDb()}
+              onStatus={setStatus}
+            />
+          </AppErrorBoundary>
+        </div>
+      )}
+
+      {visitedWorkspaces.has('beatgrid_audit') && (
+        <div className={workspaceMode === 'beatgrid_audit' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
+          <AppErrorBoundary name="Beatgrid & Waveform Audit">
+            <BeatgridWaveformAuditWorkspace
+              lib={lib}
+              rows={rows}
+              playlists={playlists}
+              currentList={currentList}
+              cfg={cfg}
+              audioSources={{ getAudioForTrack, resolveAudioForTrack }}
+              audioRevision={bandVersion}
+              playingTrackId={playingTrackId}
+              playPosMs={workspaceMode === 'beatgrid_audit' ? playPosMs : 0}
+              onPlayTrack={(t, seekSec) => void playTrackAt(t, seekSec)}
+              onUnlockTrackGrid={handleUnlockTrackGrid}
+              onUnlockTrackGrids={handleUnlockTrackGrids}
+              onBindAudioFiles={handleBindAuditAudioFiles}
+              onFixesApplied={handleAuditFixesApplied}
+              onStatus={setStatus}
+              onAlert={showAlert}
+              onConfirm={askConfirm}
+            />
+          </AppErrorBoundary>
+        </div>
+      )}
+
+      <div className={workspaceMode === 'cue_gen' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
       {/* Options Row */}
       <div className="px-4 py-1.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 shrink-0 text-[13px]">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
@@ -6095,8 +6126,7 @@ export default function App() {
           </button>
         </div>
       </div>
-      </>
-      )}
+      </div>
 
       {/* Preview Player Bar OR Rekordbox 7 Dual Deck A/B Transition Audition */}
       {showDualDeck ? (
