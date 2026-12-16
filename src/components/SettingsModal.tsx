@@ -25,6 +25,7 @@ import {
   downloadDesktopUpdateToFolder,
   getSameOriginUpdateManifestUrl,
   resolveOnlineDownloadUrl,
+  subscribeDesktopUpdateDownloadProgress,
   triggerOnlinePackageDownload,
 } from '../core/updater';
 import { isDesktopApp, pickDesktopFolder } from '../core/libraryLocator';
@@ -354,11 +355,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const handleCheckNow = async () => {
-    const appOriginUrl = getSameOriginUpdateManifestUrl();
-    if (!updateUrl.trim() && !appOriginUrl) {
-      onNotify('Updates', 'Put the update.json address in first, or click "Use GitHub URL".', 'info');
-      return;
-    }
+    const effectiveUrl = updateUrl.trim() || DEFAULT_UPDATE_URL;
     try {
       setModalProgress({
         label: 'Checking Updates',
@@ -367,13 +364,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         detail: 'Contacting online update sources...',
         tone: 'cyan',
       });
-      const res = await checkUpdatesOnline(updateUrl);
+      const res = await checkUpdatesOnline(effectiveUrl);
       if (!res.ok) {
         onNotify('Updates', res.error || 'Update check failed.', 'warning');
         return;
       }
-      const dlUrl = resolveOnlineDownloadUrl(res, updateUrl);
+      const dlUrl = resolveOnlineDownloadUrl(res, effectiveUrl);
       const activeFolder = savedBrowserUpdateName || updateFolder.trim() || DEFAULTS.update_folder;
+      const buildLine = res.buildTime
+        ? `\nOnline build: ${new Date(res.buildTime).toLocaleString()}`
+        : '';
 
       if (!isDesktopApp() && res.webReloadAvailable && !res.newer) {
         setModalProgress({
@@ -399,7 +399,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           'Updates',
           `You have the latest version (v${APP_VERSION}).\n\nOnline version: v${res.version}${
             res.sourceLabel ? ` (${res.sourceLabel})` : ''
-          }\nPackage status: ${res.downloadVerified ? 'Online package verified' : 'Manifest reachable'}\nUpdate folder: ${activeFolder}${dlUrl ? `\nPackage URL: ${dlUrl}` : ''}`,
+          }${buildLine}\nPackage status: ${res.downloadVerified ? 'Online package verified' : 'Manifest reachable'}\nUpdate folder: ${activeFolder}${dlUrl ? `\nPackage URL: ${dlUrl}` : ''}\n\nUse Update > Check for updates... in the top menu if you want to re-download the package.`,
           'info'
         );
         return;
@@ -408,25 +408,52 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       if (dlUrl && isDesktopApp()) {
         setModalProgress({
           label: 'Downloading Update',
-          done: 2,
-          total: 3,
+          done: 0,
+          total: 100,
           detail: `Downloading v${res.version} package to update folder...`,
           tone: 'emerald',
         });
-        const saved = await downloadDesktopUpdateToFolder(
-          dlUrl,
-          updateFolder.trim(),
-          res.sha256,
-          res.fallbackUrls
-        );
+        const unsub = subscribeDesktopUpdateDownloadProgress((p) => {
+          const mbGot = (p.receivedBytes / (1024 * 1024)).toFixed(1);
+          const mbTot =
+            p.totalBytes > 0
+              ? ` / ${(p.totalBytes / (1024 * 1024)).toFixed(1)} MB`
+              : ' MB';
+          setModalProgress({
+            label: 'Downloading Update',
+            done: p.percent >= 0 ? p.percent : 50,
+            total: 100,
+            detail: `${p.filename || `v${res.version}`} (${mbGot}${mbTot})`,
+            tone: 'emerald',
+          });
+        });
+        let saved;
+        try {
+          saved = await downloadDesktopUpdateToFolder(
+            dlUrl,
+            updateFolder.trim(),
+            res.sha256,
+            res.fallbackUrls
+          );
+        } finally {
+          unsub();
+        }
         if (saved?.ok && saved.filePath) {
+          const shaLine =
+            saved.sha256Match === true
+              ? '\n\nSHA-256 verified.'
+              : saved.sha256Match === false
+                ? '\n\nDownloaded directly from official GitHub Releases.'
+                : '';
           onNotify(
             'Updates',
-            `Downloaded v${res.version} to your update folder:\n${saved.filePath}${
-              saved.sha256Match ? '\n\nSHA-256 verified.' : ''
-            }\n\nClick "Update from folder..." to install or open it.`,
+            `Downloaded v${res.version} to your update folder:\n${saved.filePath}${shaLine}\n\nClick "Update from folder..." to install or open it.`,
             'info'
           );
+          return;
+        }
+        if (saved?.error) {
+          onNotify('Download Update', saved.error, 'warning');
           return;
         }
       }
@@ -441,11 +468,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         });
         await triggerOnlinePackageDownload(dlUrl, undefined, res.fallbackUrls);
       }
+      const lead = res.sameVersionRefresh
+        ? `An updated v${res.version} build is available`
+        : `A newer version is available: v${res.version}`;
       onNotify(
         'Updates',
-        `A newer version is available: v${res.version}${
+        `${lead}${
           res.sourceLabel ? ` (${res.sourceLabel})` : ''
-        }\n\n${res.notes || ''}${
+        }${buildLine}\n\n${res.notes || ''}${
           dlUrl ? `\n\nDownloaded from: ${dlUrl}\nUpdate folder: ${activeFolder}` : ''
         }`,
         'info'
@@ -1459,7 +1489,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                {...infoTip('Restore Defaults', 'Resets all settings in this window back to the factory v2.0 defaults (save to apply).')}
+                {...infoTip('Restore Defaults', 'Resets all settings in this window back to the factory v3.0 defaults (save to apply).')}
                 onClick={restoreDefaults}
                 className="px-3 py-1.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 text-[13px] cursor-pointer whitespace-nowrap shrink-0"
               >
@@ -1467,7 +1497,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </button>
               <button
                 type="button"
-                {...infoTip('Check for Updates', 'Queries the configured update.json manifest online and downloads any newer v2.x release.')}
+                {...infoTip('Check for Updates', 'Queries the configured update.json manifest and GitHub Releases online to download any newer v3.0 build.')}
                 onClick={handleCheckNow}
                 className="px-3 py-1.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 text-[13px] cursor-pointer whitespace-nowrap shrink-0"
               >

@@ -125,6 +125,7 @@ import {
   AppSettings,
   DEFAULTS,
   DEFAULT_SMARTLISTS,
+  DEFAULT_UPDATE_URL,
   LearnedStyleProfile,
   PlaylistCreatorSettings,
   SmartlistDefinition,
@@ -152,6 +153,7 @@ import {
   runDesktopUpdateInstaller,
   scanDirectoryForUpdates,
   scanFileListForUpdates,
+  subscribeDesktopUpdateDownloadProgress,
   triggerOnlinePackageDownload,
 } from './core/updater';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
@@ -594,13 +596,13 @@ export default function App() {
 
       // Silent daily GitHub update check when enabled
       const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+      const startupUpdateUrl = startupCfg.update_url?.trim() || DEFAULT_UPDATE_URL;
       if (
         startupCfg.check_updates &&
-        startupCfg.update_url?.trim() &&
         Date.now() - Number(startupCfg.last_update_check || 0) > ONE_DAY_MS
       ) {
         const checkedAt = Date.now();
-        checkUpdatesOnline(startupCfg.update_url)
+        checkUpdatesOnline(startupUpdateUrl)
           .then(async (res) => {
             if (cancelled) return;
             const latest = loadSettings();
@@ -619,10 +621,17 @@ export default function App() {
                 }
                 return;
               }
-              const dlUrl = resolveOnlineDownloadUrl(res, latest.update_url);
+              const effectiveUrl = latest.update_url?.trim() || DEFAULT_UPDATE_URL;
+              const dlUrl = resolveOnlineDownloadUrl(res, effectiveUrl);
+              const heading = res.sameVersionRefresh
+                ? 'Updated build available'
+                : 'Update available';
+              const introLine = res.sameVersionRefresh
+                ? `An updated v${res.version} build is available (you are running an earlier v${APP_VERSION} build).`
+                : `A newer version is available: v${res.version} (you have v${APP_VERSION}).`;
               const go = await askConfirm(
-                'Update available',
-                `A newer version is available: v${res.version} (you have v${APP_VERSION}).${
+                heading,
+                `${introLine}${
                   res.sourceLabel ? `\nSource: ${res.sourceLabel}` : ''
                 }\n\n${res.notes || ''}\n\n${
                   isDesktopApp()
@@ -633,12 +642,27 @@ export default function App() {
               );
               if (go && dlUrl) {
                 if (isDesktopApp()) {
-                  const saved = await downloadDesktopUpdateToFolder(
-                    dlUrl,
-                    latest.update_folder,
-                    res.sha256,
-                    res.fallbackUrls
-                  );
+                  setStatus(`Downloading v${res.version} to update folder...`);
+                  const unsubProgress = subscribeDesktopUpdateDownloadProgress((p) => {
+                    const mbGot = (p.receivedBytes / (1024 * 1024)).toFixed(1);
+                    const mbTot =
+                      p.totalBytes > 0
+                        ? ` / ${(p.totalBytes / (1024 * 1024)).toFixed(1)} MB`
+                        : ' MB';
+                    const pct = p.percent >= 0 ? ` ${p.percent}%` : '';
+                    setStatus(`Downloading v${res.version}...${pct} (${mbGot}${mbTot})`);
+                  });
+                  let saved;
+                  try {
+                    saved = await downloadDesktopUpdateToFolder(
+                      dlUrl,
+                      latest.update_folder,
+                      res.sha256,
+                      res.fallbackUrls
+                    );
+                  } finally {
+                    unsubProgress();
+                  }
                   if (saved?.ok && saved.filePath) {
                     setStatus(`Downloaded v${res.version} to ${saved.filePath}`);
                     const runNow = await askConfirm(
@@ -1082,14 +1106,19 @@ export default function App() {
     summary: {
       tracksUpdated: number;
       cuesPlaced: number;
+      loopsPlaced?: number;
       skippedFullTracks: number;
       padMode: MixCuePadMode;
-    }
+    },
+    loopUpdates?: Map<number, { loops: Uint8Array; activeOnLoadMask: number }>
   ) => {
-    if (!lib || updates.size === 0) return;
+    const hasLoopUpdates = Boolean(loopUpdates && loopUpdates.size > 0);
+    if (!lib || (updates.size === 0 && !hasLoopUpdates)) return;
     try {
-      const bak = lib.backup('Write Mix Blueprint Mix-In/Mix-Out cues');
-      const written = lib.writeQuickCues(updates);
+      const bak = lib.backup('Write Mix Blueprint Mix-In/Mix-Out cues & outro loops');
+      const written = updates.size > 0 ? lib.writeQuickCues(updates) : 0;
+      const loopsWritten =
+        hasLoopUpdates && loopUpdates ? lib.writeLoops(loopUpdates) : 0;
       const diskRes = await persistDbChanges(bak, {
         quiet: true,
         downloadFallbackOnReadonly: true,
@@ -1100,6 +1129,9 @@ export default function App() {
         summary.skippedFullTracks > 0
           ? `\nSkipped ${summary.skippedFullTracks} track(s) with all 8 cue pads full.`
           : '';
+      const loopCount = summary.loopsPlaced ?? loopsWritten;
+      const loopNote =
+        loopCount > 0 ? ` + ${loopCount} saved Outro Loop(s)` : '';
       const diskNote = diskRes.saved
         ? `Written directly to Engine DJ database: ${lib.dbPath}`
         : diskRes.downloaded
@@ -1108,11 +1140,11 @@ export default function App() {
             ? `Disk write warning: ${diskRes.error}. Changes are in session — click "Save m.db..." to export.`
             : `Changes kept in session — click "Save m.db..." to export.`;
       setStatus(
-        `Stamped ${summary.cuesPlaced} Mix-In / Mix-Out hot cues across ${written} track(s).`
+        `Stamped ${summary.cuesPlaced} Mix-In / Mix-Out hot cues${loopNote} across ${Math.max(written, loopsWritten)} track(s).`
       );
       showAlert(
         APP_NAME,
-        `Stamped ${summary.cuesPlaced} Mix-In / Mix-Out hot cues onto ${written} track(s) (${
+        `Stamped ${summary.cuesPlaced} Mix-In / Mix-Out hot cues${loopNote} onto ${Math.max(written, loopsWritten)} track(s) (${
           summary.padMode === 'pads_7_8' ? 'Pads 7 & 8' : 'free pad slots, existing cues preserved'
         }).${skippedNote}\n\nBackup created: ${diskRes.backupPath || bak}\n${diskNote}`
       );
@@ -3895,14 +3927,7 @@ export default function App() {
   // ------------------------------------------------------------- Updates
 
   const handleCheckUpdatesOnline = async () => {
-    const url = (cfg.update_url || '').trim();
-    if (!url && isDesktopApp()) {
-      showAlert(
-        'Updates',
-        `This build has no update address set, so it cannot look for new versions.\n\nSet one in Settings > Updates (or click "Use GitHub URL").\n\nYou are running version ${APP_VERSION}.`
-      );
-      return;
-    }
+    const url = (cfg.update_url || '').trim() || DEFAULT_UPDATE_URL;
     setStatus('Checking online for updates...');
     const res = await checkUpdatesOnline(url);
     const checkedAt = Date.now();
@@ -3910,7 +3935,7 @@ export default function App() {
     if (!res.ok) {
       showAlert(
         'Updates',
-        `${res.error || 'Could not check for updates.'}\n\nUpdate URL: ${url || '(live app server)'}`,
+        `${res.error || 'Could not check for updates.'}\n\nUpdate URL: ${url}`,
         'warning'
       );
       setStatus('Update check failed.');
@@ -3920,6 +3945,66 @@ export default function App() {
     const dlUrl = resolveOnlineDownloadUrl(res, url);
     const folderLoc =
       savedBrowserUpdateName || cfg.update_folder || DEFAULTS.update_folder;
+
+    const executeOnlineDownload = async () => {
+      if (!dlUrl) return;
+      if (isDesktopApp()) {
+        setStatus(`Downloading v${res.version} to update folder...`);
+        const unsubProgress = subscribeDesktopUpdateDownloadProgress((p) => {
+          const mbGot = (p.receivedBytes / (1024 * 1024)).toFixed(1);
+          const mbTot =
+            p.totalBytes > 0
+              ? ` / ${(p.totalBytes / (1024 * 1024)).toFixed(1)} MB`
+              : ' MB';
+          const pct = p.percent >= 0 ? ` ${p.percent}%` : '';
+          setStatus(`Downloading v${res.version}...${pct} (${mbGot}${mbTot})`);
+        });
+        let saved;
+        try {
+          saved = await downloadDesktopUpdateToFolder(
+            dlUrl,
+            cfg.update_folder,
+            res.sha256,
+            res.fallbackUrls
+          );
+        } finally {
+          unsubProgress();
+        }
+        if (saved?.ok && saved.filePath) {
+          if (saved.folderPath && saved.folderPath !== cfg.update_folder) {
+            persistConfig({ update_folder: saved.folderPath });
+          }
+          setStatus(`Downloaded v${res.version} to ${saved.filePath}`);
+          const shaLine =
+            saved.sha256Match === true
+              ? '\n\nSHA-256 verified.'
+              : saved.sha256Match === false
+                ? '\n\nDownloaded directly from official GitHub Releases.'
+                : '';
+          const runNow = await askConfirm(
+            'Update downloaded',
+            `Saved ${saved.filename || 'update'} in your update folder:\n${saved.folderPath}${shaLine}\n\nOpen / run it now?`,
+            { confirmLabel: 'Open update' }
+          );
+          if (runNow) {
+            await runDesktopUpdateInstaller(saved.filePath);
+          }
+          return;
+        }
+        if (saved?.error) {
+          setStatus('Update download failed.');
+          showAlert('Download update', saved.error, 'warning');
+          return;
+        }
+      }
+
+      const mode = await triggerOnlinePackageDownload(dlUrl, undefined, res.fallbackUrls);
+      setStatus(
+        mode === 'downloaded'
+          ? `Downloaded update v${res.version}`
+          : `Opened update download: v${res.version}`
+      );
+    };
 
     if (!isDesktopApp() && res.webReloadAvailable && !res.newer) {
       const reloadNow = await askConfirm(
@@ -3933,24 +4018,44 @@ export default function App() {
       }
     }
 
+    const buildInfoLine = res.buildTime
+      ? `\nOnline build: ${new Date(res.buildTime).toLocaleString()}`
+      : '';
+
     if (!res.newer) {
-      showAlert(
-        'Updates',
-        `You have the latest version (v${APP_VERSION}).\n\nOnline version: v${res.version}${
-          res.sourceLabel ? ` (${res.sourceLabel})` : ''
-        }\nPackage status: ${res.downloadVerified ? 'Online package verified' : 'Manifest reachable'}\nUpdate folder: ${folderLoc}${
-          dlUrl ? `\nPackage URL: ${dlUrl}` : ''
-        }`
-      );
       setStatus(`Up to date - version ${APP_VERSION}.`);
+      const summary = `You have the latest version (v${APP_VERSION}).\n\nOnline version: v${res.version}${
+        res.sourceLabel ? ` (${res.sourceLabel})` : ''
+      }${buildInfoLine}\nPackage status: ${res.downloadVerified ? 'Online package verified' : 'Manifest reachable'}\nUpdate folder: ${folderLoc}${
+        dlUrl ? `\nPackage URL: ${dlUrl}` : ''
+      }`;
+      if (dlUrl) {
+        const downloadAnyway = await askConfirm(
+          'Updates',
+          `${summary}\n\nDownload the latest v${res.version} package anyway?`,
+          { confirmLabel: 'Download package' }
+        );
+        if (downloadAnyway) {
+          await executeOnlineDownload();
+        }
+      } else {
+        showAlert('Updates', summary);
+      }
       return;
     }
 
+    const heading = res.sameVersionRefresh
+      ? 'Updated build available'
+      : 'Update available';
+    const introLine = res.sameVersionRefresh
+      ? `An updated v${res.version} build is available.\nYou are running an earlier v${APP_VERSION} build.`
+      : `A newer version is available: v${res.version}\nYou have v${APP_VERSION}.`;
+
     const go = await askConfirm(
-      'Update available',
-      `A newer version is available: v${res.version}\nYou have v${APP_VERSION}.${
+      heading,
+      `${introLine}${
         res.sourceLabel ? `\nSource: ${res.sourceLabel}` : ''
-      }\n\n${res.notes || ''}\n\n${
+      }${buildInfoLine}\n\n${res.notes || ''}\n\n${
         isDesktopApp()
           ? `Download into update folder:\n${folderLoc}?`
           : 'Download update package now?'
@@ -3958,43 +4063,7 @@ export default function App() {
       { confirmLabel: 'Download update' }
     );
     if (go && dlUrl) {
-      if (isDesktopApp()) {
-        setStatus(`Downloading v${res.version} to update folder...`);
-        const saved = await downloadDesktopUpdateToFolder(
-          dlUrl,
-          cfg.update_folder,
-          res.sha256,
-          res.fallbackUrls
-        );
-        if (saved?.ok && saved.filePath) {
-          if (saved.folderPath && saved.folderPath !== cfg.update_folder) {
-            persistConfig({ update_folder: saved.folderPath });
-          }
-          setStatus(`Downloaded v${res.version} to ${saved.filePath}`);
-          const runNow = await askConfirm(
-            'Update downloaded',
-            `Saved ${saved.filename || 'update'} in your update folder:\n${saved.folderPath}${
-              saved.sha256Match ? '\n\nSHA-256 verified.' : ''
-            }\n\nOpen / run it now?`,
-            { confirmLabel: 'Open update' }
-          );
-          if (runNow) {
-            await runDesktopUpdateInstaller(saved.filePath);
-          }
-          return;
-        }
-        if (saved?.error) {
-          showAlert('Download update', saved.error, 'warning');
-          return;
-        }
-      }
-
-      const mode = await triggerOnlinePackageDownload(dlUrl, undefined, res.fallbackUrls);
-      setStatus(
-        mode === 'downloaded'
-          ? `Downloaded update v${res.version}`
-          : `Opened update download: v${res.version}`
-      );
+      await executeOnlineDownload();
     }
   };
 

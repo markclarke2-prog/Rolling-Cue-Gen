@@ -94,6 +94,15 @@ export interface ElectronEngineAPI {
   openUpdateFolder?: (
     folderPath?: string
   ) => Promise<{ folderPath: string; opened: boolean } | null>;
+  fetchOnlineText?: (
+    url: string,
+    accept?: string
+  ) => Promise<{
+    ok: boolean;
+    status: number;
+    text: string;
+    error?: string;
+  }>;
   downloadUpdateToFolder?: (
     downloadUrl: string,
     folderPath?: string,
@@ -107,8 +116,17 @@ export interface ElectronEngineAPI {
     sha256Match?: boolean;
     usedUrl?: string;
     usedFallback?: boolean;
+    size?: number;
     error?: string;
   }>;
+  onUpdateDownloadProgress?: (
+    cb: (payload: {
+      filename: string;
+      receivedBytes: number;
+      totalBytes: number;
+      percent: number;
+    }) => void
+  ) => () => void;
   isFullScreen?: () => Promise<boolean>;
   setFullScreen?: (flag: boolean) => Promise<boolean>;
   toggleFullScreen?: () => Promise<boolean>;

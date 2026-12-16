@@ -7,6 +7,8 @@
 export const APP_NAME = 'Rollin Cue Generator';
 export const APP_VERSION =
   typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '3.0.0';
+export const APP_BUILD_TIME =
+  typeof __APP_BUILD_TIME__ !== 'undefined' ? __APP_BUILD_TIME__ : '';
 export const SETTINGS_KEY = 'AutoCueEngineDJ_settings_v1';
 
 export interface TemplateItem {
@@ -244,12 +246,14 @@ export function loadSettings(): AppSettings {
         }
       }
     }
-    if (!localStorage.getItem(UPDATE_URL_WIRED_KEY)) {
-      const curUrl = String(data.update_url || '').trim();
-      if (
-        !curUrl ||
-        curUrl.includes('markclarke2-prog/Rollout-Cue-Generator-')
-      ) {
+    const curUrl = String(data.update_url || '').trim();
+    const isBrokenSavedUrl =
+      !curUrl ||
+      curUrl.includes('markclarke2-prog/Rollout-Cue-Generator-') ||
+      /^(?:app|file):\/\//i.test(curUrl) ||
+      /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?\//i.test(curUrl);
+    if (isBrokenSavedUrl || !localStorage.getItem(UPDATE_URL_WIRED_KEY)) {
+      if (isBrokenSavedUrl) {
         data.update_url = DEFAULT_UPDATE_URL;
       }
       localStorage.setItem(UPDATE_URL_WIRED_KEY, '1');

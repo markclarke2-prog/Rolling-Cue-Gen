@@ -1,7 +1,8 @@
 {
   "version": "3.0.0",
+  "buildTime": "2026-12-16T23:01:08.765Z",
   "url": "Rollin-Cue-Generator-3.0.0.zip",
-  "sha256": "dbd2283ca0349a91e9937d416bffaf0e775d465857ba9766121966de4cead960",
-  "size": 916200,
-  "notes": "Rollin Cue Generator v3.0.0 — New Mix Blueprint workspace with one-click Load Mix into Dual Decks preview, automated A→B Transition Preview, Auto-Load Next with Tempo Master handoff, clickable Set Energy Arc, Auto-Fix Clash, maximized startup keeping the top bar, and end-to-end audio & workspace stability fixes."
+  "sha256": "1da510ff74c8d22cc9fc6de967549124ae2eb582fec51635d1aab8ef905f3777",
+  "size": 932133,
+  "notes": "Rollin Cue Generator v3.0.0 — Fixed online updates (Electron main-process fetch + Node HTTPS redirect fallback, live download progress, same-version build refresh detection, and cross-origin download fix), plus Mix Blueprint workspace with Load Mix into Dual Decks preview and maximized startup keeping the top bar."
 }

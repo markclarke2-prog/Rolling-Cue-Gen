@@ -28,13 +28,32 @@ fs.copyFileSync(exeOutPath, path.join(updatesDir, exeName));
 const exeBytes = fs.readFileSync(exeOutPath);
 const sha256 = crypto.createHash('sha256').update(exeBytes).digest('hex');
 
+let releaseNotes = `Rollin Cue Generator v${version} release.`;
+for (const existingManifestPath of [
+  path.join(rootUpdatesDir, 'update.json'),
+  path.join(updatesDir, 'update.json'),
+]) {
+  if (fs.existsSync(existingManifestPath)) {
+    try {
+      const prev = JSON.parse(fs.readFileSync(existingManifestPath, 'utf8'));
+      if (prev && prev.version === version && prev.notes) {
+        releaseNotes = String(prev.notes);
+        break;
+      }
+    } catch {
+      // ignore invalid json
+    }
+  }
+}
+
 const updateManifest = {
   version,
+  buildTime: new Date().toISOString(),
   url: exeName,
   sha256,
   size: exeBytes.length,
   releasePage: 'https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases',
-  notes: `Rollin Cue Generator v${version} release.`,
+  notes: releaseNotes,
 };
 
 const manifestJson = JSON.stringify(updateManifest, null, 2) + '\n';

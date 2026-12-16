@@ -36,6 +36,10 @@ import {
 import { EngineLibrary, TrackRow } from '../core/engineLib';
 import { getCuePadNumberFromKeyEvent } from '../core/keyboard';
 import {
+  TransitionStyle,
+  evaluateTransitionAutomation,
+} from '../core/mixBlueprint';
+import {
   camelotRelation,
   fmtTime,
   keyName,
@@ -61,7 +65,12 @@ export interface BlueprintMixStep {
   mixInBar?: number;
   mixOutBar?: number;
   overlapBars?: number;
+  style?: TransitionStyle;
   styleLabel?: string;
+  bassSwapAtBar?: number;
+  keyShiftSemitones?: -1 | 1;
+  recommendedLoopBars?: 4 | 8;
+  recommendedLoopStartSec?: number;
   bpmPitchPct?: number | null;
   barSec?: number;
 }
@@ -249,6 +258,7 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
   // Auto-Beatmatch & Mix Blueprint auto-load controls
   const [autoBeatmatch, setAutoBeatmatch] = useState<boolean>(true);
   const [autoLoadNext, setAutoLoadNext] = useState<boolean>(true);
+  const [autoEqMix, setAutoEqMix] = useState<boolean>(true);
   const [autoMixActive, setAutoMixActive] = useState<boolean>(false);
   const [queueState, setQueueState] = useState<{
     deckAIdx: number;
@@ -257,6 +267,8 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
   }>({ deckAIdx: 0, deckBIdx: 1, nextIdx: 2 });
   const queueStateRef = useRef(queueState);
   const autoLoadNextRef = useRef<boolean>(true);
+  const autoEqMixRef = useRef<boolean>(true);
+  const lastEqUiSyncMsRef = useRef<number>(0);
   const blueprintQueueRef = useRef<BlueprintMixQueue | null>(blueprintQueue);
   const crossfaderRef = useRef<number>(50);
   const pendingSeekRef = useRef<{ A?: number; B?: number }>({});
@@ -270,6 +282,13 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
     mixInSec: number;
     overlapSec: number;
     inTriggered: boolean;
+    triggerWallMs: number;
+    style: TransitionStyle;
+    swapFrac: number;
+    outLoopBars?: 4 | 8;
+    outLoopStartSec?: number;
+    outLoopBarSec?: number;
+    outLoopTriggered: boolean;
   }>({
     active: false,
     outSlot: 'A',
@@ -278,6 +297,10 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
     mixInSec: 0,
     overlapSec: 16,
     inTriggered: false,
+    triggerWallMs: 0,
+    style: 'bass_swap',
+    swapFrac: 0.5,
+    outLoopTriggered: false,
   });
   const deckATrackRef = useRef<TrackRow | null>(deckATrack);
   const deckBTrackRef = useRef<TrackRow | null>(deckBTrack);
@@ -449,6 +472,10 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
   useEffect(() => {
     applyEqToDsp(dspBRef.current, eqB);
   }, [eqB]);
+
+  useEffect(() => {
+    autoEqMixRef.current = autoEqMix;
+  }, [autoEqMix]);
 
   useEffect(() => {
     return () => {
@@ -847,7 +874,7 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
         }
       }
 
-      // Automated Blueprint Transition Preview (cues incoming deck at Mix-Out and smoothly crossfades across overlap)
+      // Automated Blueprint Transition Preview (cues incoming deck at Mix-Out, applies 3-band EQ / Bass-Swap / Filter curves & Smart Outro Loop)
       const am = autoMixRef.current;
       if (am.active) {
         const outEl = am.outSlot === 'A' ? elA : elB;
@@ -857,9 +884,10 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
         if (outEl.paused && !am.inTriggered) {
           am.active = false;
           setAutoMixActive(false);
-        } else if (outSec >= am.mixOutSec) {
+        } else if (outSec >= am.mixOutSec || am.inTriggered) {
           if (!am.inTriggered) {
             am.inTriggered = true;
+            am.triggerWallMs = Date.now();
             if (inEl.src) {
               const dur = inEl.duration && !Number.isNaN(inEl.duration) ? inEl.duration : undefined;
               const targetSeek = dur !== undefined ? Math.min(Math.max(0, dur - 0.25), am.mixInSec) : Math.max(0, am.mixInSec);
@@ -875,19 +903,94 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
                 .catch(() => {});
             }
           }
+
+          // Engage short-outro Smart Auto-Loop on outgoing deck if planned
+          if (
+            am.outLoopBars &&
+            am.outLoopStartSec !== undefined &&
+            !am.outLoopTriggered &&
+            outSec >= am.outLoopStartSec
+          ) {
+            am.outLoopTriggered = true;
+            const barLen = Math.max(1.2, am.outLoopBarSec || 2);
+            const nextLoop: DeckLoopState = {
+              active: true,
+              bars: am.outLoopBars,
+              startSec: am.outLoopStartSec,
+              endSec: am.outLoopStartSec + am.outLoopBars * barLen,
+            };
+            if (am.outSlot === 'A') {
+              loopARef.current = nextLoop;
+              setLoopA(nextLoop);
+            } else {
+              loopBRef.current = nextLoop;
+              setLoopB(nextLoop);
+            }
+          }
+
           const span = Math.max(2, am.overlapSec);
-          const progress = Math.max(0, Math.min(1, (outSec - am.mixOutSec) / span));
+          const elapsedSec =
+            am.triggerWallMs > 0
+              ? (Date.now() - am.triggerWallMs) / 1000
+              : Math.max(0, outSec - am.mixOutSec);
+          const progress = Math.max(0, Math.min(1, elapsedSec / span));
+          const frame = evaluateTransitionAutomation(am.style, progress, am.swapFrac);
+
           const targetXf =
             am.outSlot === 'A'
-              ? Math.round(progress * 100)
-              : Math.round((1 - progress) * 100);
+              ? Math.round(frame.xfade * 100)
+              : Math.round((1 - frame.xfade) * 100);
           if (Math.abs(targetXf - crossfaderRef.current) >= 1) {
             crossfaderRef.current = targetXf;
             setCrossfader(targetXf);
           }
+
+          if (autoEqMixRef.current) {
+            const outEq: DeckEqState = {
+              ...DEFAULT_EQ,
+              lowDb: frame.outLowDb,
+              midDb: frame.outMidDb,
+              highDb: frame.outHighDb,
+              filter: frame.outFilter,
+            };
+            const inEq: DeckEqState = {
+              ...DEFAULT_EQ,
+              lowDb: frame.inLowDb,
+              midDb: frame.inMidDb,
+              highDb: frame.inHighDb,
+              filter: frame.inFilter,
+            };
+            const eqForA = am.outSlot === 'A' ? outEq : inEq;
+            const eqForB = am.outSlot === 'A' ? inEq : outEq;
+            applyEqToDsp(dspARef.current, eqForA);
+            applyEqToDsp(dspBRef.current, eqForB);
+
+            const nowMs = Date.now();
+            if (nowMs - lastEqUiSyncMsRef.current >= 140) {
+              lastEqUiSyncMsRef.current = nowMs;
+              setEqA(eqForA);
+              setEqB(eqForB);
+            }
+          }
+
           if (progress >= 1) {
             am.active = false;
             setAutoMixActive(false);
+            if (autoEqMixRef.current) {
+              applyEqToDsp(dspARef.current, DEFAULT_EQ);
+              applyEqToDsp(dspBRef.current, DEFAULT_EQ);
+              setEqA(DEFAULT_EQ);
+              setEqB(DEFAULT_EQ);
+            }
+            if (am.outLoopTriggered) {
+              if (am.outSlot === 'A') {
+                loopARef.current = EMPTY_LOOP;
+                setLoopA(EMPTY_LOOP);
+              } else {
+                loopBRef.current = EMPTY_LOOP;
+                setLoopB(EMPTY_LOOP);
+              }
+            }
           }
         }
       }
@@ -1287,6 +1390,18 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
       setMasterSlot(outSlot);
       setCrossfader(outSlot === 'A' ? 0 : 100);
       crossfaderRef.current = outSlot === 'A' ? 0 : 100;
+      loopARef.current = EMPTY_LOOP;
+      loopBRef.current = EMPTY_LOOP;
+      setLoopA(EMPTY_LOOP);
+      setLoopB(EMPTY_LOOP);
+      setEqA(DEFAULT_EQ);
+      setEqB(DEFAULT_EQ);
+      applyEqToDsp(dspARef.current, DEFAULT_EQ);
+      applyEqToDsp(dspBRef.current, DEFAULT_EQ);
+
+      if (autoStartTransition && autoEqMixRef.current) {
+        ensureEqGraph();
+      }
 
       const outEl = outSlot === 'A' ? audioARef.current : audioBRef.current;
       const inEl = inSlot === 'A' ? audioARef.current : audioBRef.current;
@@ -1307,6 +1422,11 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
       if (autoStartTransition) {
         const stillPlaying = outEl && !outEl.paused;
         if (stillPlaying) {
+          const style: TransitionStyle = outStep.style || 'bass_swap';
+          const swapFrac =
+            outStep.overlapBars && outStep.bassSwapAtBar
+              ? Math.max(0.15, Math.min(0.85, outStep.bassSwapAtBar / outStep.overlapBars))
+              : 0.5;
           autoMixRef.current = {
             active: true,
             outSlot,
@@ -1315,10 +1435,19 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
             mixInSec: inStep.mixInSec,
             overlapSec: Math.max(4, outStep.overlapSec || 16),
             inTriggered: false,
+            triggerWallMs: 0,
+            style,
+            swapFrac,
+            outLoopBars: outStep.recommendedLoopBars,
+            outLoopStartSec: outStep.recommendedLoopStartSec,
+            outLoopBarSec: outStep.barSec,
+            outLoopTriggered: false,
           };
           setAutoMixActive(true);
+          const eqTag = autoEqMixRef.current ? ` · Auto ${outStep.styleLabel || 'EQ/Bass-Swap'}` : '';
+          const loopTag = outStep.recommendedLoopBars ? ` · Auto ${outStep.recommendedLoopBars}b Outro Loop` : '';
           onStatus(
-            `Previewing Mix #${Math.min(cur.deckAIdx, cur.deckBIdx) + 1} → #${Math.max(cur.deckAIdx, cur.deckBIdx) + 1}: Deck ${outSlot} leading in (-4b) → Deck ${inSlot} drops @ ${fmtTime(outStep.mixOutSec * 1000)}.`
+            `Previewing Mix #${Math.min(cur.deckAIdx, cur.deckBIdx) + 1} → #${Math.max(cur.deckAIdx, cur.deckBIdx) + 1}: Deck ${outSlot} leading in (-4b) → Deck ${inSlot} drops @ ${fmtTime(outStep.mixOutSec * 1000)}${eqTag}${loopTag}.`
           );
         }
       } else {
@@ -1327,7 +1456,7 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
         );
       }
     },
-    [loadTrackIntoAudio, onStatus]
+    [ensureEqGraph, loadTrackIntoAudio, onStatus]
   );
 
   const jumpBlueprintTransition = useCallback(
@@ -2115,6 +2244,10 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
                   {inStep.mixInBar ? ` (B${inStep.mixInBar})` : ''}
                   {outStep.overlapBars ? ` · ${outStep.overlapBars}b` : ''}
                   {outStep.styleLabel ? ` ${outStep.styleLabel}` : ''}
+                  {outStep.recommendedLoopBars ? ` · Loop ${outStep.recommendedLoopBars}b` : ''}
+                  {outStep.keyShiftSemitones
+                    ? ` · Shift B ${outStep.keyShiftSemitones > 0 ? '+1' : '-1'}st`
+                    : ''}
                 </span>
               )}
               <span className="text-[#475569] dark:text-slate-400 truncate max-w-[230px]">
@@ -2133,14 +2266,18 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
                   if (autoMixActive) {
                     autoMixRef.current.active = false;
                     setAutoMixActive(false);
-                    onStatus('Stopped automated crossfade — manual mixer control active.');
+                    applyEqToDsp(dspARef.current, DEFAULT_EQ);
+                    applyEqToDsp(dspBRef.current, DEFAULT_EQ);
+                    setEqA(DEFAULT_EQ);
+                    setEqB(DEFAULT_EQ);
+                    onStatus('Stopped automated transition — manual mixer control active.');
                   } else {
                     void cueBlueprintMixPoints(true);
                   }
                 }}
                 {...infoTip(
                   autoMixActive ? 'Stop Auto-Mix Preview' : 'Preview A → B Transition Automatically',
-                  'Plays the outgoing deck from 4 bars before Mix-Out, starts the incoming deck beat-synced at Mix-In, and smoothly crossfades across the planned overlap.'
+                  'Plays the outgoing deck from 4 bars before Mix-Out, starts the incoming deck beat-synced at Mix-In, and automates crossfader + 3-band EQ/Bass-Swap/Filter across the planned overlap.'
                 )}
                 className={`px-2 py-0.5 rounded border text-[10.5px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap ${
                   autoMixActive
@@ -2161,6 +2298,21 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
                 className="px-2 py-0.5 rounded border border-[#bae6fd] dark:border-cyan-800 bg-white dark:bg-slate-900 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950 text-[10.5px] font-semibold cursor-pointer whitespace-nowrap"
               >
                 Cue Mix Points
+              </button>
+              <button
+                type="button"
+                onClick={() => setAutoEqMix((v) => !v)}
+                {...infoTip(
+                  'Automated EQ / Bass-Swap / Filter',
+                  'Automatically executes the planned Low-EQ Bass Swap, Mid vocal carve, or HPF Echo-Out sweep during Preview Transition.'
+                )}
+                className={`px-2 py-0.5 rounded border text-[10.5px] font-semibold cursor-pointer whitespace-nowrap ${
+                  autoEqMix
+                    ? 'bg-[#fef3c7] dark:bg-amber-950/60 border-[#f59e0b] dark:border-amber-700 text-[#92400e] dark:text-amber-300'
+                    : 'bg-white dark:bg-slate-800 border-[#cbd5e1] dark:border-slate-600 text-[#4b586e] dark:text-slate-300'
+                }`}
+              >
+                Auto EQ/Swap: {autoEqMix ? 'ON' : 'OFF'}
               </button>
               <button
                 type="button"

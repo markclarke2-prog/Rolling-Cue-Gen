@@ -11,13 +11,17 @@ import {
   FileText,
   GitMerge,
   ListMusic,
+  Music2,
   Play,
+  Plus,
   RefreshCw,
+  Repeat,
   RotateCcw,
   Save,
   Sliders,
   Sparkles,
   Tag,
+  Users,
   Volume2,
   Wand2,
 } from 'lucide-react';
@@ -27,6 +31,7 @@ import { AppSettings } from '../core/settingsStore';
 import { exportM3u8 } from '../core/lexiconEngine';
 import {
   AnalyzedTrackMixItem,
+  BridgeTrackSuggestion,
   HARMONIC_RULE_OPTIONS,
   HarmonicRuleStyle,
   MIX_CURVE_OPTIONS,
@@ -35,6 +40,7 @@ import {
   analyzeTracksForMixPlaylist,
   auditMixOrder,
   buildOptimalMixOrder,
+  findBridgeTrackCandidates,
 } from '../core/playlistCreator';
 import {
   ClashRisk,
@@ -47,7 +53,9 @@ import {
   TransitionStyle,
   buildMixBlueprint,
   buildMixCueUpdates,
+  evaluateTransitionAutomation,
   exportPrintableMixSheetHtml,
+  findBestAutoFixOverride,
 } from '../core/mixBlueprint';
 import { infoTip } from './InfoTooltip';
 import { BlueprintMixQueue, DualDeckPlaybackTick } from './DualDeckPlayer';
@@ -73,9 +81,11 @@ export interface MixBlueprintWorkspaceProps {
     summary: {
       tracksUpdated: number;
       cuesPlaced: number;
+      loopsPlaced?: number;
       skippedFullTracks: number;
       padMode: MixCuePadMode;
-    }
+    },
+    loopUpdates?: Map<number, { loops: Uint8Array; activeOnLoadMask: number }>
   ) => Promise<void> | void;
   onSaveMixOrderPlaylist: (payload: {
     title: string;
@@ -188,6 +198,33 @@ const DualOverlapWaveform: React.FC<{
     gridLines.push({ x, label });
   }
 
+  // Build EQ / Bass-Swap / Filter automation polylines across the overlap window
+  const eqSwapRatio = Math.max(0.15, Math.min(0.85, bassSwapAtBar / Math.max(1, overlapBars)));
+  const curveSteps = 32;
+  const outLowPts: string[] = [];
+  const inLowPts: string[] = [];
+  const auxPts: string[] = [];
+  const showAuxCurve = transition.style === 'echo_out' || transition.style === 'breakdown_bridge';
+  for (let s = 0; s <= curveSteps; s++) {
+    const p = s / curveSteps;
+    const x = (startFrac + p * (endFrac - startFrac)) * width;
+    const frame = evaluateTransitionAutomation(transition.style, p, eqSwapRatio);
+    const outLowNorm = Math.max(0, Math.min(1, (frame.outLowDb + 26) / 26));
+    const inLowNorm = Math.max(0, Math.min(1, (frame.inLowDb + 26) / 26));
+    const yOut = topPad + laneH - 5 - outLowNorm * (laneH - 10);
+    const yIn = topPad + laneH + gap + laneH - 5 - inLowNorm * (laneH - 10);
+    outLowPts.push(`${x.toFixed(1)},${yOut.toFixed(1)}`);
+    inLowPts.push(`${x.toFixed(1)},${yIn.toFixed(1)}`);
+    if (showAuxCurve) {
+      const auxNorm =
+        transition.style === 'echo_out'
+          ? Math.max(0, Math.min(1, frame.outFilter / 100))
+          : Math.max(0, Math.min(1, (frame.outMidDb + 12) / 12));
+      const yAux = topPad + laneH - 5 - auxNorm * (laneH - 10);
+      auxPts.push(`${x.toFixed(1)},${yAux.toFixed(1)}`);
+    }
+  }
+
   return (
     <div className="rounded-lg border border-[#d6deea] dark:border-slate-700/80 bg-[#0b1220] text-slate-100 p-2.5 select-none min-w-0 overflow-hidden">
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] text-slate-300 mb-1.5 px-0.5">
@@ -202,7 +239,7 @@ const DualOverlapWaveform: React.FC<{
           </span>
         </div>
         <span className="text-[10.5px] text-slate-400 whitespace-nowrap">
-          {transition.hasRealWaveform ? '3-band waveform · ' : 'Phrase map · '}Click lane to preview
+          {transition.hasRealWaveform ? '3-band · ' : 'Phrase · '}Red = vocal clash · Lines = EQ/Swap · Click to seek
         </span>
       </div>
 
@@ -221,6 +258,23 @@ const DualOverlapWaveform: React.FC<{
           stroke="rgba(56, 189, 248, 0.25)"
           strokeWidth={1}
         />
+
+        {/* Bin-by-Bin Vocal/Mid Clash Heatmap Overlay */}
+        {transition.clashBins &&
+          transition.clashBins.map((c, i) => {
+            if (c < 0.42) return null;
+            const alpha = Math.min(0.45, 0.16 + (c - 0.42) * 0.65);
+            return (
+              <rect
+                key={`clash-${i}`}
+                x={i * barW}
+                y={topPad - 2}
+                width={Math.max(1.2, barW)}
+                height={laneH * 2 + gap + 4}
+                fill={`rgba(244, 63, 94, ${alpha.toFixed(2)})`}
+              />
+            );
+          })}
 
         {/* 4-bar phrase gridlines */}
         {gridLines.map((gl, idx) => (
@@ -337,6 +391,32 @@ const DualOverlapWaveform: React.FC<{
             </g>
           );
         })}
+
+        {/* Automated EQ / Bass-Swap / Filter Overlay Curves */}
+        <polyline
+          fill="none"
+          stroke="#fde047"
+          strokeWidth={1.75}
+          strokeOpacity={0.92}
+          points={outLowPts.join(' ')}
+        />
+        <polyline
+          fill="none"
+          stroke="#67e8f9"
+          strokeWidth={1.75}
+          strokeOpacity={0.92}
+          points={inLowPts.join(' ')}
+        />
+        {showAuxCurve && auxPts.length > 1 && (
+          <polyline
+            fill="none"
+            stroke="#c084fc"
+            strokeWidth={1.5}
+            strokeDasharray="3 2"
+            strokeOpacity={0.9}
+            points={auxPts.join(' ')}
+          />
+        )}
 
         {/* Mix-Out / Mix-In start vertical line */}
         <line
@@ -598,18 +678,28 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
     cfg.playlist_creator?.curve || 'warm_peak_cool'
   );
   const [harmonicRule, setHarmonicRule] = useState<HarmonicRuleStyle>(
-    cfg.playlist_creator?.harmonicRule || 'strict_camelot'
+    cfg.playlist_creator?.harmonicRule || 'energy_boost'
   );
   const [maxBpmJumpPct, setMaxBpmJumpPct] = useState<number>(
     cfg.playlist_creator?.maxBpmJumpPct || 6
   );
   const [pinnedOpenerId, setPinnedOpenerId] = useState<number | null>(null);
+  const [pinnedCloserId, setPinnedCloserId] = useState<number | null>(null);
+  const [avoidBackToBackArtist, setAvoidBackToBackArtist] = useState<boolean>(true);
+  const [solverUsed, setSolverUsed] = useState<'exact_dp' | 'or_opt_2opt' | 'audit' | undefined>(
+    undefined
+  );
 
   // Analyzed pool & ordered mix sequence
   const [analyzedItems, setAnalyzedItems] = useState<AnalyzedTrackMixItem[]>([]);
   const [orderedEntries, setOrderedEntries] = useState<OrderedMixEntry[]>([]);
   const [overrides, setOverrides] = useState<Record<string, TransitionOverride>>({});
   const [activeTransitionIdx, setActiveTransitionIdx] = useState<number>(0);
+
+  // Library Bridge Track Finder state
+  const [bridgePanelForKey, setBridgePanelForKey] = useState<string | null>(null);
+  const [bridgeCandidates, setBridgeCandidates] = useState<BridgeTrackSuggestion[]>([]);
+  const [insertingBridgeId, setInsertingBridgeId] = useState<number | null>(null);
 
   // Auto-load next track during preview
   const [autoLoadNext, setAutoLoadNext] = useState<boolean>(true);
@@ -644,6 +734,10 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
       setOverrides({});
       setActiveTransitionIdx(0);
       setPinnedOpenerId(null);
+      setPinnedCloserId(null);
+      setSolverUsed(undefined);
+      setBridgePanelForKey(null);
+      setBridgeCandidates([]);
       setSaveTitle('');
       setSaveMode('create');
     }
@@ -658,9 +752,13 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
       setOverrides({});
       setActiveTransitionIdx(0);
       setPinnedOpenerId(null);
+      setPinnedCloserId(null);
+      setSolverUsed(undefined);
+      setBridgePanelForKey(null);
+      setBridgeCandidates([]);
       if (nextId === null) setSaveMode('create');
       const pl = leafPlaylists.find((p) => p.id === nextId);
-      setSaveTitle(pl ? `${pl.title} (Mix Order)` : '');
+      setSaveTitle(pl ? `${pl.title} (Mix Blueprint)` : '');
     },
     [leafPlaylists]
   );
@@ -668,7 +766,7 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
   // Initialize saveTitle when first playlist resolves
   useEffect(() => {
     if (!saveTitle && selectedPlaylist) {
-      setSaveTitle(`${selectedPlaylist.title} (Mix Order)`);
+      setSaveTitle(`${selectedPlaylist.title} (Mix Blueprint)`);
     }
   }, [saveTitle, selectedPlaylist]);
 
@@ -679,9 +777,10 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
       lib,
       saveTitle.trim() || selectedPlaylist?.title || 'Mix Blueprint',
       orderedEntries,
-      overrides
+      overrides,
+      solverUsed
     );
-  }, [lib, orderedEntries, overrides, saveTitle, selectedPlaylist?.title]);
+  }, [lib, orderedEntries, overrides, saveTitle, selectedPlaylist?.title, solverUsed]);
 
   const activeTransition: TransitionBlueprint | null = useMemo(() => {
     if (!blueprint || blueprint.transitions.length === 0) return null;
@@ -720,7 +819,12 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
           mixInBar: incoming ? incoming.mixIn.bar : 1,
           mixOutBar: outgoing ? outgoing.mixOut.bar : undefined,
           overlapBars: outgoing ? outgoing.overlapBars : undefined,
+          style: outgoing ? outgoing.style : undefined,
           styleLabel: outgoing ? TRANSITION_STYLE_META[outgoing.style].shortLabel : undefined,
+          bassSwapAtBar: outgoing ? outgoing.bassSwapAtBar : undefined,
+          keyShiftSemitones: outgoing?.keyShiftSuggestion?.semitones,
+          recommendedLoopBars: outgoing?.recommendedLoop?.bars,
+          recommendedLoopStartSec: outgoing?.recommendedLoop?.startSec,
           bpmPitchPct: outgoing ? outgoing.bpmPitchPct : null,
           barSec,
         };
@@ -810,9 +914,9 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
       harmonicRule,
       maxBpmJumpPct,
       allowHalfDoubleTime: true,
-      openerTrackId: pinnedOpenerId,
+      avoidBackToBackArtist,
     }),
-    [curve, harmonicRule, maxBpmJumpPct, pinnedOpenerId]
+    [avoidBackToBackArtist, curve, harmonicRule, maxBpmJumpPct]
   );
 
   const handleAnalyzeAndBuild = useCallback(async () => {
@@ -846,15 +950,29 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
         return;
       }
       setAnalyzedItems(res.items);
-      const solved = buildOptimalMixOrder(res.items, mixOpts);
+      const solved = buildOptimalMixOrder(
+        res.items,
+        mixOpts,
+        pinnedOpenerId,
+        pinnedCloserId
+      );
       setOrderedEntries(solved.entries);
+      setSolverUsed(solved.solverUsed);
       setOverrides({});
+      setBridgePanelForKey(null);
+      setBridgeCandidates([]);
       setActiveTransitionIdx(0);
       if (selectedPlaylist) {
-        setSaveTitle(`${selectedPlaylist.title} (Mix Order)`);
+        setSaveTitle(`${selectedPlaylist.title} (Mix Blueprint)`);
       }
+      const solverTag =
+        solved.solverUsed === 'exact_dp'
+          ? ' · Exact Optimal DP'
+          : solved.solverUsed === 'or_opt_2opt'
+            ? ' · Or-Opt + 2-Opt'
+            : '';
       onStatus(
-        `Mix Blueprint built for "${selectedPlaylist?.title || 'Playlist'}" — ${solved.entries.length} tracks · Flow ${Math.round(solved.avgTransitionScore)}/100.`
+        `Mix Blueprint built for "${selectedPlaylist?.title || 'Playlist'}" — ${solved.entries.length} tracks · Flow ${Math.round(solved.avgTransitionScore)}/100${solverTag}.`
       );
     } catch (err) {
       onAlert(
@@ -864,17 +982,38 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
     } finally {
       setAnalyzing(false);
     }
-  }, [audioSources, cfg, lib, mixOpts, onAlert, onStatus, playlistTracks, selectedPlaylist]);
+  }, [
+    audioSources,
+    cfg,
+    lib,
+    mixOpts,
+    onAlert,
+    onStatus,
+    pinnedCloserId,
+    pinnedOpenerId,
+    playlistTracks,
+    selectedPlaylist,
+  ]);
 
   const handleReoptimizeOrder = useCallback(() => {
     if (analyzedItems.length < 2) return;
-    const solved = buildOptimalMixOrder(analyzedItems, mixOpts);
-    setOrderedEntries(solved.entries);
-    setActiveTransitionIdx(0);
-    onStatus(
-      `Re-ordered ${solved.entries.length} tracks · Flow ${Math.round(solved.avgTransitionScore)}/100.`
+    const solved = buildOptimalMixOrder(
+      analyzedItems,
+      mixOpts,
+      pinnedOpenerId,
+      pinnedCloserId
     );
-  }, [analyzedItems, mixOpts, onStatus]);
+    setOrderedEntries(solved.entries);
+    setSolverUsed(solved.solverUsed);
+    setBridgePanelForKey(null);
+    setBridgeCandidates([]);
+    setActiveTransitionIdx(0);
+    const solverTag =
+      solved.solverUsed === 'exact_dp' ? ' (Exact Optimal DP)' : ' (Or-Opt + 2-Opt)';
+    onStatus(
+      `Re-ordered ${solved.entries.length} tracks${solverTag} · Flow ${Math.round(solved.avgTransitionScore)}/100.`
+    );
+  }, [analyzedItems, mixOpts, onStatus, pinnedCloserId, pinnedOpenerId]);
 
   const handleMoveTrack = useCallback(
     (index: number, delta: -1 | 1) => {
@@ -885,6 +1024,8 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
       nextItems.splice(target, 0, moved);
       const reaudited = auditMixOrder(nextItems, mixOpts);
       setOrderedEntries(reaudited.entries);
+      setSolverUsed('audit');
+      setBridgePanelForKey(null);
       if (delta < 0 && target > 0) {
         setActiveTransitionIdx(target - 1);
       } else if (target < nextItems.length - 1) {
@@ -929,54 +1070,121 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
 
   const handleAutoFixTransition = useCallback(
     (tr: TransitionBlueprint) => {
-      const nextPatch: Partial<TransitionOverride> = {};
-      if (tr.vocalClashRisk === 'high') {
-        nextPatch.style = 'breakdown_bridge';
-        nextPatch.overlapBars = 8;
-        nextPatch.mixOutBarDelta = (overrides[tr.key]?.mixOutBarDelta || 0) + 8;
-      } else if (tr.bpmPitchPct !== null && Math.abs(tr.bpmPitchPct) > 5.5) {
-        nextPatch.style = 'echo_out';
-        nextPatch.overlapBars = 8;
-      } else if (tr.bassClashRisk === 'high') {
-        nextPatch.style = 'bass_swap';
-        nextPatch.overlapBars = tr.overlapBars === 32 ? 16 : tr.overlapBars;
-      } else {
-        nextPatch.style = 'echo_out';
-        nextPatch.overlapBars = 8;
-      }
-      patchOverride(tr.key, nextPatch);
+      if (!lib) return;
+      const bestPatch = findBestAutoFixOverride(lib, tr, overrides[tr.key]);
+      patchOverride(tr.key, bestPatch);
       onStatus(
-        `Auto-adjusted Transition #${tr.index + 1} → #${tr.index + 2} (${
-          TRANSITION_STYLE_META[nextPatch.style || tr.style].shortLabel
-        }, ${nextPatch.overlapBars || tr.overlapBars}b) to minimize clash.`
+        `Joint Auto-Fix tuned Transition #${tr.index + 1} → #${tr.index + 2} (${
+          TRANSITION_STYLE_META[bestPatch.style || tr.style].shortLabel
+        }, ${bestPatch.overlapBars || tr.overlapBars}b) to minimize aligned vocal/bass clash.`
       );
     },
-    [onStatus, overrides, patchOverride]
+    [lib, onStatus, overrides, patchOverride]
+  );
+
+  const handleSuggestBridgeTracks = useCallback(
+    (tr: TransitionBlueprint) => {
+      if (bridgePanelForKey === tr.key) {
+        setBridgePanelForKey(null);
+        return;
+      }
+      const existingIds = new Set(orderedEntries.map((e) => e.item.track.id));
+      const cands = findBridgeTrackCandidates(
+        tr.from,
+        tr.to,
+        rows,
+        existingIds,
+        mixOpts,
+        6
+      );
+      setBridgeCandidates(cands);
+      setBridgePanelForKey(tr.key);
+      if (cands.length === 0) {
+        onStatus(
+          `No library bridge tracks improved ${tr.from.camelotKey} → ${tr.to.camelotKey} (${tr.from.bpm.toFixed(0)} → ${tr.to.bpm.toFixed(0)} BPM).`
+        );
+      } else {
+        onStatus(
+          `Found ${cands.length} library bridge candidate(s) connecting Mix #${tr.index + 1} → #${tr.index + 2}.`
+        );
+      }
+    },
+    [bridgePanelForKey, mixOpts, onStatus, orderedEntries, rows]
+  );
+
+  const handleInsertBridgeTrack = useCallback(
+    async (tr: TransitionBlueprint, cand: BridgeTrackSuggestion) => {
+      if (!lib) return;
+      setInsertingBridgeId(cand.track.id);
+      try {
+        const res = await analyzeTracksForMixPlaylist(
+          lib,
+          [cand.track],
+          cfg,
+          audioSources
+        );
+        const analyzedBridge = res.items[0];
+        if (!analyzedBridge) {
+          onAlert('Bridge Insert Failed', 'Could not analyze the selected bridge track.');
+          return;
+        }
+        const nextItems = orderedEntries.map((e) => e.item);
+        const insertAt = Math.min(nextItems.length, tr.index + 1);
+        nextItems.splice(insertAt, 0, analyzedBridge);
+        const reaudited = auditMixOrder(nextItems, mixOpts);
+        setAnalyzedItems((prev) =>
+          prev.some((p) => p.track.id === analyzedBridge.track.id)
+            ? prev
+            : [...prev, analyzedBridge]
+        );
+        setOrderedEntries(reaudited.entries);
+        setSolverUsed('audit');
+        setBridgePanelForKey(null);
+        setBridgeCandidates([]);
+        setActiveTransitionIdx(tr.index);
+        onStatus(
+          `Inserted bridge track "${cand.track.title || cand.track.filename}" (${cand.camelotKey}, ${cand.bpm.toFixed(1)} BPM) between #${tr.index + 1} and #${tr.index + 2}.`
+        );
+      } catch (err) {
+        onAlert(
+          'Bridge Insert Error',
+          err instanceof Error ? err.message : 'Failed to insert bridge track.'
+        );
+      } finally {
+        setInsertingBridgeId(null);
+      }
+    },
+    [audioSources, cfg, lib, mixOpts, onAlert, onStatus, orderedEntries]
   );
 
   const handleWriteCuesClick = useCallback(async () => {
     if (!lib || !blueprint) return;
     const res = buildMixCueUpdates(lib, blueprint, padMode);
-    if (res.updates.size === 0) {
+    if (res.updates.size === 0 && res.loopUpdates.size === 0) {
       onAlert(
         'No Free Pad Slots',
         'Every track already uses all 8 hot cue pads. Switch pad mode to "Pads 7 & 8" if you want Mix In / Mix Out placed on Pads 7 & 8.'
       );
       return;
     }
-    await onWriteMixCues(res.updates, {
-      tracksUpdated: res.tracksUpdated,
-      cuesPlaced: res.cuesPlaced,
-      skippedFullTracks: res.skippedFullTracks,
-      padMode,
-    });
+    await onWriteMixCues(
+      res.updates,
+      {
+        tracksUpdated: res.tracksUpdated,
+        cuesPlaced: res.cuesPlaced,
+        loopsPlaced: res.loopsPlaced,
+        skippedFullTracks: res.skippedFullTracks,
+        padMode,
+      },
+      res.loopUpdates
+    );
   }, [blueprint, lib, onAlert, onWriteMixCues, padMode]);
 
   const handleSavePlaylistClick = useCallback(async () => {
     if (!blueprint || blueprint.entries.length === 0) return;
     const cleanTitle =
       saveTitle.trim() ||
-      (selectedPlaylist ? `${selectedPlaylist.title} (Mix Order)` : 'Mix Blueprint Set');
+      (selectedPlaylist ? `${selectedPlaylist.title} (Mix Blueprint)` : 'Mix Blueprint');
     await onSaveMixOrderPlaylist({
       title: cleanTitle,
       parentFolderId: selectedPlaylist?.parent ?? null,
@@ -1122,28 +1330,73 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
               </select>
             </div>
 
-            {/* Pin Opener */}
+            {/* Pin Opener & Closer + Artist Separation */}
             {playlistTracks.length >= 2 && (
-              <div className="flex items-center gap-1.5">
-                <label className="text-[11.5px] font-medium text-[#526077] dark:text-slate-400">
-                  Opener:
-                </label>
-                <select
-                  value={pinnedOpenerId ?? ''}
-                  onChange={(e) =>
-                    setPinnedOpenerId(e.target.value ? Number(e.target.value) : null)
-                  }
+              <>
+                <div className="flex items-center gap-1.5">
+                  <label className="text-[11.5px] font-medium text-[#526077] dark:text-slate-400">
+                    Opener:
+                  </label>
+                  <select
+                    value={pinnedOpenerId ?? ''}
+                    onChange={(e) => {
+                      const v = e.target.value ? Number(e.target.value) : null;
+                      setPinnedOpenerId(v);
+                      if (v !== null && v === pinnedCloserId) setPinnedCloserId(null);
+                    }}
+                    disabled={analyzing}
+                    className="h-7 px-2 rounded border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[12px] max-w-[155px]"
+                  >
+                    <option value="">Auto Opener</option>
+                    {playlistTracks.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.title || t.filename}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <label className="text-[11.5px] font-medium text-[#526077] dark:text-slate-400">
+                    Closer:
+                  </label>
+                  <select
+                    value={pinnedCloserId ?? ''}
+                    onChange={(e) => {
+                      const v = e.target.value ? Number(e.target.value) : null;
+                      setPinnedCloserId(v);
+                      if (v !== null && v === pinnedOpenerId) setPinnedOpenerId(null);
+                    }}
+                    disabled={analyzing}
+                    className="h-7 px-2 rounded border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[12px] max-w-[155px]"
+                  >
+                    <option value="">Auto Closer</option>
+                    {playlistTracks.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.title || t.filename}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setAvoidBackToBackArtist((v) => !v)}
                   disabled={analyzing}
-                  className="h-7 px-2 rounded border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[12px] max-w-[175px]"
+                  {...infoTip(
+                    'Artist Separation',
+                    'Penalizes playing two tracks by the same primary artist back-to-back during set order optimization.'
+                  )}
+                  className={`h-7 px-2 rounded border text-[11.5px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap ${
+                    avoidBackToBackArtist
+                      ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-300'
+                      : 'bg-white dark:bg-slate-800 border-[#c8d2e1] dark:border-slate-700 text-[#526077] dark:text-slate-300'
+                  }`}
                 >
-                  <option value="">Auto Best Opener</option>
-                  {playlistTracks.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.title || t.filename}
-                    </option>
-                  ))}
-                </select>
-              </div>
+                  <Users className="w-3 h-3" />
+                  Split Artists: {avoidBackToBackArtist ? 'ON' : 'OFF'}
+                </button>
+              </>
             )}
           </div>
 
@@ -1297,6 +1550,25 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                   {blueprint.clashCount}
                 </span>
               </span>
+              {blueprint.solverUsed && (
+                <span
+                  {...infoTip(
+                    'Set-Order Solver',
+                    blueprint.solverUsed === 'exact_dp'
+                      ? 'Guaranteed globally optimal track sequence found via Held-Karp exact dynamic programming.'
+                      : blueprint.solverUsed === 'or_opt_2opt'
+                        ? 'Optimized via directional Or-Opt block relocation + 2-Opt refinement.'
+                        : 'Custom manually adjusted sequence.'
+                  )}
+                  className="px-1.5 py-0.5 rounded bg-white/80 dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 text-[10px] font-sans font-semibold text-[#475569] dark:text-slate-300"
+                >
+                  {blueprint.solverUsed === 'exact_dp'
+                    ? 'Exact Optimal DP'
+                    : blueprint.solverUsed === 'or_opt_2opt'
+                      ? 'Or-Opt + 2-Opt'
+                      : 'Manual Order'}
+                </span>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -1738,7 +2010,7 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                           <span className="text-[11.5px] font-semibold text-[#475569] dark:text-slate-400">
                             Overlap:
                           </span>
-                          {([8, 16, 32] as OverlapBars[]).map((bars) => (
+                          {([4, 8, 16, 32] as OverlapBars[]).map((bars) => (
                             <button
                               key={bars}
                               type="button"
@@ -1781,7 +2053,7 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2 text-[11px]">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                         <span
                           className={`px-2 py-0.5 rounded border font-semibold ${clashBadgeClasses(
                             activeTransition.vocalClashRisk
@@ -1796,6 +2068,33 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                         >
                           Bass Clash: {activeTransition.bassClashRisk.toUpperCase()}
                         </span>
+                        {activeTransition.keyShiftSuggestion && (
+                          <span
+                            {...infoTip(
+                              'Harmonic Key-Shift Rescue',
+                              activeTransition.keyShiftSuggestion.naturalPitchTip
+                                ? `${activeTransition.keyShiftSuggestion.label} — ${activeTransition.keyShiftSuggestion.naturalPitchTip}`
+                                : `${activeTransition.keyShiftSuggestion.label} turns a key clash into a smooth harmonic lock on your Engine DJ / Prime deck.`
+                            )}
+                            className="px-2 py-0.5 rounded border bg-violet-100 text-violet-800 border-violet-300 dark:bg-violet-950/60 dark:text-violet-300 dark:border-violet-700 font-semibold inline-flex items-center gap-1"
+                          >
+                            <Music2 className="w-3 h-3" />
+                            {activeTransition.keyShiftSuggestion.label}
+                          </span>
+                        )}
+                        {activeTransition.recommendedLoop && (
+                          <span
+                            {...infoTip(
+                              'Short-Outro Smart Saved Loop',
+                              `${activeTransition.recommendedLoop.reason} Written automatically to Engine DJ saved loops when you stamp cues.`
+                            )}
+                            className="px-2 py-0.5 rounded border bg-emerald-100 text-emerald-800 border-emerald-300 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-700 font-semibold inline-flex items-center gap-1"
+                          >
+                            <Repeat className="w-3 h-3" />
+                            Outro Loop {activeTransition.recommendedLoop.bars}b @ B
+                            {activeTransition.recommendedLoop.startBar}
+                          </span>
+                        )}
                       </div>
                     </div>
 
@@ -1807,21 +2106,46 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                       {activeTransition.coachingTip}
                     </div>
 
-                    {activeTransition.warnings.length > 0 && (
+                    {(activeTransition.warnings.length > 0 || activeTransition.audit.score < 74) && (
                       <div className="space-y-1.5">
-                        <div className="flex items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="text-[11px] font-bold uppercase tracking-wider text-amber-700 dark:text-amber-400">
-                            Transition Alerts ({activeTransition.warnings.length})
+                            {activeTransition.warnings.length > 0
+                              ? `Transition Alerts (${activeTransition.warnings.length})`
+                              : 'Transition Rescue Tools'}
                           </span>
-                          <button
-                            type="button"
-                            onClick={() => handleAutoFixTransition(activeTransition)}
-                            className="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
-                          >
-                            <Wand2 className="w-3 h-3" />
-                            Auto-Fix Clash
-                          </button>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleSuggestBridgeTracks(activeTransition)}
+                              {...infoTip(
+                                'Find Bridge Track in Library',
+                                'Scans your entire loaded Engine DJ library for a single track that smoothly bridges Track A and Track B harmonically and tempo-wise.'
+                              )}
+                              className="px-2 py-0.5 rounded border border-cyan-500/70 bg-cyan-50 hover:bg-cyan-100 dark:bg-cyan-950/50 dark:hover:bg-cyan-900/60 text-cyan-800 dark:text-cyan-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <GitMerge className="w-3 h-3" />
+                              {bridgePanelForKey === activeTransition.key
+                                ? 'Hide Bridge Tracks'
+                                : 'Suggest Bridge Track'}
+                            </button>
+                            {activeTransition.warnings.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => handleAutoFixTransition(activeTransition)}
+                                {...infoTip(
+                                  'Joint Auto-Fix Clash',
+                                  'Searches across overlap lengths (4/8/16b), bar nudges, and transition styles to pick the lowest vocal/bass clash setup.'
+                                )}
+                                className="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Wand2 className="w-3 h-3" />
+                                Auto-Fix Clash
+                              </button>
+                            )}
+                          </div>
                         </div>
+
                         {activeTransition.warnings.map((w, i) => (
                           <div
                             key={i}
@@ -1831,6 +2155,76 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                             <span>{w}</span>
                           </div>
                         ))}
+
+                        {/* Inline Bridge Track Candidates Drawer */}
+                        {bridgePanelForKey === activeTransition.key && (
+                          <div className="rounded-md border border-cyan-300/80 dark:border-cyan-800 bg-white dark:bg-slate-900 p-2.5 space-y-1.5">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="font-bold text-[#0e7490] dark:text-cyan-300">
+                                Library Bridge Candidates ({activeTransition.from.camelotKey} → [Bridge] →{' '}
+                                {activeTransition.to.camelotKey})
+                              </span>
+                              <span className="text-[#64748b] dark:text-slate-400">
+                                Direct score: {Math.round(activeTransition.audit.score)}/100
+                              </span>
+                            </div>
+                            {bridgeCandidates.length === 0 ? (
+                              <div className="text-[11.5px] text-[#64748b] dark:text-slate-400 py-1">
+                                No tracks in your loaded library significantly bridge this gap. Try
+                                switching transition style to Echo-Out or applying a ±1 Key Shift.
+                              </div>
+                            ) : (
+                              <div className="space-y-1">
+                                {bridgeCandidates.map((cand) => (
+                                  <div
+                                    key={cand.track.id}
+                                    className="flex flex-wrap items-center justify-between gap-2 px-2 py-1.5 rounded bg-[#f8fafc] dark:bg-slate-800/70 border border-[#e2e8f0] dark:border-slate-700 text-[11.5px]"
+                                  >
+                                    <div className="min-w-0 flex-1">
+                                      <div className="font-semibold truncate">
+                                        {cand.track.title || cand.track.filename}{' '}
+                                        <span className="font-normal text-[#64748b] dark:text-slate-400">
+                                          — {cand.track.artist || 'Unknown'}
+                                        </span>
+                                      </div>
+                                      <div className="text-[10.5px] font-mono-num text-[#475569] dark:text-slate-300">
+                                        {cand.keyPath} · {cand.bpm.toFixed(1)} BPM · Flow{' '}
+                                        <strong className="text-emerald-700 dark:text-emerald-400">
+                                          {cand.combinedScore}/100
+                                        </strong>{' '}
+                                        ({cand.improvementPts >= 0 ? '+' : ''}
+                                        {cand.improvementPts}) · {cand.summary}
+                                      </div>
+                                    </div>
+                                    <div className="flex items-center gap-1 shrink-0">
+                                      <button
+                                        type="button"
+                                        onClick={() => onPlayTrack(cand.track, 0)}
+                                        title="Preview bridge track"
+                                        className="p-1 rounded border border-[#cbd5e1] dark:border-slate-600 bg-white dark:bg-slate-900 hover:bg-[#e2e8f0] dark:hover:bg-slate-700 cursor-pointer"
+                                      >
+                                        <Play className="w-3 h-3" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={insertingBridgeId !== null}
+                                        onClick={() =>
+                                          void handleInsertBridgeTrack(activeTransition, cand)
+                                        }
+                                        className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                      >
+                                        <Plus className="w-3 h-3" />
+                                        {insertingBridgeId === cand.track.id
+                                          ? 'Inserting...'
+                                          : 'Insert Bridge'}
+                                      </button>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -1898,10 +2292,14 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
               <button
                 type="button"
                 onClick={() => void handleWriteCuesClick()}
+                {...infoTip(
+                  'Write Mix Cues & Outro Loops to m.db',
+                  'Stamps cyan Mix-In and amber Mix-Out hot cues plus emerald Smart Outro Loops (for short outros) into your Engine DJ database.'
+                )}
                 className="h-7 px-2.5 rounded bg-amber-600 hover:bg-amber-700 text-white text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Tag className="w-3.5 h-3.5" />
-                Write Mix Cues to m.db
+                Write Cues &amp; Loops
               </button>
               <button
                 type="button"
@@ -1909,7 +2307,7 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                 className="h-7 px-2.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Save className="w-3.5 h-3.5" />
-                Save Mix Order
+                Save Mix Blueprint
               </button>
               <button
                 type="button"

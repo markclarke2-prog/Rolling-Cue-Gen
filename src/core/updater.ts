@@ -5,16 +5,30 @@
  * (.exe, .msi, .zip, .json) placed inside an update folder.
  */
 
-import { DirHandleWithPerm, FileHandleWithPerm } from './libraryLocator';
-import { APP_VERSION, GITHUB_RELEASES_URL } from './settingsStore';
+import { DirHandleWithPerm, FileHandleWithPerm, isDesktopApp } from './libraryLocator';
+import {
+  APP_BUILD_TIME,
+  APP_VERSION,
+  DEFAULT_UPDATE_URL,
+  GITHUB_RELEASES_URL,
+} from './settingsStore';
 
 export { APP_VERSION };
+
+export interface UpdateDownloadProgress {
+  filename: string;
+  receivedBytes: number;
+  totalBytes: number;
+  percent: number;
+}
 
 export interface UpdateCheckResult {
   ok: boolean;
   error?: string;
   newer?: boolean;
+  sameVersionRefresh?: boolean;
   version?: string;
+  buildTime?: string;
   notes?: string;
   url?: string;
   releasePage?: string;
@@ -89,6 +103,32 @@ export function isNewer(candidate: string, current = APP_VERSION): boolean {
   return false;
 }
 
+export function isSameVersion(candidate: string, current = APP_VERSION): boolean {
+  const c = String(candidate || '').trim();
+  if (!c) return false;
+  const a = versionTuple(c);
+  const b = versionTuple(current);
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    if ((a[i] ?? 0) !== (b[i] ?? 0)) return false;
+  }
+  return true;
+}
+
+export function isSameVersionBuildNewer(
+  candidateVersion: string,
+  candidateBuildTime?: string,
+  localBuildTime = APP_BUILD_TIME
+): boolean {
+  if (!candidateBuildTime || !localBuildTime) return false;
+  if (!isSameVersion(candidateVersion, APP_VERSION)) return false;
+  const remoteMs = Date.parse(candidateBuildTime);
+  const localMs = Date.parse(localBuildTime);
+  if (!Number.isFinite(remoteMs) || !Number.isFinite(localMs)) return false;
+  // Require at least 90s difference so a newly compiled build never flags itself
+  return remoteMs > localMs + 90_000;
+}
+
 export function parseUpdateJson(raw: string, localName?: string): UpdateCheckResult {
   try {
     const data = JSON.parse(raw);
@@ -107,10 +147,17 @@ export function parseUpdateJson(raw: string, localName?: string): UpdateCheckRes
         .map((line: string) => `- ${line}`)
         .join('\n');
     }
+    const version = String(data.version);
+    const buildTime = String(data.buildTime || data.publishedAt || '').trim();
+    const versionNewer = isNewer(version);
+    const sameVersionRefresh =
+      !versionNewer && !localName && isSameVersionBuildNewer(version, buildTime);
     return {
       ok: true,
-      newer: isNewer(String(data.version)),
-      version: String(data.version),
+      newer: versionNewer || sameVersionRefresh,
+      sameVersionRefresh,
+      version,
+      buildTime: buildTime || undefined,
       notes: String(notes),
       url: String(data.url || ''),
       releasePage: String(data.releasePage || ''),
@@ -176,26 +223,72 @@ export function getSameOriginUpdateManifestUrl(): string {
   return `${window.location.origin}/updates/update.json`;
 }
 
+async function fetchOnlineText(
+  url: string,
+  accept?: string
+): Promise<{ ok: boolean; status: number; text: string; error?: string }> {
+  if (typeof window !== 'undefined' && window.electronAPI?.fetchOnlineText) {
+    try {
+      return await window.electronAPI.fetchOnlineText(url, accept);
+    } catch (e) {
+      return {
+        ok: false,
+        status: 0,
+        text: '',
+        error: e instanceof Error ? e.message : String(e),
+      };
+    }
+  }
+
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 15000) : null;
+  try {
+    const resp = await fetch(url, {
+      cache: 'no-store',
+      headers: accept ? { Accept: accept } : undefined,
+      signal: controller?.signal,
+    });
+    const text = await resp.text();
+    if (!resp.ok) {
+      return {
+        ok: false,
+        status: resp.status,
+        text,
+        error: `The update server answered ${resp.status}.`,
+      };
+    }
+    return { ok: true, status: resp.status, text };
+  } catch (e) {
+    return {
+      ok: false,
+      status: 0,
+      text: '',
+      error: e instanceof Error ? e.message : String(e),
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function fetchGitHubLatestRelease(
   owner: string,
   repo: string
 ): Promise<UpdateCheckResult | null> {
   try {
-    const resp = await fetch(
-      `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/latest`,
-      {
-        headers: { Accept: 'application/vnd.github+json' },
-        cache: 'no-store',
-      }
-    );
-    if (!resp.ok) return null;
-    const data = await resp.json();
+    const apiUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/latest`;
+    const resp = await fetchOnlineText(apiUrl, 'application/vnd.github+json');
+    if (!resp.ok || !resp.text) return null;
+    const data = JSON.parse(resp.text);
     const rawTag = String(data?.tag_name || data?.name || '').trim();
     const version = rawTag.replace(/^[vV]/, '');
     if (!version || !/\d+\.\d+/.test(version)) return null;
 
-    const assets: Array<{ name?: string; browser_download_url?: string; size?: number }> =
-      Array.isArray(data?.assets) ? data.assets : [];
+    const assets: Array<{
+      name?: string;
+      browser_download_url?: string;
+      size?: number;
+      updated_at?: string;
+    }> = Array.isArray(data?.assets) ? data.assets : [];
     const pickAsset = (ext: string) =>
       assets.find(
         (a) =>
@@ -203,15 +296,31 @@ async function fetchGitHubLatestRelease(
           a.name.toLowerCase().endsWith(ext) &&
           typeof a?.browser_download_url === 'string'
       );
-    const preferred =
-      pickAsset('.exe') || pickAsset('.msi') || pickAsset('.zip');
+    const exeAsset = pickAsset('.exe');
+    const msiAsset = pickAsset('.msi');
+    const zipAsset = pickAsset('.zip');
+    const preferred = exeAsset || msiAsset || zipAsset;
+    const secondaryUrls = [exeAsset, msiAsset, zipAsset]
+      .filter((a): a is NonNullable<typeof a> => Boolean(a && a.browser_download_url))
+      .map((a) => a.browser_download_url!)
+      .filter((u) => u !== preferred?.browser_download_url);
+
+    const buildTime = String(
+      preferred?.updated_at || data?.published_at || data?.created_at || ''
+    ).trim();
+    const versionNewer = isNewer(version);
+    const sameVersionRefresh =
+      !versionNewer && isSameVersionBuildNewer(version, buildTime);
 
     return {
       ok: true,
-      newer: isNewer(version),
+      newer: versionNewer || sameVersionRefresh,
+      sameVersionRefresh,
       version,
+      buildTime: buildTime || undefined,
       notes: String(data?.body || `GitHub Release ${rawTag}`).trim(),
       url: preferred?.browser_download_url || '',
+      fallbackUrls: secondaryUrls,
       releasePage:
         String(data?.html_url || '') || `https://github.com/${owner}/${repo}/releases`,
       size: Number(preferred?.size || 0),
@@ -225,19 +334,31 @@ async function fetchGitHubLatestRelease(
 async function probeDownloadUrlReachable(url: string): Promise<boolean> {
   const clean = String(url || '').trim();
   if (!/^https?:\/\//i.test(clean)) return false;
-  // GitHub Release asset URLs redirect to S3/Azure without CORS headers on browser fetch,
+  // GitHub Release asset URLs redirect to Azure Blob Storage without CORS headers on browser fetch,
   // so treat github.com/.../releases/download/... as reachable when discovered via API or manifest.
   if (/^https?:\/\/github\.com\/[^/]+\/[^/]+\/releases\/download\//i.test(clean)) {
     return true;
   }
+  // On Desktop, avoid renderer CORS/app:// HEAD failures; main process handles downloads with fallbacks.
+  if (isDesktopApp()) {
+    return true;
+  }
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 8000) : null;
   try {
     const probeUrl = `${clean}${clean.includes('?') ? '&' : '?'}t=${Date.now()}`;
-    const resp = await fetch(probeUrl, { method: 'HEAD', cache: 'no-store' });
+    const resp = await fetch(probeUrl, {
+      method: 'HEAD',
+      cache: 'no-store',
+      signal: controller?.signal,
+    });
     return resp.ok;
   } catch {
     // If CORS blocked HEAD on a non-same-origin host, don't assume 404 unless it's raw.githubusercontent.com
     if (/raw\.githubusercontent\.com/i.test(clean)) return false;
     return true;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -337,83 +458,131 @@ export function resolveOnlineDownloadCandidates(
 
 export async function checkUpdatesOnline(url: string): Promise<UpdateCheckResult> {
   const normalized = normalizeUpdateManifestUrl(url);
+  const officialDefault = normalizeUpdateManifestUrl(DEFAULT_UPDATE_URL);
   const sameOriginManifest = getSameOriginUpdateManifestUrl();
-  if (!normalized && !sameOriginManifest) {
+  const effectiveManifest = normalized || officialDefault;
+
+  if (!effectiveManifest && !sameOriginManifest) {
     return { ok: false, error: 'No update address is set.' };
   }
 
-  const gh = extractGitHubRepoFromUrl(normalized);
+  const gh =
+    extractGitHubRepoFromUrl(normalized) || extractGitHubRepoFromUrl(officialDefault);
+
   const fetchManifest = async (
     targetUrl: string,
     label: string
   ): Promise<UpdateCheckResult> => {
-    try {
-      const fetchUrl = `${targetUrl}${targetUrl.includes('?') ? '&' : '?'}t=${Date.now()}`;
-      const resp = await fetch(fetchUrl, { cache: 'no-store' });
-      if (!resp.ok) {
-        return { ok: false, error: `The update server answered ${resp.status}.` };
-      }
-      const text = await resp.text();
-      const parsed = parseUpdateJson(text);
-      if (parsed.ok) parsed.sourceLabel = label;
-      return parsed;
-    } catch (e) {
+    const fetchUrl = `${targetUrl}${targetUrl.includes('?') ? '&' : '?'}t=${Date.now()}`;
+    const resp = await fetchOnlineText(fetchUrl, 'application/json, text/plain, */*');
+    if (!resp.ok) {
       return {
         ok: false,
-        error: `Could not reach the update server (${e instanceof Error ? e.message : String(e)}).`,
+        error: resp.error || `Could not reach the update server (${resp.status || 'network error'}).`,
       };
     }
+    const parsed = parseUpdateJson(resp.text);
+    if (parsed.ok) parsed.sourceLabel = label;
+    return parsed;
   };
 
-  const [primaryRes, ghReleaseRes, localServerRes, swWaiting] = await Promise.all([
-    normalized
-      ? fetchManifest(normalized, gh ? 'GitHub update.json' : 'Online update.json')
-      : Promise.resolve<UpdateCheckResult>({ ok: false, error: 'No update address is set.' }),
-    gh ? fetchGitHubLatestRelease(gh.owner, gh.repo) : Promise.resolve(null),
-    sameOriginManifest && sameOriginManifest !== normalized
-      ? fetchManifest(sameOriginManifest, 'Live App Server')
-      : Promise.resolve<UpdateCheckResult | null>(null),
-    checkForWaitingWebAppUpdate(),
-  ]);
+  const shouldQueryOfficialFallback = Boolean(
+    officialDefault && officialDefault !== normalized
+  );
 
-  // Pick the highest valid version available across primary manifest, GitHub Releases, and hosted app server
-  const validResults: { res: UpdateCheckResult; manifestBase: string }[] = [];
-  if (primaryRes.ok) validResults.push({ res: primaryRes, manifestBase: normalized });
-  if (ghReleaseRes?.ok) validResults.push({ res: ghReleaseRes, manifestBase: normalized });
+  const [primaryRes, officialRes, ghReleaseRes, localServerRes, swWaiting] =
+    await Promise.all([
+      normalized
+        ? fetchManifest(normalized, gh ? 'GitHub update.json' : 'Online update.json')
+        : Promise.resolve<UpdateCheckResult>({
+            ok: false,
+            error: 'No custom update address is set.',
+          }),
+      shouldQueryOfficialFallback
+        ? fetchManifest(officialDefault, 'GitHub update.json')
+        : Promise.resolve<UpdateCheckResult | null>(null),
+      gh ? fetchGitHubLatestRelease(gh.owner, gh.repo) : Promise.resolve(null),
+      sameOriginManifest && sameOriginManifest !== normalized && sameOriginManifest !== officialDefault
+        ? fetchManifest(sameOriginManifest, 'Live App Server')
+        : Promise.resolve<UpdateCheckResult | null>(null),
+      checkForWaitingWebAppUpdate(),
+    ]);
+
+  // Collect all reachable manifests & GitHub Releases
+  const validResults: { res: UpdateCheckResult; manifestBase: string; priority: number }[] = [];
+  if (primaryRes.ok) validResults.push({ res: primaryRes, manifestBase: normalized, priority: 3 });
+  if (officialRes?.ok) {
+    validResults.push({ res: officialRes, manifestBase: officialDefault, priority: 2 });
+  }
+  if (ghReleaseRes?.ok) {
+    validResults.push({
+      res: ghReleaseRes,
+      manifestBase: normalized || officialDefault,
+      priority: isDesktopApp() ? 4 : 2,
+    });
+  }
   if (localServerRes?.ok) {
-    validResults.push({ res: localServerRes, manifestBase: sameOriginManifest });
+    validResults.push({ res: localServerRes, manifestBase: sameOriginManifest, priority: 1 });
   }
 
   if (validResults.length === 0) {
-    return primaryRes;
+    return officialRes && !officialRes.ok && !normalized ? officialRes : primaryRes;
   }
 
+  const desktopMode = isDesktopApp();
   validResults.sort((a, b) => {
     const va = a.res.version || '0.0.0';
     const vb = b.res.version || '0.0.0';
     if (isNewer(va, vb)) return -1;
     if (isNewer(vb, va)) return 1;
-    return 0;
+    // Same version: prefer newer buildTime timestamp
+    const ta = a.res.buildTime ? Date.parse(a.res.buildTime) : 0;
+    const tb = b.res.buildTime ? Date.parse(b.res.buildTime) : 0;
+    if (Number.isFinite(ta) && Number.isFinite(tb) && Math.abs(ta - tb) > 5000) {
+      return tb - ta;
+    }
+    // On Desktop, prefer sources that provide a Windows .exe/.msi installer
+    if (desktopMode) {
+      const aExe = /\.(exe|msi)(\?|$)/i.test(a.res.url || '') ? 1 : 0;
+      const bExe = /\.(exe|msi)(\?|$)/i.test(b.res.url || '') ? 1 : 0;
+      if (aExe !== bExe) return bExe - aExe;
+    }
+    return b.priority - a.priority;
   });
 
   const bestEntry = validResults[0];
   const best: UpdateCheckResult = { ...bestEntry.res };
 
-  // Gather extra direct download URLs from secondary sources matching this version
-  const extraUrls: string[] = [];
+  // Gather extra direct download URLs & metadata from secondary sources matching this version
+  const extraUrls: string[] = [...(best.fallbackUrls || [])];
   for (const entry of validResults.slice(1)) {
-    if (entry.res.version === best.version && entry.res.url) {
-      const candidate = /^https?:\/\//i.test(entry.res.url)
-        ? entry.res.url
-        : (() => {
-            try {
-              return new URL(entry.res.url, entry.manifestBase).href;
-            } catch {
-              return '';
-            }
-          })();
-      if (candidate) extraUrls.push(candidate);
+    if (isSameVersion(entry.res.version || '', best.version || '')) {
+      if (entry.res.url) {
+        const candidate = /^https?:\/\//i.test(entry.res.url)
+          ? entry.res.url
+          : (() => {
+              try {
+                return new URL(entry.res.url, entry.manifestBase).href;
+              } catch {
+                return '';
+              }
+            })();
+        if (candidate) extraUrls.push(candidate);
+      }
+      if (entry.res.fallbackUrls?.length) {
+        extraUrls.push(...entry.res.fallbackUrls);
+      }
       if (!best.notes && entry.res.notes) best.notes = entry.res.notes;
+      if (!best.sha256 && entry.res.sha256 && entry.res.url === best.url) {
+        best.sha256 = entry.res.sha256;
+      }
+      if (entry.res.sameVersionRefresh && !best.newer) {
+        best.sameVersionRefresh = true;
+        best.newer = true;
+      }
+      if (entry.res.buildTime && !best.buildTime) {
+        best.buildTime = entry.res.buildTime;
+      }
     }
   }
 
@@ -522,8 +691,9 @@ export async function triggerOnlinePackageDownload(
     new Set([dlUrl, ...fallbackUrls].map((u) => String(u || '').trim()).filter(Boolean))
   );
 
-  // GitHub Release download URLs redirect to release-assets.githubusercontent.com (no CORS for fetch)
-  // and serve Content-Disposition: attachment — trigger synchronously so browser user-gesture isn't lost.
+  // GitHub Release download URLs redirect to Azure Blob Storage (no CORS for fetch)
+  // and serve Content-Disposition: attachment. Use target="_blank" so embedded iframes
+  // never hit X-Frame-Options: deny and the running SPA is never unloaded.
   const firstUrl = candidates[0] || '';
   if (/^https?:\/\/github\.com\/[^/]+\/[^/]+\/releases\/download\//i.test(firstUrl)) {
     const cleanName =
@@ -531,6 +701,7 @@ export async function triggerOnlinePackageDownload(
     const a = document.createElement('a');
     a.href = firstUrl;
     a.download = cleanName;
+    a.target = '_blank';
     a.rel = 'noopener noreferrer';
     document.body.appendChild(a);
     a.click();
@@ -1092,4 +1263,11 @@ export async function downloadDesktopUpdateToFolder(
     expectedSha256,
     fallbackUrls
   );
+}
+
+export function subscribeDesktopUpdateDownloadProgress(
+  cb: (progress: UpdateDownloadProgress) => void
+): () => void {
+  if (!window.electronAPI?.onUpdateDownloadProgress) return () => {};
+  return window.electronAPI.onUpdateDownloadProgress(cb);
 }

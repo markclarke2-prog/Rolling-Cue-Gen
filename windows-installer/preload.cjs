@@ -37,6 +37,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke('updater:runInstaller', installerPath),
   openUpdateFolder: (folderPath) =>
     ipcRenderer.invoke('updater:openFolder', folderPath),
+  fetchOnlineText: (url, accept) =>
+    ipcRenderer.invoke('updater:fetchText', { url, accept }),
   downloadUpdateToFolder: (downloadUrl, folderPath, expectedSha256, fallbackUrls) =>
     ipcRenderer.invoke('updater:downloadToFolder', {
       downloadUrl,
@@ -44,6 +46,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
       expectedSha256,
       fallbackUrls: Array.isArray(fallbackUrls) ? fallbackUrls : [],
     }),
+  onUpdateDownloadProgress: (callback) => {
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('updater:downloadProgress', handler);
+    return () => ipcRenderer.removeListener('updater:downloadProgress', handler);
+  },
   isFullScreen: () => ipcRenderer.invoke('window:isFullScreen'),
   setFullScreen: (flag) => ipcRenderer.invoke('window:setFullScreen', Boolean(flag)),
   toggleFullScreen: () => ipcRenderer.invoke('window:toggleFullScreen'),

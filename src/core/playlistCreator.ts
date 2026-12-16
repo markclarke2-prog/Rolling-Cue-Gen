@@ -126,11 +126,40 @@ export interface OrderedMixEntry {
   transitionToNext: TransitionAudit | null;
 }
 
+export interface MixOrderResult {
+  entries: OrderedMixEntry[];
+  avgTransitionScore: number;
+  totalSec: number;
+  bpmMin: number;
+  bpmMax: number;
+  solverUsed?: 'exact_dp' | 'or_opt_2opt' | 'audit';
+}
+
+export interface BridgeTrackSuggestion {
+  track: TrackRow;
+  bpm: number;
+  camelotKey: string;
+  energyRating: number;
+  scoreFromA: number;
+  scoreToB: number;
+  combinedScore: number;
+  directScore: number;
+  improvementPts: number;
+  keyPath: string;
+  summary: string;
+}
+
 export interface PlaylistAnalysisResult {
   items: AnalyzedTrackMixItem[];
   updates: Map<number, Uint8Array>;
   beatUpdates: Map<number, { beatData: Uint8Array; bpm?: number }>;
   previews: Map<number, PreviewPlanItem>;
+}
+
+function normalizePrimaryArtist(raw?: string): string {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s || s === 'unknown' || s === 'unknown artist' || s === 'various artists') return '';
+  return s.split(/\s*(?:,|&|feat\.?|ft\.?|vs\.?|x\s+|\/)\s*/i)[0].trim();
 }
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -321,6 +350,28 @@ export function scoreMixTransition(
     totalScore += 4;
   }
 
+  // 4. Artist spacing & genre continuity (avoids stacking same-artist tracks back-to-back)
+  const avoidSameArtist =
+    typeof mixOpts === 'object' &&
+    mixOpts !== null &&
+    'avoidBackToBackArtist' in mixOpts
+      ? Boolean((mixOpts as { avoidBackToBackArtist?: boolean }).avoidBackToBackArtist)
+      : true;
+  if (avoidSameArtist) {
+    const artA = normalizePrimaryArtist(from.track.artist);
+    const artB = normalizePrimaryArtist(to.track.artist);
+    if (artA && artB && artA === artB) {
+      cost += 22;
+      totalScore = Math.max(5, totalScore - 6);
+      warnings.push('Same artist back-to-back');
+    }
+  }
+  const genA = String(from.track.genre || '').trim().toLowerCase();
+  const genB = String(to.track.genre || '').trim().toLowerCase();
+  if (genA && genB && genA === genB) {
+    cost = Math.max(0, cost - 1.5);
+  }
+
   parts.push(`Out ${fmtTime(from.mixOutSec * 1000)} → In ${fmtTime(to.mixInSec * 1000)}`);
 
   return {
@@ -340,14 +391,9 @@ export function scoreMixTransition(
  */
 export function auditMixOrder(
   orderedItems: AnalyzedTrackMixItem[],
-  mixOpts: Partial<PlaylistCreatorSettings> | MixCurveStyle = 'warm_peak_cool'
-): {
-  entries: OrderedMixEntry[];
-  avgTransitionScore: number;
-  totalSec: number;
-  bpmMin: number;
-  bpmMax: number;
-} {
+  mixOpts: (Partial<PlaylistCreatorSettings> & { avoidBackToBackArtist?: boolean }) | MixCurveStyle = 'warm_peak_cool',
+  solverUsed: 'exact_dp' | 'or_opt_2opt' | 'audit' = 'audit'
+): MixOrderResult {
   const n = orderedItems.length;
   let scoreSum = 0;
   let transCount = 0;
@@ -381,32 +427,37 @@ export function auditMixOrder(
     totalSec,
     bpmMin: bpmMin === Infinity ? 0 : bpmMin,
     bpmMax,
+    solverUsed,
   };
 }
 
 /**
- * Solves optimal DJ mixing sequence across `items` using multi-start Nearest Neighbor
- * guided by PlaylistCreatorSettings + 2-opt segment reversal refinement.
+ * Solves optimal DJ mixing sequence across `items`:
+ * - Exact Held-Karp Bitmask Dynamic Programming for <= 15 tracks (globally optimal!)
+ * - Multi-start Nearest Neighbor + Or-Opt (asymmetric block relocation) + 2-Opt for 16+ tracks
+ * Supports optional pinned Opener and pinned Closer tracks.
  */
 export function buildOptimalMixOrder(
   items: AnalyzedTrackMixItem[],
-  mixOpts: Partial<PlaylistCreatorSettings> | MixCurveStyle = 'warm_peak_cool',
-  pinnedOpenerId?: number | null
-): {
-  entries: OrderedMixEntry[];
-  avgTransitionScore: number;
-  totalSec: number;
-  bpmMin: number;
-  bpmMax: number;
-} {
-  const opts: PlaylistCreatorSettings =
+  mixOpts: (Partial<PlaylistCreatorSettings> & { avoidBackToBackArtist?: boolean }) | MixCurveStyle = 'warm_peak_cool',
+  pinnedOpenerId?: number | null,
+  pinnedCloserId?: number | null
+): MixOrderResult {
+  const opts: PlaylistCreatorSettings & { avoidBackToBackArtist?: boolean } =
     typeof mixOpts === 'string'
       ? { ...DEFAULT_PLAYLIST_CREATOR_SETTINGS, curve: mixOpts }
       : { ...DEFAULT_PLAYLIST_CREATOR_SETTINGS, ...mixOpts };
 
-  if (items.length <= 1) {
-    return auditMixOrder([...items], opts);
+  const n = items.length;
+  if (n <= 1) {
+    return auditMixOrder([...items], opts, 'exact_dp');
   }
+
+  const openerIdx =
+    pinnedOpenerId != null ? items.findIndex((it) => it.track.id === pinnedOpenerId) : -1;
+  const rawCloserIdx =
+    pinnedCloserId != null ? items.findIndex((it) => it.track.id === pinnedCloserId) : -1;
+  const closerIdx = rawCloserIdx >= 0 && rawCloserIdx !== openerIdx ? rawCloserIdx : -1;
 
   const minE = Math.min(...items.map((x) => x.energyRating));
   const maxE = Math.max(...items.map((x) => x.energyRating));
@@ -423,35 +474,183 @@ export function buildOptimalMixOrder(
     return 0;
   };
 
-  const evaluateTourCost = (order: AnalyzedTrackMixItem[]): number => {
-    let cost = pinnedOpenerId ? 0 : openerPenalty(order[0]);
-    const denom = Math.max(1, order.length - 1);
-    for (let i = 0; i < order.length - 1; i++) {
-      cost += scoreMixTransition(order[i], order[i + 1], (i + 1) / denom, opts).cost;
+  // Precompute position-independent base transition cost + position-dependent energy arc penalty
+  const basePairCost = new Float64Array(n * n);
+  const baseOptsNoArc = { ...opts, curve: 'harmonic_flow' as MixCurveStyle };
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j < n; j++) {
+      if (i === j) continue;
+      basePairCost[i * n + j] = scoreMixTransition(items[i], items[j], 0.5, baseOptsNoArc).cost;
+    }
+  }
+
+  const arcPenaltyAtPos = new Float64Array(n * n);
+  if (opts.curve !== 'harmonic_flow') {
+    const denom = Math.max(1, n - 1);
+    for (let pos = 1; pos < n; pos++) {
+      const desiredNorm = targetCurveEnergy(pos / denom, opts.curve);
+      for (let j = 0; j < n; j++) {
+        const toNorm = (items[j].energyRating - 1) / 9;
+        arcPenaltyAtPos[pos * n + j] = Math.abs(toNorm - desiredNorm) * 16;
+      }
+    }
+  }
+
+  // 1. Exact Held-Karp Bitmask DP for n <= 15 (guaranteed global optimum!)
+  if (n <= 15) {
+    const fullMask = (1 << n) - 1;
+    const states = (1 << n) * n;
+    const dp = new Float64Array(states);
+    dp.fill(Infinity);
+    const parent = new Int8Array(states);
+    parent.fill(-1);
+
+    // Popcount helper via lookup table
+    const popcount = new Uint8Array(1 << n);
+    for (let m = 1; m <= fullMask; m++) {
+      popcount[m] = popcount[m >> 1] + (m & 1);
+    }
+
+    // Seed position 0 (opener)
+    for (let i = 0; i < n; i++) {
+      if (openerIdx >= 0 && i !== openerIdx) continue;
+      if (closerIdx >= 0 && i === closerIdx) continue;
+      const mask = 1 << i;
+      dp[mask * n + i] = openerIdx >= 0 ? 0 : openerPenalty(items[i]);
+    }
+
+    // Group masks by popcount so transitions only visit reachable states in order
+    const masksByLen: number[][] = Array.from({ length: n + 1 }, () => []);
+    for (let m = 1; m <= fullMask; m++) {
+      if (openerIdx >= 0 && !(m & (1 << openerIdx))) continue;
+      const len = popcount[m];
+      if (closerIdx >= 0 && len < n && (m & (1 << closerIdx))) continue;
+      masksByLen[len].push(m);
+    }
+
+    for (let len = 1; len < n; len++) {
+      const nextPos = len; // 0-indexed position being filled
+      const mustEndWithCloser = closerIdx >= 0 && nextPos === n - 1;
+      const layer = masksByLen[len];
+      for (let li = 0; li < layer.length; li++) {
+        const mask = layer[li];
+        const maskOff = mask * n;
+        for (let u = 0; u < n; u++) {
+          const curCost = dp[maskOff + u];
+          if (!Number.isFinite(curCost)) continue;
+          const pairOff = u * n;
+          if (mustEndWithCloser) {
+            const v = closerIdx;
+            if (mask & (1 << v)) continue;
+            const nextMask = mask | (1 << v);
+            const cand = curCost + basePairCost[pairOff + v] + arcPenaltyAtPos[nextPos * n + v];
+            const dst = nextMask * n + v;
+            if (cand < dp[dst]) {
+              dp[dst] = cand;
+              parent[dst] = u;
+            }
+          } else {
+            for (let v = 0; v < n; v++) {
+              if (mask & (1 << v)) continue;
+              if (closerIdx >= 0 && v === closerIdx) continue;
+              const nextMask = mask | (1 << v);
+              const cand = curCost + basePairCost[pairOff + v] + arcPenaltyAtPos[nextPos * n + v];
+              const dst = nextMask * n + v;
+              if (cand < dp[dst]) {
+                dp[dst] = cand;
+                parent[dst] = u;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    let bestLast = -1;
+    let bestTotal = Infinity;
+    const fullOff = fullMask * n;
+    for (let u = 0; u < n; u++) {
+      if (closerIdx >= 0 && u !== closerIdx) continue;
+      const c = dp[fullOff + u];
+      if (c < bestTotal) {
+        bestTotal = c;
+        bestLast = u;
+      }
+    }
+
+    if (bestLast >= 0) {
+      const orderIdx: number[] = new Array(n);
+      let curMask = fullMask;
+      let curNode = bestLast;
+      for (let pos = n - 1; pos >= 0; pos--) {
+        orderIdx[pos] = curNode;
+        const prev = parent[curMask * n + curNode];
+        curMask ^= 1 << curNode;
+        curNode = prev;
+      }
+      const bestOrder = orderIdx.map((idx) => items[idx]);
+      return auditMixOrder(bestOrder, opts, 'exact_dp');
+    }
+  }
+
+  // 2. Scalable Multi-Start Nearest Neighbor + Or-Opt + 2-Opt for 16+ tracks
+  const evaluateOrderIdxCost = (ord: number[]): number => {
+    let cost = openerIdx >= 0 ? 0 : openerPenalty(items[ord[0]]);
+    for (let i = 0; i < n - 1; i++) {
+      const u = ord[i];
+      const v = ord[i + 1];
+      cost += basePairCost[u * n + v] + arcPenaltyAtPos[(i + 1) * n + v];
     }
     return cost;
   };
 
-  const refineTwoOpt = (initial: AnalyzedTrackMixItem[]): AnalyzedTrackMixItem[] => {
+  const refineOrOptAndTwoOpt = (initial: number[]): number[] => {
     const best = [...initial];
-    let bestCost = evaluateTourCost(best);
-    const n = best.length;
+    let bestCost = evaluateOrderIdxCost(best);
     if (n < 4) return best;
+
+    const minMovable = openerIdx >= 0 ? 1 : 0;
+    const maxMovable = closerIdx >= 0 ? n - 2 : n - 1;
 
     let improved = true;
     let passes = 0;
-    while (improved && passes < 8) {
+    while (improved && passes < 10) {
       improved = false;
       passes++;
-      const startAt = pinnedOpenerId ? 1 : 0;
-      for (let i = startAt; i < n - 2; i++) {
-        for (let k = i + 1; k < n - 1; k++) {
+
+      // Or-Opt: relocate 1-, 2-, and 3-track blocks WITHOUT reversing (preserves asymmetric +2 boosts & ramps)
+      for (const segLen of [1, 2, 3]) {
+        for (let i = minMovable; i + segLen - 1 <= maxMovable; i++) {
+          const seg = best.slice(i, i + segLen);
+          const rest = [...best.slice(0, i), ...best.slice(i + segLen)];
+          const maxInsert = closerIdx >= 0 ? rest.length - 1 : rest.length;
+          for (let ins = minMovable; ins <= maxInsert; ins++) {
+            if (ins === i) continue;
+            const candidate = [...rest.slice(0, ins), ...seg, ...rest.slice(ins)];
+            const candCost = evaluateOrderIdxCost(candidate);
+            if (candCost + 1e-4 < bestCost) {
+              bestCost = candCost;
+              for (let m = 0; m < n; m++) best[m] = candidate[m];
+              improved = true;
+              break;
+            }
+          }
+          if (improved) break;
+        }
+        if (improved) break;
+      }
+
+      if (improved) continue;
+
+      // 2-Opt fallback for symmetric edge uncrossing
+      for (let i = minMovable; i < maxMovable; i++) {
+        for (let k = i + 1; k <= maxMovable; k++) {
           const candidate = [
             ...best.slice(0, i),
             ...best.slice(i, k + 1).reverse(),
             ...best.slice(k + 1),
           ];
-          const candCost = evaluateTourCost(candidate);
+          const candCost = evaluateOrderIdxCost(candidate);
           if (candCost + 1e-4 < bestCost) {
             bestCost = candCost;
             for (let m = 0; m < n; m++) best[m] = candidate[m];
@@ -463,43 +662,133 @@ export function buildOptimalMixOrder(
     return best;
   };
 
-  const candidateStarts =
-    pinnedOpenerId && items.some((it) => it.track.id === pinnedOpenerId)
-      ? [items.find((it) => it.track.id === pinnedOpenerId)!]
-      : items.slice(0, Math.min(items.length, 32));
+  const candidateStarts: number[] =
+    openerIdx >= 0
+      ? [openerIdx]
+      : Array.from({ length: n }, (_, i) => i)
+          .filter((i) => i !== closerIdx)
+          .slice(0, Math.min(n, 28));
 
-  let globalBest: AnalyzedTrackMixItem[] = [...items];
+  let globalBestIdx: number[] = Array.from({ length: n }, (_, i) => i);
   let globalBestCost = Infinity;
 
-  for (const startItem of candidateStarts) {
-    const remaining = items.filter((it) => it.track.id !== startItem.track.id);
-    const chain: AnalyzedTrackMixItem[] = [startItem];
+  for (const startIdx of candidateStarts) {
+    const remaining: number[] = [];
+    for (let i = 0; i < n; i++) {
+      if (i !== startIdx && i !== closerIdx) remaining.push(i);
+    }
+    const chain: number[] = [startIdx];
 
     while (remaining.length > 0) {
       const prev = chain[chain.length - 1];
-      const stepRatio = chain.length / Math.max(1, items.length - 1);
-      let bestIdx = 0;
+      const nextPos = chain.length;
+      let bestPos = 0;
       let bestStepCost = Infinity;
 
       for (let j = 0; j < remaining.length; j++) {
-        const c = scoreMixTransition(prev, remaining[j], stepRatio, opts).cost;
+        const candIdx = remaining[j];
+        const c = basePairCost[prev * n + candIdx] + arcPenaltyAtPos[nextPos * n + candIdx];
         if (c < bestStepCost) {
           bestStepCost = c;
-          bestIdx = j;
+          bestPos = j;
         }
       }
-      chain.push(remaining.splice(bestIdx, 1)[0]);
+      chain.push(remaining.splice(bestPos, 1)[0]);
     }
 
-    const refined = refineTwoOpt(chain);
-    const cost = evaluateTourCost(refined);
+    if (closerIdx >= 0) {
+      chain.push(closerIdx);
+    }
+
+    const refined = refineOrOptAndTwoOpt(chain);
+    const cost = evaluateOrderIdxCost(refined);
     if (cost < globalBestCost) {
       globalBestCost = cost;
-      globalBest = refined;
+      globalBestIdx = refined;
     }
   }
 
-  return auditMixOrder(globalBest, opts);
+  return auditMixOrder(
+    globalBestIdx.map((idx) => items[idx]),
+    opts,
+    'or_opt_2opt'
+  );
+}
+
+/**
+ * Scans the full loaded Engine DJ library for single "Bridge Tracks" that smoothly connect
+ * two clashing tracks `from` -> `bridge` -> `to` harmonically and tempo-wise.
+ */
+export function findBridgeTrackCandidates(
+  from: AnalyzedTrackMixItem,
+  to: AnalyzedTrackMixItem,
+  allLibraryTracks: TrackRow[],
+  excludedTrackIds: Set<number>,
+  mixOpts: Partial<PlaylistCreatorSettings> | MixCurveStyle = 'warm_peak_cool',
+  limit = 6
+): BridgeTrackSuggestion[] {
+  const directAudit = scoreMixTransition(from, to, 0.5, mixOpts);
+  const directScore = directAudit.score;
+  const results: BridgeTrackSuggestion[] = [];
+
+  for (const tr of allLibraryTracks) {
+    if (excludedTrackIds.has(tr.id)) continue;
+    const bpm = Number(tr.bpmAnalyzed || 0);
+    if (!(bpm > 40 && bpm < 250)) continue;
+
+    const durSec = tr.length > 1e5 ? tr.length / 1e7 : tr.length || 240;
+    const estEnergy = clamp(Math.round((bpm - 95) / 5), 3, 9);
+    const candItem: AnalyzedTrackMixItem = {
+      track: tr,
+      bpm,
+      camelotKey: keyName(tr.key),
+      energyRating: estEnergy,
+      grooveStyle: 'Library Bridge',
+      phraseBars: 8,
+      mixInSec: 0,
+      mixOutSec: durSec * 0.8,
+      durationSec: durSec,
+      cueCount: 0,
+      cuesWillWrite: 0,
+      audioAnalyzed: false,
+      hasFluidGrid: false,
+      mixTip: '',
+    };
+
+    const aToBridge = scoreMixTransition(from, candItem, 0.5, mixOpts);
+    if (aToBridge.score < 58) continue;
+    const bridgeToB = scoreMixTransition(candItem, to, 0.5, mixOpts);
+    if (bridgeToB.score < 58) continue;
+
+    const minLeg = Math.min(aToBridge.score, bridgeToB.score);
+    const combinedScore = Math.round((aToBridge.score + bridgeToB.score) * 0.5);
+    const improvementPts = combinedScore - directScore;
+    if (minLeg < Math.min(62, directScore)) continue;
+
+    const keyPath = `${from.camelotKey || '-'} → ${candItem.camelotKey || '-'} → ${to.camelotKey || '-'}`;
+    results.push({
+      track: tr,
+      bpm,
+      camelotKey: candItem.camelotKey,
+      energyRating: estEnergy,
+      scoreFromA: aToBridge.score,
+      scoreToB: bridgeToB.score,
+      combinedScore,
+      directScore,
+      improvementPts,
+      keyPath,
+      summary: `${aToBridge.keyRelation} (${aToBridge.score}) → ${bridgeToB.keyRelation} (${bridgeToB.score})`,
+    });
+  }
+
+  results.sort((a, b) => {
+    const minA = Math.min(a.scoreFromA, a.scoreToB);
+    const minB = Math.min(b.scoreFromA, b.scoreToB);
+    if (b.combinedScore !== a.combinedScore) return b.combinedScore - a.combinedScore;
+    return minB - minA;
+  });
+
+  return results.slice(0, limit);
 }
 
 /**

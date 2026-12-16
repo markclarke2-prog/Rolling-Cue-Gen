@@ -70,6 +70,7 @@ jobs:
           $tags = (gh release list --limit 100 --json tagName | ConvertFrom-Json) | ForEach-Object { $_.tagName }
           if ($tags -contains $tag) {
             gh release upload $tag "$exePath" "$zipPath" --clobber
+            gh release edit $tag --notes "$notes"
           } else {
             gh release create $tag "$exePath" "$zipPath" --title "Rollin Cue Generator $tag" --notes "$notes"
           }
@@ -97,8 +98,10 @@ jobs:
           }
           $relPage = if ($relJson.url) { $relJson.url } else { "https://github.com/$repo/releases/tag/$tag" }
 
+          $buildTime = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
           $manifest = [ordered]@{
             version = $ver
+            buildTime = $buildTime
             url = $dlUrl
             sha256 = $hash
             size = $size

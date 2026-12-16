@@ -12,6 +12,7 @@ export default defineConfig(() => {
   const rootPkgPath = path.resolve(__dirname, 'package.json');
   const rootPkg = JSON.parse(fs.readFileSync(rootPkgPath, 'utf8'));
   const appVersion = String(rootPkg.version || '3.0.0');
+  const buildTimeIso = new Date().toISOString();
 
   const syncInstallerVersion = () => {
     const instPkgPath = path.resolve(__dirname, 'windows-installer/package.json');
@@ -28,6 +29,7 @@ export default defineConfig(() => {
   return {
     define: {
       __APP_VERSION__: JSON.stringify(appVersion),
+      __APP_BUILD_TIME__: JSON.stringify(buildTimeIso),
     },
     plugins: [
       react(),
@@ -175,19 +177,13 @@ export default defineConfig(() => {
             // Only update update.json to point at the .zip if a Windows .exe installer isn't already present here
             const hasExe = fs.existsSync(path.join(targetDir, exeName));
             const manifestPath = path.join(targetDir, 'update.json');
-            let existingNotes = `Rollin Cue Generator v${appVersion} — New Mix Blueprint workspace with one-click Load Mix into Dual Decks preview, automated A→B Transition Preview, Auto-Load Next with Tempo Master handoff, clickable Set Energy Arc, Auto-Fix Clash, maximized startup keeping the top bar, and end-to-end audio & workspace stability fixes.`;
+            const defaultNotes = `Rollin Cue Generator v${appVersion} — Mix Blueprint Pro upgrades (Exact Optimal DP + Or-Opt/2-Opt set solver, Opener & Closer pinning, Artist Separation, joint Mix-Out/Mix-In optimizer with vocal/bass clash heatmap & Joint Auto-Fix, ±1 semitone Key-Shift rescue, 4-bar quick cuts, Smart Outro Loops written to Engine DJ saved loops, Library Bridge-Track Finder, automated 3-band EQ / Bass-Swap / Filter Dual Deck preview, and '(Mix Blueprint)' default save names), plus fixed online updates and maximized startup keeping the top bar.`;
+            let existingNotes = defaultNotes;
             let existingReleasePage =
               'https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases';
             if (fs.existsSync(manifestPath)) {
               try {
                 const prev = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-                if (
-                  prev?.notes &&
-                  prev?.version === appVersion &&
-                  String(prev.notes).includes(`v${appVersion}`)
-                ) {
-                  existingNotes = String(prev.notes);
-                }
                 if (
                   prev?.releasePage &&
                   !String(prev.releasePage).includes('Rollout-Cue-Generator-')
@@ -202,6 +198,7 @@ export default defineConfig(() => {
             if (!hasExe) {
               const manifest: Record<string, unknown> = {
                 version: appVersion,
+                buildTime: buildTimeIso,
                 url: zipName,
                 sha256,
                 size: zipBuf.length,
