@@ -800,16 +800,276 @@ export class EngineLibrary {
     return map;
   }
 
-  private databaseUuid(): string {
+  private databaseUuid(sampleTrackIds?: number[]): string {
     try {
       const cols = this.tableColumns('Information');
       const uuidCol = cols.get('uuid');
-      if (!uuidCol) return '';
-      const row = this.queryOne(`SELECT ${uuidCol} AS uuid FROM Information LIMIT 1`);
-      return row?.uuid ? String(row.uuid) : '';
+      if (uuidCol) {
+        const row = this.queryOne(`SELECT ${uuidCol} AS uuid FROM Information LIMIT 1`);
+        if (row?.uuid && String(row.uuid).trim()) return String(row.uuid).trim();
+      }
     } catch {
-      return '';
+      // ignore
     }
+    try {
+      const peCols = this.tableColumns('PlaylistEntity');
+      const peUuidCol = peCols.get('databaseuuid');
+      if (peUuidCol) {
+        const row = this.queryOne(
+          `SELECT ${peUuidCol} AS uuid FROM PlaylistEntity WHERE ${peUuidCol} IS NOT NULL AND ${peUuidCol} != '' LIMIT 1`
+        );
+        if (row?.uuid && String(row.uuid).trim()) return String(row.uuid).trim();
+      }
+    } catch {
+      // ignore
+    }
+    if (sampleTrackIds && sampleTrackIds.length > 0) {
+      try {
+        const tCols = this.tableColumns('Track');
+        const origCol = tCols.get('origindatabaseuuid');
+        if (origCol) {
+          const row = this.queryOne(
+            `SELECT ${origCol} AS uuid FROM Track WHERE id=? AND ${origCol} IS NOT NULL AND ${origCol} != '' LIMIT 1`,
+            [Math.trunc(sampleTrackIds[0])]
+          );
+          if (row?.uuid && String(row.uuid).trim()) return String(row.uuid).trim();
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return '';
+  }
+
+  private playlistTableMeta(): {
+    cols: Map<string, string>;
+    meta: Map<string, { type: string; notnull: boolean; dflt: unknown }>;
+  } {
+    const colInfo = this.queryAll(`PRAGMA table_info(Playlist)`);
+    const cols = new Map<string, string>();
+    const meta = new Map<string, { type: string; notnull: boolean; dflt: unknown }>();
+    for (const c of colInfo) {
+      const name = String(c.name || '');
+      if (!name) continue;
+      cols.set(name.toLowerCase(), name);
+      meta.set(name.toLowerCase(), {
+        type: String(c.type || '').toUpperCase(),
+        notnull: Number(c.notnull ?? 0) === 1,
+        dflt: c.dflt_value,
+      });
+    }
+    return { cols, meta };
+  }
+
+  private playlistEditTimeValue(
+    meta: Map<string, { type: string; notnull: boolean; dflt: unknown }>
+  ): string | number {
+    const editMeta = meta.get('lastedittime');
+    const isText =
+      !editMeta ||
+      editMeta.type.includes('TEXT') ||
+      editMeta.type.includes('CHAR') ||
+      editMeta.type.includes('DATE') ||
+      editMeta.type === '';
+    if (isText) {
+      return new Date().toISOString().replace('T', ' ').slice(0, 19);
+    }
+    return Math.floor(Date.now() / 1000);
+  }
+
+  private touchPlaylistMeta(listId: number): void {
+    const { cols, meta } = this.playlistTableMeta();
+    const sets: string[] = [];
+    const params: (string | number)[] = [];
+    if (cols.has('ispersisted')) {
+      sets.push(`${cols.get('ispersisted')}=1`);
+    }
+    if (cols.has('isexplicitlyexported')) {
+      sets.push(`${cols.get('isexplicitlyexported')}=1`);
+    }
+    if (cols.has('lastedittime')) {
+      sets.push(`${cols.get('lastedittime')}=?`);
+      params.push(this.playlistEditTimeValue(meta));
+    }
+    if (sets.length === 0) return;
+    params.push(listId);
+    this.db.run(`UPDATE Playlist SET ${sets.join(', ')} WHERE id=?`, params);
+  }
+
+  private resolveRootParentListId(
+    meta: Map<string, { type: string; notnull: boolean; dflt: unknown }>
+  ): number | null {
+    const parentMeta = meta.get('parentlistid');
+    let zeroCount = 0;
+    try {
+      const zeroRow = this.queryOne(`SELECT COUNT(*) AS cnt FROM Playlist WHERE parentListId=0`);
+      zeroCount = Number(zeroRow?.cnt ?? 0);
+    } catch {
+      zeroCount = 0;
+    }
+    const usesZero =
+      Boolean(parentMeta?.notnull) ||
+      String(parentMeta?.dflt ?? '') === '0' ||
+      zeroCount > 0;
+    return usesZero ? 0 : null;
+  }
+
+  private insertPlaylistRowInTx(
+    title: string,
+    parentListId: number | null
+  ): { id: number; title: string } {
+    const baseTitle = (title || 'Untitled Playlist').trim() || 'Untitled Playlist';
+    const { cols: pCols, meta: pMeta } = this.playlistTableMeta();
+    const targetParentVal: number | null =
+      parentListId !== null ? Math.trunc(parentListId) : this.resolveRootParentListId(pMeta);
+
+    const siblings = this.queryAll(
+      targetParentVal === null
+        ? `SELECT id, title, nextListId FROM Playlist WHERE parentListId IS NULL ORDER BY id`
+        : `SELECT id, title, nextListId FROM Playlist WHERE parentListId=? ORDER BY id`,
+      targetParentVal === null ? [] : [targetParentVal]
+    );
+
+    // Prevent UNIQUE(title, parentListId) failure by disambiguating duplicate sibling titles
+    const existingLowerTitles = new Set(
+      siblings.map((s) => String(s.title ?? '').trim().toLowerCase())
+    );
+    let finalTitle = baseTitle;
+    if (existingLowerTitles.has(finalTitle.toLowerCase())) {
+      let suffix = 2;
+      while (existingLowerTitles.has(`${baseTitle} (${suffix})`.toLowerCase())) {
+        suffix += 1;
+      }
+      finalTitle = `${baseTitle} (${suffix})`;
+    }
+
+    // Detect tail sentinel (0 in Engine DJ 2.x-5.x; -1 in rare legacy DBs)
+    const hasZeroTail = siblings.some((s) => Number(s.nextListId ?? 0) === 0);
+    const hasNegOneTail = siblings.some((s) => Number(s.nextListId ?? 0) === -1);
+    const tailSentinel = !hasZeroTail && hasNegOneTail ? -1 : 0;
+    const tailSiblings = siblings.filter((s) => Number(s.nextListId ?? 0) === tailSentinel);
+
+    const maxIdRow = this.queryOne(`SELECT COALESCE(MAX(id), 0) AS mx FROM Playlist`);
+    const maxNextRow = this.queryOne(`SELECT COALESCE(MAX(nextListId), 0) AS mx FROM Playlist`);
+    let tempNext =
+      Math.max(1000000, Number(maxIdRow?.mx ?? 0), Number(maxNextRow?.mx ?? 0)) + 1000;
+
+    // Move existing tail sibling(s) off tailSentinel BEFORE inserting so
+    // CONSTRAINT C_NEXT_LIST_ID_UNIQUE_FOR_PARENT UNIQUE(parentListId, nextListId) never fires!
+    for (const ts of tailSiblings) {
+      tempNext += 1;
+      this.db.run(`UPDATE Playlist SET nextListId=? WHERE id=?`, [tempNext, Number(ts.id)]);
+    }
+
+    const cols: string[] = ['title', 'parentListId', 'nextListId'];
+    const vals: (string | number | null)[] = [finalTitle, targetParentVal, tailSentinel];
+    if (pCols.has('ispersisted')) {
+      cols.push(pCols.get('ispersisted')!);
+      vals.push(1);
+    }
+    if (pCols.has('isexplicitlyexported')) {
+      cols.push(pCols.get('isexplicitlyexported')!);
+      vals.push(1);
+    }
+    if (pCols.has('lastedittime')) {
+      cols.push(pCols.get('lastedittime')!);
+      vals.push(this.playlistEditTimeValue(pMeta));
+    }
+
+    this.db.run(
+      `INSERT INTO Playlist (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`,
+      vals
+    );
+    const idRow = this.queryOne(`SELECT last_insert_rowid() AS id`);
+    const newId = Number(idRow?.id ?? 0);
+    if (!(newId > 0)) {
+      throw new Error('SQLite did not return a valid id when creating Engine DJ playlist.');
+    }
+
+    if (tailSiblings.length > 0) {
+      // Link the primary tail sibling cleanly to the newly created playlist
+      const primaryTail = tailSiblings[tailSiblings.length - 1];
+      this.db.run(`UPDATE Playlist SET nextListId=? WHERE id=?`, [newId, Number(primaryTail.id)]);
+      // If corrupted DB somehow had extra 0-tail rows, chain them in sequence before primaryTail
+      for (let i = 0; i < tailSiblings.length - 1; i++) {
+        this.db.run(`UPDATE Playlist SET nextListId=? WHERE id=?`, [
+          Number(tailSiblings[i + 1].id),
+          Number(tailSiblings[i].id),
+        ]);
+      }
+    }
+
+    return { id: newId, title: finalTitle };
+  }
+
+  private insertPlaylistEntitiesInTx(
+    listId: number,
+    trackIds: number[],
+    appendAfterEntityId = 0
+  ): number {
+    if (!trackIds.length) return 0;
+    const peCols = this.tableColumns('PlaylistEntity');
+    const uuid = this.databaseUuid(trackIds);
+
+    // Detect tail sentinel used by PlaylistEntity in this DB (standard Engine DJ = 0)
+    const existingEntities = this.queryAll(
+      `SELECT id, nextEntityId FROM PlaylistEntity WHERE listId=?`,
+      [listId]
+    );
+    const hasZeroTail = existingEntities.some((r) => Number(r.nextEntityId ?? 0) === 0);
+    const hasNegOneTail = existingEntities.some((r) => Number(r.nextEntityId ?? 0) === -1);
+    const tailSentinel = !hasZeroTail && hasNegOneTail ? -1 : 0;
+
+    if (appendAfterEntityId > 0) {
+      const maxIdRow = this.queryOne(`SELECT COALESCE(MAX(id), 0) AS mx FROM PlaylistEntity`);
+      const maxNextRow = this.queryOne(
+        `SELECT COALESCE(MAX(nextEntityId), 0) AS mx FROM PlaylistEntity`
+      );
+      const tempNext =
+        Math.max(1000000, Number(maxIdRow?.mx ?? 0), Number(maxNextRow?.mx ?? 0)) + 1000;
+      this.db.run(`UPDATE PlaylistEntity SET nextEntityId=? WHERE id=?`, [
+        tempNext,
+        appendAfterEntityId,
+      ]);
+    }
+
+    // Insert in REVERSE order (last track -> first track) so every (listId, nextEntityId)
+    // is unique at every step and every nextEntityId already points to an existing row!
+    let nextPtr = tailSentinel;
+    let firstInsertedId = 0;
+    for (let i = trackIds.length - 1; i >= 0; i--) {
+      const tid = trackIds[i];
+      const cols: string[] = ['listId', 'trackId', 'nextEntityId'];
+      const vals: (string | number)[] = [listId, tid, nextPtr];
+      if (peCols.has('databaseuuid')) {
+        cols.push(peCols.get('databaseuuid')!);
+        vals.push(uuid);
+      }
+      if (peCols.has('membershipreference')) {
+        cols.push(peCols.get('membershipreference')!);
+        vals.push(0);
+      }
+      this.db.run(
+        `INSERT INTO PlaylistEntity (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`,
+        vals
+      );
+      const inserted = this.queryOne(`SELECT last_insert_rowid() AS id`);
+      const newEid = Number(inserted?.id ?? 0);
+      if (!(newEid > 0)) {
+        throw new Error(`SQLite failed to insert PlaylistEntity row for track ${tid}.`);
+      }
+      nextPtr = newEid;
+      firstInsertedId = newEid;
+    }
+
+    if (appendAfterEntityId > 0 && firstInsertedId > 0) {
+      this.db.run(`UPDATE PlaylistEntity SET nextEntityId=? WHERE id=?`, [
+        firstInsertedId,
+        appendAfterEntityId,
+      ]);
+    }
+
+    return trackIds.length;
   }
 
   tracks(): TrackRow[] {
@@ -2129,93 +2389,51 @@ export class EngineLibrary {
   createPlaylist(
     title: string,
     parentListId: number | null = null
-  ): { id: number; backup: string } {
-    const cleanTitle = (title || 'Untitled Playlist').trim() || 'Untitled Playlist';
-    const colInfo = this.queryAll(`PRAGMA table_info(Playlist)`);
-    const pCols = new Map<string, string>();
-    const pMeta = new Map<string, { type: string; notnull: boolean; dflt: unknown }>();
-    for (const c of colInfo) {
-      const name = String(c.name || '');
-      pCols.set(name.toLowerCase(), name);
-      pMeta.set(name.toLowerCase(), {
-        type: String(c.type || '').toUpperCase(),
-        notnull: Number(c.notnull ?? 0) === 1,
-        dflt: c.dflt_value,
-      });
-    }
-
+  ): { id: number; title: string; backup: string } {
     const bak = this.backup();
-    const nowSec = Math.floor(Date.now() / 1000);
-    const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 19);
-
-    // Real Engine DJ m.db uses parentListId = 0 NOT NULL for top-level playlists; minimal schemas allow NULL
-    let rootParentVal: number | null = null;
-    if (parentListId === null) {
-      const parentMeta = pMeta.get('parentlistid');
-      const zeroRow = this.queryOne(
-        `SELECT COUNT(*) AS cnt FROM Playlist WHERE parentListId=0`
-      );
-      const usesZero =
-        Boolean(parentMeta?.notnull) ||
-        String(parentMeta?.dflt ?? '') === '0' ||
-        Number(zeroRow?.cnt ?? 0) > 0;
-      rootParentVal = usesZero ? 0 : null;
-    }
-
     this.db.run('BEGIN');
     try {
-      const siblings = this.queryAll(
-        parentListId === null
-          ? `SELECT id, nextListId FROM Playlist WHERE parentListId IS NULL OR parentListId=0 ORDER BY id`
-          : `SELECT id, nextListId FROM Playlist WHERE parentListId=? ORDER BY id`,
-        parentListId === null ? [] : [parentListId]
-      );
-      const tailSibling =
-        siblings.find((s) => Number(s.nextListId ?? 0) === 0) ||
-        siblings[siblings.length - 1] ||
-        null;
-
-      const cols: string[] = ['title', 'parentListId', 'nextListId'];
-      const vals: (string | number | null)[] = [
-        cleanTitle,
-        parentListId !== null ? parentListId : rootParentVal,
-        0,
-      ];
-      if (pCols.has('ispersisted')) {
-        cols.push(pCols.get('ispersisted')!);
-        vals.push(1);
-      }
-      if (pCols.has('isexplicitlyexported')) {
-        cols.push(pCols.get('isexplicitlyexported')!);
-        vals.push(1);
-      }
-      if (pCols.has('lastedittime')) {
-        const editMeta = pMeta.get('lastedittime');
-        const isText =
-          editMeta?.type.includes('TEXT') ||
-          editMeta?.type.includes('CHAR') ||
-          editMeta?.type.includes('DATE');
-        cols.push(pCols.get('lastedittime')!);
-        vals.push(isText ? nowIso : nowSec);
-      }
-
-      this.db.run(
-        `INSERT INTO Playlist (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`,
-        vals
-      );
-      const idRow = this.queryOne(`SELECT last_insert_rowid() AS id`);
-      const newId = Number(idRow?.id ?? 0);
-
-      if (tailSibling && newId > 0) {
-        this.db.run(`UPDATE Playlist SET nextListId=? WHERE id=?`, [
-          newId,
-          Number(tailSibling.id),
-        ]);
-      }
-
+      const created = this.insertPlaylistRowInTx(title, parentListId);
       this.db.run('COMMIT');
       this.dirty = true;
-      return { id: newId, backup: bak };
+      return { id: created.id, title: created.title, backup: bak };
+    } catch (e) {
+      try {
+        this.db.run('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw e;
+    }
+  }
+
+  /**
+   * Atomically create a new Engine DJ playlist and populate its ordered tracks in a single transaction.
+   * Prevents orphaned empty playlists if track insertion fails and satisfies all Engine DJ UNIQUE constraints.
+   */
+  createPlaylistWithTracks(
+    title: string,
+    parentListId: number | null,
+    orderedTrackIds: number[]
+  ): { id: number; title: string; count: number; backup: string } {
+    const seen = new Set<number>();
+    const cleanIds: number[] = [];
+    for (const raw of orderedTrackIds) {
+      const tid = Math.trunc(raw);
+      if (tid > 0 && !seen.has(tid)) {
+        seen.add(tid);
+        cleanIds.push(tid);
+      }
+    }
+    const bak = this.backup();
+    this.db.run('BEGIN');
+    try {
+      const created = this.insertPlaylistRowInTx(title, parentListId);
+      const count = this.insertPlaylistEntitiesInTx(created.id, cleanIds, 0);
+      this.touchPlaylistMeta(created.id);
+      this.db.run('COMMIT');
+      this.dirty = true;
+      return { id: created.id, title: created.title, count, backup: bak };
     } catch (e) {
       try {
         this.db.run('ROLLBACK');
@@ -2229,13 +2447,13 @@ export class EngineLibrary {
   renamePlaylist(listId: number, newTitle: string): { updated: boolean; backup: string } {
     const clean = (newTitle || '').trim();
     if (!clean) throw new Error('Playlist name cannot be empty.');
-    const pCols = this.tableColumns('Playlist');
+    const { cols: pCols, meta: pMeta } = this.playlistTableMeta();
     const bak = this.backup();
     const sets = ['title=?'];
     const params: (string | number)[] = [clean];
     if (pCols.has('lastedittime')) {
       sets.push(`${pCols.get('lastedittime')}=?`);
-      params.push(Math.floor(Date.now() / 1000));
+      params.push(this.playlistEditTimeValue(pMeta));
     }
     params.push(listId);
     this.db.run(`UPDATE Playlist SET ${sets.join(', ')} WHERE id=?`, params);
@@ -2285,7 +2503,13 @@ export class EngineLibrary {
 
     for (const rawId of trackIds) {
       const tid = Math.trunc(rawId);
+      if (!(tid > 0)) continue;
       if (skipExisting && existingSet.has(tid)) {
+        skipped++;
+        continue;
+      }
+      if (!skipExisting && existingSet.has(tid)) {
+        // Engine DJ PlaylistEntity has UNIQUE(listId, databaseUuid, trackId)
         skipped++;
         continue;
       }
@@ -2294,51 +2518,15 @@ export class EngineLibrary {
     }
     if (!toAdd.length) return { added: 0, skipped, backup: null };
 
-    const peCols = this.tableColumns('PlaylistEntity');
-    const uuid = this.databaseUuid();
     const bak = this.backup();
-
     this.db.run('BEGIN');
     try {
-      let prevEntityId = existing.length ? existing[existing.length - 1].id : 0;
-
-      for (const tid of toAdd) {
-        const cols: string[] = ['listId', 'trackId', 'nextEntityId'];
-        const vals: (string | number)[] = [listId, tid, 0];
-        if (peCols.has('databaseuuid')) {
-          cols.push(peCols.get('databaseuuid')!);
-          vals.push(uuid);
-        }
-        if (peCols.has('membershipreference')) {
-          cols.push(peCols.get('membershipreference')!);
-          vals.push(0);
-        }
-        this.db.run(
-          `INSERT INTO PlaylistEntity (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`,
-          vals
-        );
-        const inserted = this.queryOne(`SELECT last_insert_rowid() AS id`);
-        const newEid = Number(inserted?.id ?? 0);
-        if (prevEntityId > 0 && newEid > 0) {
-          this.db.run(`UPDATE PlaylistEntity SET nextEntityId=? WHERE id=?`, [
-            newEid,
-            prevEntityId,
-          ]);
-        }
-        prevEntityId = newEid;
-      }
-
-      const pCols = this.tableColumns('Playlist');
-      if (pCols.has('isexplicitlyexported')) {
-        this.db.run(
-          `UPDATE Playlist SET ${pCols.get('isexplicitlyexported')}=1 WHERE id=?`,
-          [listId]
-        );
-      }
-
+      const prevEntityId = existing.length ? existing[existing.length - 1].id : 0;
+      const added = this.insertPlaylistEntitiesInTx(listId, toAdd, prevEntityId);
+      this.touchPlaylistMeta(listId);
       this.db.run('COMMIT');
       this.dirty = true;
-      return { added: toAdd.length, skipped, backup: bak };
+      return { added, skipped, backup: bak };
     } catch (e) {
       try {
         this.db.run('ROLLBACK');
@@ -2556,51 +2744,25 @@ export class EngineLibrary {
     listId: number,
     orderedTrackIds: number[]
   ): { count: number; backup: string } {
-    const cleanIds = orderedTrackIds.map((t) => Math.trunc(t)).filter((t) => t > 0);
-    const peCols = this.tableColumns('PlaylistEntity');
-    const pCols = this.tableColumns('Playlist');
-    const uuid = this.databaseUuid();
+    const seen = new Set<number>();
+    const cleanIds: number[] = [];
+    for (const raw of orderedTrackIds) {
+      const tid = Math.trunc(raw);
+      if (tid > 0 && !seen.has(tid)) {
+        seen.add(tid);
+        cleanIds.push(tid);
+      }
+    }
     const bak = this.backup();
 
     this.db.run('BEGIN');
     try {
       this.db.run(`DELETE FROM PlaylistEntity WHERE listId=?`, [listId]);
-      let prevEntityId = 0;
-      for (const tid of cleanIds) {
-        const cols: string[] = ['listId', 'trackId', 'nextEntityId'];
-        const vals: (string | number)[] = [listId, tid, 0];
-        if (peCols.has('databaseuuid')) {
-          cols.push(peCols.get('databaseuuid')!);
-          vals.push(uuid);
-        }
-        if (peCols.has('membershipreference')) {
-          cols.push(peCols.get('membershipreference')!);
-          vals.push(0);
-        }
-        this.db.run(
-          `INSERT INTO PlaylistEntity (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`,
-          vals
-        );
-        const inserted = this.queryOne(`SELECT last_insert_rowid() AS id`);
-        const newEid = Number(inserted?.id ?? 0);
-        if (prevEntityId > 0 && newEid > 0) {
-          this.db.run(`UPDATE PlaylistEntity SET nextEntityId=? WHERE id=?`, [
-            newEid,
-            prevEntityId,
-          ]);
-        }
-        prevEntityId = newEid;
-      }
-
-      if (pCols.has('isexplicitlyexported')) {
-        this.db.run(
-          `UPDATE Playlist SET ${pCols.get('isexplicitlyexported')}=1 WHERE id=?`,
-          [listId]
-        );
-      }
+      const count = this.insertPlaylistEntitiesInTx(listId, cleanIds, 0);
+      this.touchPlaylistMeta(listId);
       this.db.run('COMMIT');
       this.dirty = true;
-      return { count: cleanIds.length, backup: bak };
+      return { count, backup: bak };
     } catch (e) {
       try {
         this.db.run('ROLLBACK');

@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowDown,
+  ArrowLeftRight,
   ArrowUp,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
@@ -12,24 +14,31 @@ import {
   Download,
   FileText,
   GitMerge,
+  GripVertical,
   Link2,
   ListMusic,
   Music2,
+  Pencil,
+  Pin,
   Play,
   Plus,
   RefreshCw,
   Repeat,
   RotateCcw,
   Save,
+  Search,
   Sliders,
   Sparkles,
   Tag,
+  Trash2,
+  Undo2,
   Users,
   Volume2,
   Wand2,
+  X,
 } from 'lucide-react';
 import { EngineLibrary, PlaylistRow, TrackRow } from '../core/engineLib';
-import { AudioSourceMap, fmtTime } from '../core/planRunner';
+import { AudioSourceMap, KEY_NAMES, camelotRelation, fmtTime, keyName } from '../core/planRunner';
 import { AppSettings } from '../core/settingsStore';
 import { exportM3u8 } from '../core/lexiconEngine';
 import {
@@ -90,12 +99,20 @@ export interface MixBlueprintWorkspaceProps {
     },
     loopUpdates?: Map<number, { loops: Uint8Array; activeOnLoadMask: number }>
   ) => Promise<void> | void;
+  onUpdateTrackMetadata?: (
+    trackId: number,
+    patch: Partial<TrackRow>
+  ) => Promise<{ savedToDb: boolean; message?: string }>;
+  onOpenTrackInCueEditor?: (track: TrackRow) => void;
   onSaveMixOrderPlaylist: (payload: {
     title: string;
     parentFolderId: number | null;
     overwritePlaylistId?: number | null;
     saveMode: 'create' | 'overwrite';
     orderedTrackIds: number[];
+    updates?: Map<number, Uint8Array>;
+    loopUpdates?: Map<number, { loops: Uint8Array; activeOnLoadMask: number }>;
+    writeCuesAndBeatgrids?: boolean;
   }) => Promise<void> | void;
   onStatus: (msg: string) => void;
   onAlert: (title: string, msg: string) => void;
@@ -634,6 +651,8 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
   onPlayTrack,
   onStageBlueprintDualDeck,
   onWriteMixCues,
+  onUpdateTrackMetadata,
+  onOpenTrackInCueEditor,
   onSaveMixOrderPlaylist,
   onStatus,
   onAlert,
@@ -704,6 +723,30 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
   const [bridgeCandidates, setBridgeCandidates] = useState<BridgeTrackSuggestion[]>([]);
   const [insertingBridgeId, setInsertingBridgeId] = useState<number | null>(null);
 
+  // Track editing, drag-reorder, undo history & smart library picker state
+  const [orderHistory, setOrderHistory] = useState<AnalyzedTrackMixItem[][]>([]);
+  const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
+  const [editingTrackId, setEditingTrackId] = useState<number | null>(null);
+  const [editDraft, setEditDraft] = useState<{
+    title: string;
+    artist: string;
+    bpm: string;
+    key: number | null;
+    energyRating: number;
+    saveToDb: boolean;
+  } | null>(null);
+  const [savingTrackEdit, setSavingTrackEdit] = useState<boolean>(false);
+  const [trackPickerMode, setTrackPickerMode] = useState<
+    | { kind: 'add'; insertAfterIdx: number | null }
+    | { kind: 'replace'; replaceIdx: number }
+    | null
+  >(null);
+  const [pickerSearch, setPickerSearch] = useState<string>('');
+  const [pickerPlaylistId, setPickerPlaylistId] = useState<number | 'all'>('all');
+  const [pickerSort, setPickerSort] = useState<'fit' | 'bpm' | 'title'>('fit');
+  const [pickerBusyId, setPickerBusyId] = useState<number | null>(null);
+
   // Auto-load next track during preview & collapsible Mix Rules tray
   const [autoLoadNext, setAutoLoadNext] = useState<boolean>(true);
   const [autoJumpAtMixOut, setAutoJumpAtMixOut] = useState<boolean>(false);
@@ -716,6 +759,8 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
   const [saveTitle, setSaveTitle] = useState<string>('');
   const [saveMode, setSaveMode] = useState<'create' | 'overwrite'>('create');
   const [padMode, setPadMode] = useState<MixCuePadMode>('free_slots');
+  const [includeCuesOnSave, setIncludeCuesOnSave] = useState<boolean>(true);
+  const [savingPlaylist, setSavingPlaylist] = useState<boolean>(false);
 
   // Analysis progress & cancellation
   const [analyzing, setAnalyzing] = useState<boolean>(false);
@@ -736,6 +781,10 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
       setAnalyzedItems([]);
       setOrderedEntries([]);
       setOverrides({});
+      setOrderHistory([]);
+      setEditingTrackId(null);
+      setEditDraft(null);
+      setTrackPickerMode(null);
       setActiveTransitionIdx(0);
       setPinnedOpenerId(null);
       setPinnedCloserId(null);
@@ -754,6 +803,10 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
       setAnalyzedItems([]);
       setOrderedEntries([]);
       setOverrides({});
+      setOrderHistory([]);
+      setEditingTrackId(null);
+      setEditDraft(null);
+      setTrackPickerMode(null);
       setActiveTransitionIdx(0);
       setPinnedOpenerId(null);
       setPinnedCloserId(null);
@@ -967,6 +1020,10 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
       setOrderedEntries(solved.entries);
       setSolverUsed(solved.solverUsed);
       setOverrides({});
+      setOrderHistory([]);
+      setEditingTrackId(null);
+      setEditDraft(null);
+      setTrackPickerMode(null);
       setBridgePanelForKey(null);
       setBridgeCandidates([]);
       setActiveTransitionIdx(0);
@@ -1004,8 +1061,57 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
     selectedPlaylist,
   ]);
 
+  const commitSequenceChange = useCallback(
+    (
+      nextItems: AnalyzedTrackMixItem[],
+      opts?: {
+        nextActiveIdx?: number;
+        syncAnalyzedPool?: boolean;
+        recordUndo?: boolean;
+      }
+    ) => {
+      if (opts?.recordUndo !== false && orderedEntries.length > 0) {
+        const snapshot = orderedEntries.map((e) => e.item);
+        setOrderHistory((prev) => [...prev.slice(-19), snapshot]);
+      }
+      if (opts?.syncAnalyzedPool) {
+        setAnalyzedItems(nextItems);
+      }
+      const reaudited = auditMixOrder(nextItems, mixOpts);
+      setOrderedEntries(reaudited.entries);
+      setSolverUsed('audit');
+      setBridgePanelForKey(null);
+      setBridgeCandidates([]);
+      const maxTrans = Math.max(0, nextItems.length - 2);
+      if (opts?.nextActiveIdx !== undefined) {
+        setActiveTransitionIdx(Math.max(0, Math.min(maxTrans, opts.nextActiveIdx)));
+      } else {
+        setActiveTransitionIdx((cur) => Math.max(0, Math.min(maxTrans, cur)));
+      }
+    },
+    [mixOpts, orderedEntries]
+  );
+
+  const handleUndoSequence = useCallback(() => {
+    if (orderHistory.length === 0) return;
+    const prevSnapshot = orderHistory[orderHistory.length - 1];
+    setOrderHistory((prev) => prev.slice(0, -1));
+    setAnalyzedItems(prevSnapshot);
+    const reaudited = auditMixOrder(prevSnapshot, mixOpts);
+    setOrderedEntries(reaudited.entries);
+    setSolverUsed('audit');
+    setEditingTrackId(null);
+    setEditDraft(null);
+    setBridgePanelForKey(null);
+    setActiveTransitionIdx((cur) => Math.max(0, Math.min(Math.max(0, prevSnapshot.length - 2), cur)));
+    onStatus(`Undid last Mix Blueprint edit (${prevSnapshot.length} tracks restored).`);
+  }, [mixOpts, onStatus, orderHistory]);
+
   const handleReoptimizeOrder = useCallback(() => {
     if (analyzedItems.length < 2) return;
+    if (orderedEntries.length > 0) {
+      setOrderHistory((prev) => [...prev.slice(-19), orderedEntries.map((e) => e.item)]);
+    }
     const solved = buildOptimalMixOrder(
       analyzedItems,
       mixOpts,
@@ -1022,7 +1128,7 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
     onStatus(
       `Re-ordered ${solved.entries.length} tracks${solverTag} · Flow ${Math.round(solved.avgTransitionScore)}/100.`
     );
-  }, [analyzedItems, mixOpts, onStatus, pinnedCloserId, pinnedOpenerId]);
+  }, [analyzedItems, mixOpts, onStatus, orderedEntries, pinnedCloserId, pinnedOpenerId]);
 
   const handleMoveTrack = useCallback(
     (index: number, delta: -1 | 1) => {
@@ -1031,17 +1137,377 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
       const nextItems = orderedEntries.map((e) => e.item);
       const [moved] = nextItems.splice(index, 1);
       nextItems.splice(target, 0, moved);
-      const reaudited = auditMixOrder(nextItems, mixOpts);
-      setOrderedEntries(reaudited.entries);
-      setSolverUsed('audit');
-      setBridgePanelForKey(null);
-      if (delta < 0 && target > 0) {
-        setActiveTransitionIdx(target - 1);
-      } else if (target < nextItems.length - 1) {
-        setActiveTransitionIdx(target);
+      const nextIdx =
+        delta < 0 && target > 0
+          ? target - 1
+          : target < nextItems.length - 1
+            ? target
+            : Math.max(0, nextItems.length - 2);
+      commitSequenceChange(nextItems, { nextActiveIdx: nextIdx });
+    },
+    [commitSequenceChange, orderedEntries]
+  );
+
+  const handleDropTrack = useCallback(
+    (fromIdx: number, toIdx: number) => {
+      setDragIdx(null);
+      setDragOverIdx(null);
+      if (
+        fromIdx === toIdx ||
+        fromIdx < 0 ||
+        toIdx < 0 ||
+        fromIdx >= orderedEntries.length ||
+        toIdx >= orderedEntries.length
+      ) {
+        return;
+      }
+      const nextItems = orderedEntries.map((e) => e.item);
+      const [moved] = nextItems.splice(fromIdx, 1);
+      nextItems.splice(toIdx, 0, moved);
+      commitSequenceChange(nextItems, {
+        nextActiveIdx: Math.min(Math.max(0, nextItems.length - 2), Math.max(0, toIdx - 1)),
+      });
+      onStatus(
+        `Moved "${moved.track.title || moved.track.filename}" to slot #${String(toIdx + 1).padStart(2, '0')}.`
+      );
+    },
+    [commitSequenceChange, onStatus, orderedEntries]
+  );
+
+  const handleRemoveTrack = useCallback(
+    (index: number) => {
+      if (orderedEntries.length <= 1) {
+        onAlert(
+          'Cannot Remove Last Track',
+          'A Mix Blueprint needs at least 1 track. Use Replace or Add Track to change tracks.'
+        );
+        return;
+      }
+      const removed = orderedEntries[index]?.item;
+      if (!removed) return;
+      const nextItems = orderedEntries
+        .filter((_, idx) => idx !== index)
+        .map((e) => e.item);
+      if (pinnedOpenerId === removed.track.id) setPinnedOpenerId(null);
+      if (pinnedCloserId === removed.track.id) setPinnedCloserId(null);
+      if (editingTrackId === removed.track.id) {
+        setEditingTrackId(null);
+        setEditDraft(null);
+      }
+      commitSequenceChange(nextItems, {
+        nextActiveIdx: Math.max(0, Math.min(nextItems.length - 2, index - 1)),
+        syncAnalyzedPool: true,
+      });
+      onStatus(
+        `Removed "${removed.track.title || removed.track.filename}" from Mix Blueprint (Undo available).`
+      );
+    },
+    [
+      commitSequenceChange,
+      editingTrackId,
+      onAlert,
+      onStatus,
+      orderedEntries,
+      pinnedCloserId,
+      pinnedOpenerId,
+    ]
+  );
+
+  const openTrackEditor = useCallback((item: AnalyzedTrackMixItem) => {
+    setEditingTrackId(item.track.id);
+    setEditDraft({
+      title: item.track.title || '',
+      artist: item.track.artist || '',
+      bpm: item.bpm > 0 ? String(Math.round(item.bpm * 100) / 100) : '',
+      key:
+        item.track.key !== null && item.track.key !== undefined && item.track.key >= 0 && item.track.key < 24
+          ? Math.trunc(item.track.key)
+          : null,
+      energyRating: Math.max(1, Math.min(10, Math.round(item.energyRating || 5))),
+      saveToDb: true,
+    });
+    requestAnimationFrame(() => {
+      document
+        .getElementById(`mix-bp-track-${item.track.id}`)
+        ?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!trackPickerMode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && pickerBusyId === null) {
+        setTrackPickerMode(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pickerBusyId, trackPickerMode]);
+
+  const handleSaveTrackEdit = useCallback(
+    async (item: AnalyzedTrackMixItem) => {
+      if (!editDraft) return;
+      const parsedBpm = parseFloat(editDraft.bpm);
+      const nextBpm =
+        Number.isFinite(parsedBpm) && parsedBpm >= 30 && parsedBpm <= 280
+          ? Math.round(parsedBpm * 100) / 100
+          : item.bpm;
+      const nextTitle = editDraft.title.trim() || item.track.title || item.track.filename || '';
+      const nextArtist = editDraft.artist.trim();
+      const nextKey = editDraft.key;
+      const nextCamelot = nextKey !== null ? keyName(nextKey) : '';
+      const nextEnergy = Math.max(1, Math.min(10, Math.round(editDraft.energyRating)));
+
+      const updatedTrack: TrackRow = {
+        ...item.track,
+        title: nextTitle,
+        artist: nextArtist,
+        bpmAnalyzed: nextBpm,
+        key: nextKey,
+      };
+      const updatedItem: AnalyzedTrackMixItem = {
+        ...item,
+        track: updatedTrack,
+        bpm: nextBpm,
+        camelotKey: nextCamelot,
+        energyRating: nextEnergy,
+      };
+
+      setSavingTrackEdit(true);
+      try {
+        const nextItems = orderedEntries.map((e) =>
+          e.item.track.id === item.track.id ? updatedItem : e.item
+        );
+        commitSequenceChange(nextItems, { syncAnalyzedPool: true });
+
+        let dbNote = '';
+        if (editDraft.saveToDb && onUpdateTrackMetadata) {
+          const res = await onUpdateTrackMetadata(item.track.id, {
+            title: nextTitle,
+            artist: nextArtist,
+            bpmAnalyzed: nextBpm,
+            key: nextKey,
+          });
+          if (res.savedToDb) {
+            dbNote = ' & saved to m.db';
+          }
+        }
+        setEditingTrackId(null);
+        setEditDraft(null);
+        onStatus(
+          `Updated "${nextTitle}" (${nextBpm.toFixed(1)} BPM · ${nextCamelot || 'No Key'} · E${nextEnergy})${dbNote}.`
+        );
+      } finally {
+        setSavingTrackEdit(false);
       }
     },
-    [mixOpts, orderedEntries]
+    [commitSequenceChange, editDraft, onStatus, onUpdateTrackMetadata, orderedEntries]
+  );
+
+  const openTrackPicker = useCallback(
+    (mode: { kind: 'add'; insertAfterIdx: number | null } | { kind: 'replace'; replaceIdx: number }) => {
+      setTrackPickerMode(mode);
+      setPickerSearch('');
+      setPickerPlaylistId('all');
+      setPickerSort('fit');
+    },
+    []
+  );
+
+  const pickerCandidates = useMemo(() => {
+    if (!trackPickerMode) return [];
+    const existingIds = new Set(orderedEntries.map((e) => e.item.track.id));
+
+    let pool = rows;
+    if (pickerPlaylistId !== 'all' && lib) {
+      const ids = new Set(lib.playlistTracks(pickerPlaylistId));
+      pool = rows.filter((t) => ids.has(t.id));
+    }
+
+    const q = pickerSearch.trim().toLowerCase();
+    const filtered = pool.filter((t) => {
+      if (existingIds.has(t.id)) return false;
+      if (!q) return true;
+      const cam = keyName(t.key).toLowerCase();
+      const bpmStr = t.bpmAnalyzed > 0 ? t.bpmAnalyzed.toFixed(1) : '';
+      return (
+        (t.title || '').toLowerCase().includes(q) ||
+        (t.artist || '').toLowerCase().includes(q) ||
+        (t.filename || '').toLowerCase().includes(q) ||
+        (t.genre || '').toLowerCase().includes(q) ||
+        cam.includes(q) ||
+        bpmStr.includes(q)
+      );
+    });
+
+    // Determine neighbor(s) to compute harmonic & BPM fit score
+    let prevNeighbor: AnalyzedTrackMixItem | null = null;
+    let nextNeighbor: AnalyzedTrackMixItem | null = null;
+    if (trackPickerMode.kind === 'replace') {
+      prevNeighbor =
+        trackPickerMode.replaceIdx > 0
+          ? orderedEntries[trackPickerMode.replaceIdx - 1]?.item || null
+          : null;
+      nextNeighbor =
+        trackPickerMode.replaceIdx < orderedEntries.length - 1
+          ? orderedEntries[trackPickerMode.replaceIdx + 1]?.item || null
+          : null;
+    } else {
+      const afterIdx =
+        trackPickerMode.insertAfterIdx !== null
+          ? trackPickerMode.insertAfterIdx
+          : orderedEntries.length - 1;
+      prevNeighbor = afterIdx >= 0 ? orderedEntries[afterIdx]?.item || null : null;
+      nextNeighbor =
+        afterIdx + 1 < orderedEntries.length ? orderedEntries[afterIdx + 1]?.item || null : null;
+    }
+
+    const scoreAgainstNeighbor = (
+      cand: TrackRow,
+      ref: AnalyzedTrackMixItem
+    ): { score: number; label: string; bpmPct: number | null } => {
+      let s = 55;
+      let keyLabel = '';
+      const rel = camelotRelation(ref.track.key, cand.key);
+      if (rel === 'exact') {
+        s += 30;
+        keyLabel = 'Exact Key';
+      } else if (rel === 'harmonic') {
+        s += 24;
+        keyLabel = 'Harmonic ±1';
+      } else if (rel === 'relative') {
+        s += 18;
+        keyLabel = 'Relative A/B';
+      } else if (ref.track.key !== null && cand.key !== null) {
+        s -= 14;
+        keyLabel = 'Key Jump';
+      }
+      let bpmPct: number | null = null;
+      if (ref.bpm > 0 && cand.bpmAnalyzed > 0) {
+        const direct = ((cand.bpmAnalyzed - ref.bpm) / ref.bpm) * 100;
+        const half = ((cand.bpmAnalyzed * 0.5 - ref.bpm) / ref.bpm) * 100;
+        const dbl = ((cand.bpmAnalyzed * 2 - ref.bpm) / ref.bpm) * 100;
+        const best = [direct, half, dbl].sort((a, b) => Math.abs(a) - Math.abs(b))[0];
+        bpmPct = Math.round(best * 10) / 10;
+        const abs = Math.abs(best);
+        if (abs <= 2.5) s += 15;
+        else if (abs <= 5) s += 8;
+        else if (abs <= 8) s -= 4;
+        else s -= 20;
+      }
+      return {
+        score: Math.max(0, Math.min(100, Math.round(s))),
+        label: keyLabel,
+        bpmPct,
+      };
+    };
+
+    const scored = filtered.map((track) => {
+      let fitScore = 60;
+      let fitLabel = '';
+      let bpmPct: number | null = null;
+      if (prevNeighbor && nextNeighbor) {
+        const a = scoreAgainstNeighbor(track, prevNeighbor);
+        const b = scoreAgainstNeighbor(track, nextNeighbor);
+        fitScore = Math.round((a.score + b.score) / 2);
+        fitLabel = a.label && b.label ? `${a.label} / ${b.label}` : a.label || b.label;
+        bpmPct = a.bpmPct;
+      } else if (prevNeighbor) {
+        const a = scoreAgainstNeighbor(track, prevNeighbor);
+        fitScore = a.score;
+        fitLabel = a.label;
+        bpmPct = a.bpmPct;
+      } else if (nextNeighbor) {
+        const b = scoreAgainstNeighbor(track, nextNeighbor);
+        fitScore = b.score;
+        fitLabel = b.label;
+        bpmPct = b.bpmPct;
+      }
+      return {
+        track,
+        camelotKey: keyName(track.key),
+        fitScore,
+        fitLabel,
+        bpmPct,
+      };
+    });
+
+    scored.sort((a, b) => {
+      if (pickerSort === 'bpm') {
+        return (a.track.bpmAnalyzed || 999) - (b.track.bpmAnalyzed || 999);
+      }
+      if (pickerSort === 'title') {
+        return (a.track.title || a.track.filename || '').localeCompare(
+          b.track.title || b.track.filename || ''
+        );
+      }
+      return b.fitScore - a.fitScore;
+    });
+
+    return scored.slice(0, 80);
+  }, [lib, orderedEntries, pickerPlaylistId, pickerSearch, pickerSort, rows, trackPickerMode]);
+
+  const handlePickTrackFromLibrary = useCallback(
+    async (chosenTrack: TrackRow) => {
+      if (!lib || !trackPickerMode) return;
+      setPickerBusyId(chosenTrack.id);
+      try {
+        const res = await analyzeTracksForMixPlaylist(lib, [chosenTrack], cfg, audioSources);
+        const analyzed = res.items[0];
+        if (!analyzed) {
+          onAlert('Track Analysis Failed', 'Could not analyze the selected track.');
+          return;
+        }
+        const nextItems = orderedEntries.map((e) => e.item);
+        if (trackPickerMode.kind === 'replace') {
+          const idx = trackPickerMode.replaceIdx;
+          const oldTrack = nextItems[idx]?.track;
+          nextItems[idx] = analyzed;
+          if (oldTrack && pinnedOpenerId === oldTrack.id) setPinnedOpenerId(analyzed.track.id);
+          if (oldTrack && pinnedCloserId === oldTrack.id) setPinnedCloserId(analyzed.track.id);
+          commitSequenceChange(nextItems, {
+            nextActiveIdx: Math.max(0, Math.min(nextItems.length - 2, idx)),
+            syncAnalyzedPool: true,
+          });
+          onStatus(
+            `Replaced #${String(idx + 1).padStart(2, '0')} with "${analyzed.track.title || analyzed.track.filename}" (${analyzed.bpm.toFixed(1)} BPM · ${analyzed.camelotKey || '-'}).`
+          );
+        } else {
+          const insertAt =
+            trackPickerMode.insertAfterIdx !== null
+              ? Math.min(nextItems.length, trackPickerMode.insertAfterIdx + 1)
+              : nextItems.length;
+          nextItems.splice(insertAt, 0, analyzed);
+          commitSequenceChange(nextItems, {
+            nextActiveIdx: Math.max(0, Math.min(nextItems.length - 2, insertAt - 1)),
+            syncAnalyzedPool: true,
+          });
+          onStatus(
+            `Added "${analyzed.track.title || analyzed.track.filename}" at slot #${String(insertAt + 1).padStart(2, '0')} (${analyzed.bpm.toFixed(1)} BPM · ${analyzed.camelotKey || '-'}).`
+          );
+        }
+        setTrackPickerMode(null);
+      } catch (err) {
+        onAlert(
+          'Add / Replace Track Error',
+          err instanceof Error ? err.message : 'Failed to load track into Mix Blueprint.'
+        );
+      } finally {
+        setPickerBusyId(null);
+      }
+    },
+    [
+      audioSources,
+      cfg,
+      commitSequenceChange,
+      lib,
+      onAlert,
+      onStatus,
+      orderedEntries,
+      pinnedCloserId,
+      pinnedOpenerId,
+      trackPickerMode,
+    ]
   );
 
   const patchOverride = useCallback(
@@ -1140,17 +1606,10 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
         const nextItems = orderedEntries.map((e) => e.item);
         const insertAt = Math.min(nextItems.length, tr.index + 1);
         nextItems.splice(insertAt, 0, analyzedBridge);
-        const reaudited = auditMixOrder(nextItems, mixOpts);
-        setAnalyzedItems((prev) =>
-          prev.some((p) => p.track.id === analyzedBridge.track.id)
-            ? prev
-            : [...prev, analyzedBridge]
-        );
-        setOrderedEntries(reaudited.entries);
-        setSolverUsed('audit');
-        setBridgePanelForKey(null);
-        setBridgeCandidates([]);
-        setActiveTransitionIdx(tr.index);
+        commitSequenceChange(nextItems, {
+          nextActiveIdx: tr.index,
+          syncAnalyzedPool: true,
+        });
         onStatus(
           `Inserted bridge track "${cand.track.title || cand.track.filename}" (${cand.camelotKey}, ${cand.bpm.toFixed(1)} BPM) between #${tr.index + 1} and #${tr.index + 2}.`
         );
@@ -1190,18 +1649,47 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
   }, [blueprint, lib, onAlert, onWriteMixCues, padMode]);
 
   const handleSavePlaylistClick = useCallback(async () => {
-    if (!blueprint || blueprint.entries.length === 0) return;
+    if (!blueprint || blueprint.entries.length === 0 || savingPlaylist) return;
     const cleanTitle =
       saveTitle.trim() ||
       (selectedPlaylist ? `${selectedPlaylist.title} (Mix Blueprint)` : 'Mix Blueprint');
-    await onSaveMixOrderPlaylist({
-      title: cleanTitle,
-      parentFolderId: selectedPlaylist?.parent ?? null,
-      overwritePlaylistId: saveMode === 'overwrite' ? selectedPlaylist?.id ?? null : null,
-      saveMode,
-      orderedTrackIds: blueprint.entries.map((e) => e.item.track.id),
-    });
-  }, [blueprint, onSaveMixOrderPlaylist, saveMode, saveTitle, selectedPlaylist]);
+    setSavingPlaylist(true);
+    try {
+      let updates: Map<number, Uint8Array> | undefined;
+      let loopUpdates: Map<number, { loops: Uint8Array; activeOnLoadMask: number }> | undefined;
+      let writeCuesAndBeatgrids = false;
+      if (includeCuesOnSave && lib) {
+        const cueRes = buildMixCueUpdates(lib, blueprint, padMode);
+        if (cueRes.updates.size > 0 || cueRes.loopUpdates.size > 0) {
+          updates = cueRes.updates;
+          loopUpdates = cueRes.loopUpdates;
+          writeCuesAndBeatgrids = true;
+        }
+      }
+      await onSaveMixOrderPlaylist({
+        title: cleanTitle,
+        parentFolderId: selectedPlaylist?.parent ?? null,
+        overwritePlaylistId: saveMode === 'overwrite' ? selectedPlaylist?.id ?? null : null,
+        saveMode,
+        orderedTrackIds: blueprint.entries.map((e) => e.item.track.id),
+        updates,
+        loopUpdates,
+        writeCuesAndBeatgrids,
+      });
+    } finally {
+      setSavingPlaylist(false);
+    }
+  }, [
+    blueprint,
+    includeCuesOnSave,
+    lib,
+    onSaveMixOrderPlaylist,
+    padMode,
+    saveMode,
+    saveTitle,
+    savingPlaylist,
+    selectedPlaylist,
+  ]);
 
   const handleExportHtmlSheet = useCallback(() => {
     if (!blueprint) return;
@@ -1689,8 +2177,49 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
 
           {/* 2-Pane Split: Left Set Sequence | Right Active Transition Inspector */}
           <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
-            {/* Left Pane: Mix Sequence & Transition Cards */}
-            <div className="h-[42%] min-h-[140px] max-h-[46%] lg:h-auto lg:min-h-0 lg:max-h-none lg:w-[40%] xl:w-[38%] shrink-0 border-b lg:border-b-0 lg:border-r border-[#d6deea] dark:border-slate-800 overflow-y-auto p-3 space-y-1.5 bg-[#f8fafc] dark:bg-slate-950/60">
+            {/* Left Pane: Mix Sequence & Editable Track Cards */}
+            <div className="h-[42%] min-h-[140px] max-h-[46%] lg:h-auto lg:min-h-0 lg:max-h-none lg:w-[40%] xl:w-[38%] shrink-0 border-b lg:border-b-0 lg:border-r border-[#d6deea] dark:border-slate-800 flex flex-col overflow-hidden bg-[#f8fafc] dark:bg-slate-950/60">
+              {/* Sequence Edit Toolbar */}
+              <div className="px-3 py-1.5 border-b border-[#e2e8f0] dark:border-slate-800 bg-white/85 dark:bg-slate-900/80 flex items-center justify-between gap-2 shrink-0">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-[#475569] dark:text-slate-300">
+                    Set Tracks
+                  </span>
+                  <span className="text-[10.5px] text-[#64748b] dark:text-slate-500 hidden sm:inline">
+                    · Drag to reorder · Edit BPM/Key/Info
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {orderHistory.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleUndoSequence}
+                      {...infoTip(
+                        'Undo Track Edit',
+                        'Reverts the last track reorder, addition, replacement, removal, or metadata edit.'
+                      )}
+                      className="h-6 px-2 rounded border border-[#cbd5e1] dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 text-[#475569] dark:text-slate-300 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                    >
+                      <Undo2 className="w-3 h-3" />
+                      Undo
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => openTrackPicker({ kind: 'add', insertAfterIdx: null })}
+                    {...infoTip(
+                      'Add Track from Library',
+                      'Search your Engine DJ library (sorted by harmonic & BPM compatibility) and add a track into this Mix Blueprint.'
+                    )}
+                    className="h-6 px-2 rounded bg-[#0891b2] hover:bg-[#0e7490] text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                  >
+                    <Plus className="w-3 h-3" />
+                    Add Track
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-1.5">
               {blueprint.entries.map((entry, idx) => {
                 const trOut = idx < blueprint.transitions.length ? blueprint.transitions[idx] : null;
                 const trIn = idx > 0 ? blueprint.transitions[idx - 1] : null;
@@ -1700,28 +2229,78 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                   dualDeckPos?.trackBId === entry.item.track.id;
                 const isInActivePair =
                   idx === activeTransitionIdx || idx === activeTransitionIdx + 1;
+                const isEditingThis = editingTrackId === entry.item.track.id && editDraft !== null;
+                const isDragOver = dragOverIdx === idx && dragIdx !== null && dragIdx !== idx;
+                const isPinnedOpener = pinnedOpenerId === entry.item.track.id;
+                const isPinnedCloser = pinnedCloserId === entry.item.track.id;
 
                 return (
                   <React.Fragment key={entry.item.track.id}>
                     {/* Track Card */}
                     <div
+                      id={`mix-bp-track-${entry.item.track.id}`}
+                      draggable={!isEditingThis}
+                      onDragStart={(e) => {
+                        if (isEditingThis) return;
+                        setDragIdx(idx);
+                        e.dataTransfer.effectAllowed = 'move';
+                        try {
+                          e.dataTransfer.setData('text/plain', String(idx));
+                        } catch {
+                          // ignore
+                        }
+                      }}
+                      onDragOver={(e) => {
+                        if (dragIdx === null || dragIdx === idx) return;
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = 'move';
+                        if (dragOverIdx !== idx) setDragOverIdx(idx);
+                      }}
+                      onDragLeave={() => {
+                        if (dragOverIdx === idx) setDragOverIdx(null);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        if (dragIdx !== null) {
+                          handleDropTrack(dragIdx, idx);
+                        }
+                      }}
+                      onDragEnd={() => {
+                        setDragIdx(null);
+                        setDragOverIdx(null);
+                      }}
                       onClick={() => {
+                        if (isEditingThis) return;
                         if (idx < blueprint.transitions.length) {
                           setActiveTransitionIdx(idx);
                         } else if (idx > 0) {
                           setActiveTransitionIdx(idx - 1);
                         }
                       }}
-                      className={`rounded-lg border px-2.5 py-2 bg-white dark:bg-slate-900 transition-all cursor-pointer ${
-                        isDeckPlaying
-                          ? 'border-[#0891b2] dark:border-cyan-500 ring-1 ring-[#0891b2]/25 shadow-xs'
-                          : isInActivePair
-                            ? 'border-[#94a3b8]/70 dark:border-slate-700'
-                            : 'border-[#e2e8f0] dark:border-slate-800/90 hover:border-[#cbd5e1] dark:hover:border-slate-700'
+                      className={`rounded-lg border px-2.5 py-2 bg-white dark:bg-slate-900 transition-all ${
+                        isEditingThis ? '' : 'cursor-pointer'
+                      } ${
+                        dragIdx === idx ? 'opacity-50' : ''
+                      } ${
+                        isDragOver
+                          ? 'border-[#0891b2] dark:border-cyan-400 ring-2 ring-[#0891b2]/40'
+                          : isEditingThis
+                            ? 'border-[#0891b2] dark:border-cyan-500 ring-1 ring-[#0891b2]/30 shadow-sm'
+                            : isDeckPlaying
+                              ? 'border-[#0891b2] dark:border-cyan-500 ring-1 ring-[#0891b2]/25 shadow-xs'
+                              : isInActivePair
+                                ? 'border-[#94a3b8]/70 dark:border-slate-700'
+                                : 'border-[#e2e8f0] dark:border-slate-800/90 hover:border-[#cbd5e1] dark:hover:border-slate-700'
                       }`}
                     >
                       <div className="flex items-start justify-between gap-2">
-                        <div className="flex items-start gap-2 min-w-0">
+                        <div className="flex items-start gap-1.5 min-w-0">
+                          <span
+                            title="Drag to reorder track"
+                            className="mt-1 text-[#94a3b8] dark:text-slate-600 hover:text-[#475569] dark:hover:text-slate-400 cursor-grab active:cursor-grabbing shrink-0"
+                          >
+                            <GripVertical className="w-3.5 h-3.5" />
+                          </span>
                           <span
                             className={`w-6 h-6 rounded-md text-[11px] font-mono-num font-bold flex items-center justify-center shrink-0 mt-0.5 ${
                               isInActivePair
@@ -1732,8 +2311,15 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                             {String(idx + 1).padStart(2, '0')}
                           </span>
                           <div className="min-w-0">
-                            <div className="text-[12.5px] font-semibold truncate leading-snug">
-                              {entry.item.track.title || entry.item.track.filename}
+                            <div className="text-[12.5px] font-semibold truncate leading-snug flex items-center gap-1">
+                              <span className="truncate">
+                                {entry.item.track.title || entry.item.track.filename}
+                              </span>
+                              {(isPinnedOpener || isPinnedCloser) && (
+                                <span className="px-1 py-0 rounded bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 text-[9.5px] font-bold uppercase shrink-0">
+                                  {isPinnedOpener ? 'Opener' : 'Closer'}
+                                </span>
+                              )}
                             </div>
                             <div className="text-[11px] text-[#64748b] dark:text-slate-400 truncate">
                               {entry.item.track.artist || 'Unknown Artist'}
@@ -1797,6 +2383,41 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                           </button>
                           <button
                             type="button"
+                            onClick={() => {
+                              if (isEditingThis) {
+                                setEditingTrackId(null);
+                                setEditDraft(null);
+                              } else {
+                                openTrackEditor(entry.item);
+                              }
+                            }}
+                            title="Edit track Title, Artist, BPM, Key & Energy"
+                            className={`p-1 rounded cursor-pointer transition-colors ${
+                              isEditingThis
+                                ? 'bg-[#0891b2] text-white'
+                                : 'hover:bg-[#e2e8f0] dark:hover:bg-slate-800 text-[#475569] dark:text-slate-300'
+                            }`}
+                          >
+                            <Pencil className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openTrackPicker({ kind: 'replace', replaceIdx: idx })}
+                            title="Swap / replace track with a compatible library track"
+                            className="p-1 rounded hover:bg-[#e2e8f0] dark:hover:bg-slate-800 text-[#475569] dark:text-slate-300 cursor-pointer"
+                          >
+                            <ArrowLeftRight className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openTrackPicker({ kind: 'add', insertAfterIdx: idx })}
+                            title="Insert another track right after this track"
+                            className="p-1 rounded hover:bg-[#e2e8f0] dark:hover:bg-slate-800 text-[#475569] dark:text-slate-300 cursor-pointer"
+                          >
+                            <Plus className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => handleMoveTrack(idx, -1)}
                             disabled={idx === 0}
                             title="Move track earlier"
@@ -1813,8 +2434,245 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                           >
                             <ArrowDown className="w-3 h-3" />
                           </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveTrack(idx)}
+                            disabled={blueprint.entries.length <= 1}
+                            title="Remove track from Mix Blueprint"
+                            className="p-1 rounded hover:bg-rose-100 dark:hover:bg-rose-950/60 text-[#64748b] hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 disabled:opacity-30 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
                         </div>
                       </div>
+
+                      {/* Inline Track Metadata & Mix Parameter Editor */}
+                      {isEditingThis && editDraft && (
+                        <div
+                          onClick={(e) => e.stopPropagation()}
+                          className="mt-2 pt-2.5 border-t border-[#e2e8f0] dark:border-slate-800 space-y-2 text-[11.5px]"
+                        >
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                            <label className="space-y-0.5">
+                              <span className="text-[10px] font-semibold uppercase tracking-wider text-[#64748b] dark:text-slate-400">
+                                Title
+                              </span>
+                              <input
+                                type="text"
+                                value={editDraft.title}
+                                onChange={(e) =>
+                                  setEditDraft((d) => (d ? { ...d, title: e.target.value } : d))
+                                }
+                                className="w-full h-7 px-2 rounded border border-[#cbd5e1] dark:border-slate-700 bg-[#f8fafc] dark:bg-slate-800 text-[12px]"
+                              />
+                            </label>
+                            <label className="space-y-0.5">
+                              <span className="text-[10px] font-semibold uppercase tracking-wider text-[#64748b] dark:text-slate-400">
+                                Artist
+                              </span>
+                              <input
+                                type="text"
+                                value={editDraft.artist}
+                                onChange={(e) =>
+                                  setEditDraft((d) => (d ? { ...d, artist: e.target.value } : d))
+                                }
+                                className="w-full h-7 px-2 rounded border border-[#cbd5e1] dark:border-slate-700 bg-[#f8fafc] dark:bg-slate-800 text-[12px]"
+                              />
+                            </label>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <div className="space-y-0.5">
+                              <span className="text-[10px] font-semibold uppercase tracking-wider text-[#64748b] dark:text-slate-400">
+                                BPM
+                              </span>
+                              <div className="flex items-center gap-1">
+                                <input
+                                  type="number"
+                                  step="0.1"
+                                  min="40"
+                                  max="260"
+                                  value={editDraft.bpm}
+                                  onChange={(e) =>
+                                    setEditDraft((d) => (d ? { ...d, bpm: e.target.value } : d))
+                                  }
+                                  className="w-full h-7 px-2 rounded border border-[#cbd5e1] dark:border-slate-700 bg-[#f8fafc] dark:bg-slate-800 text-[12px] font-mono-num"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setEditDraft((d) => {
+                                      if (!d) return d;
+                                      const v = parseFloat(d.bpm);
+                                      if (!Number.isFinite(v) || v < 60) return d;
+                                      return { ...d, bpm: String(Math.round((v / 2) * 100) / 100) };
+                                    })
+                                  }
+                                  title="Halve BPM (÷2)"
+                                  className="h-7 px-1.5 rounded border border-[#cbd5e1] dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 text-[10.5px] font-mono-num font-semibold cursor-pointer shrink-0"
+                                >
+                                  ÷2
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setEditDraft((d) => {
+                                      if (!d) return d;
+                                      const v = parseFloat(d.bpm);
+                                      if (!Number.isFinite(v) || v > 140) return d;
+                                      return { ...d, bpm: String(Math.round(v * 2 * 100) / 100) };
+                                    })
+                                  }
+                                  title="Double BPM (×2)"
+                                  className="h-7 px-1.5 rounded border border-[#cbd5e1] dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 text-[10.5px] font-mono-num font-semibold cursor-pointer shrink-0"
+                                >
+                                  ×2
+                                </button>
+                              </div>
+                            </div>
+
+                            <label className="space-y-0.5">
+                              <span className="text-[10px] font-semibold uppercase tracking-wider text-[#64748b] dark:text-slate-400">
+                                Camelot Key
+                              </span>
+                              <select
+                                value={editDraft.key === null ? '' : String(editDraft.key)}
+                                onChange={(e) =>
+                                  setEditDraft((d) =>
+                                    d
+                                      ? {
+                                          ...d,
+                                          key: e.target.value === '' ? null : Number(e.target.value),
+                                        }
+                                      : d
+                                  )
+                                }
+                                className="w-full h-7 px-2 rounded border border-[#cbd5e1] dark:border-slate-700 bg-[#f8fafc] dark:bg-slate-800 text-[12px] font-mono-num"
+                              >
+                                <option value="">Unknown Key</option>
+                                {KEY_NAMES.map((kn, kIdx) => (
+                                  <option key={kn} value={kIdx}>
+                                    {kn}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[10px] font-semibold uppercase tracking-wider text-[#64748b] dark:text-slate-400">
+                                Energy
+                              </span>
+                              <div className="inline-flex items-center rounded border border-[#cbd5e1] dark:border-slate-700 overflow-hidden bg-[#f8fafc] dark:bg-slate-800">
+                                {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((lvl) => (
+                                  <button
+                                    key={lvl}
+                                    type="button"
+                                    onClick={() =>
+                                      setEditDraft((d) => (d ? { ...d, energyRating: lvl } : d))
+                                    }
+                                    className={`w-5 h-5.5 text-[10px] font-mono-num font-bold cursor-pointer transition-colors ${
+                                      editDraft.energyRating === lvl
+                                        ? 'bg-[#0891b2] text-white'
+                                        : 'hover:bg-[#e2e8f0] dark:hover:bg-slate-700 text-[#475569] dark:text-slate-300'
+                                    }`}
+                                  >
+                                    {lvl}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const next = isPinnedOpener ? null : entry.item.track.id;
+                                  setPinnedOpenerId(next);
+                                  if (next !== null && pinnedCloserId === next) setPinnedCloserId(null);
+                                }}
+                                className={`h-5.5 px-1.5 rounded border text-[10px] font-semibold inline-flex items-center gap-0.5 cursor-pointer ${
+                                  isPinnedOpener
+                                    ? 'bg-amber-100 border-amber-400 text-amber-900 dark:bg-amber-950/70 dark:border-amber-600 dark:text-amber-300'
+                                    : 'bg-white dark:bg-slate-800 border-[#cbd5e1] dark:border-slate-700 text-[#64748b] dark:text-slate-400'
+                                }`}
+                              >
+                                <Pin className="w-2.5 h-2.5" />
+                                Opener
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const next = isPinnedCloser ? null : entry.item.track.id;
+                                  setPinnedCloserId(next);
+                                  if (next !== null && pinnedOpenerId === next) setPinnedOpenerId(null);
+                                }}
+                                className={`h-5.5 px-1.5 rounded border text-[10px] font-semibold inline-flex items-center gap-0.5 cursor-pointer ${
+                                  isPinnedCloser
+                                    ? 'bg-amber-100 border-amber-400 text-amber-900 dark:bg-amber-950/70 dark:border-amber-600 dark:text-amber-300'
+                                    : 'bg-white dark:bg-slate-800 border-[#cbd5e1] dark:border-slate-700 text-[#64748b] dark:text-slate-400'
+                                }`}
+                              >
+                                <Pin className="w-2.5 h-2.5" />
+                                Closer
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[#f1f5f9] dark:border-slate-800">
+                            <div className="flex items-center gap-2.5">
+                              {onUpdateTrackMetadata && (
+                                <label className="inline-flex items-center gap-1.5 text-[11px] text-[#475569] dark:text-slate-300 cursor-pointer select-none">
+                                  <input
+                                    type="checkbox"
+                                    checked={editDraft.saveToDb}
+                                    onChange={(e) =>
+                                      setEditDraft((d) =>
+                                        d ? { ...d, saveToDb: e.target.checked } : d
+                                      )
+                                    }
+                                    className="rounded border-[#cbd5e1] text-[#0891b2]"
+                                  />
+                                  Save to m.db
+                                </label>
+                              )}
+                              {onOpenTrackInCueEditor && (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenTrackInCueEditor(entry.item.track)}
+                                  className="text-[11px] font-semibold text-[#0e7490] dark:text-cyan-400 hover:underline cursor-pointer"
+                                >
+                                  Edit Hot Cues →
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingTrackId(null);
+                                  setEditDraft(null);
+                                }}
+                                disabled={savingTrackEdit}
+                                className="h-6.5 px-2 rounded border border-[#cbd5e1] dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 text-[11px] font-semibold cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleSaveTrackEdit(entry.item)}
+                                disabled={savingTrackEdit}
+                                className="h-6.5 px-2.5 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:opacity-50 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Check className="w-3 h-3" />
+                                {savingTrackEdit ? 'Saving...' : 'Apply'}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     {/* Transition Connector Strip */}
@@ -1874,6 +2732,7 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                   </React.Fragment>
                 );
               })}
+              </div>
             </div>
 
             {/* Right Pane: Active Transition Inspector */}
@@ -1982,9 +2841,32 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                     <div className="rounded-lg border border-amber-300/75 dark:border-amber-700/60 bg-amber-50/35 dark:bg-amber-950/20 p-3 flex flex-col justify-between gap-2">
                       <div className="space-y-1">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-[10.5px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">
-                            Deck A · Mix-Out
-                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[10.5px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">
+                              Deck A · Mix-Out
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => openTrackEditor(activeTransition.from)}
+                              title="Edit Deck A track BPM, Key, Energy or Title"
+                              className="p-0.5 rounded hover:bg-amber-200/70 dark:hover:bg-amber-900/50 text-amber-800 dark:text-amber-300 cursor-pointer"
+                            >
+                              <Pencil className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                openTrackPicker({
+                                  kind: 'replace',
+                                  replaceIdx: activeTransition.index,
+                                })
+                              }
+                              title="Swap Deck A track"
+                              className="p-0.5 rounded hover:bg-amber-200/70 dark:hover:bg-amber-900/50 text-amber-800 dark:text-amber-300 cursor-pointer"
+                            >
+                              <ArrowLeftRight className="w-3 h-3" />
+                            </button>
+                          </div>
                           <span className="text-[13.5px] font-mono-num font-bold text-amber-900 dark:text-amber-200">
                             {fmtSec(activeTransition.mixOut.sec)}{' '}
                             <span className="text-[11px] font-semibold opacity-75">
@@ -2052,9 +2934,32 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                     <div className="rounded-lg border border-cyan-300/75 dark:border-cyan-700/60 bg-cyan-50/35 dark:bg-cyan-950/20 p-3 flex flex-col justify-between gap-2">
                       <div className="space-y-1">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-[10.5px] font-bold uppercase tracking-wider text-cyan-800 dark:text-cyan-300">
-                            Deck B · Mix-In
-                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[10.5px] font-bold uppercase tracking-wider text-cyan-800 dark:text-cyan-300">
+                              Deck B · Mix-In
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => openTrackEditor(activeTransition.to)}
+                              title="Edit Deck B track BPM, Key, Energy or Title"
+                              className="p-0.5 rounded hover:bg-cyan-200/70 dark:hover:bg-cyan-900/50 text-cyan-800 dark:text-cyan-300 cursor-pointer"
+                            >
+                              <Pencil className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                openTrackPicker({
+                                  kind: 'replace',
+                                  replaceIdx: activeTransition.index + 1,
+                                })
+                              }
+                              title="Swap Deck B track"
+                              className="p-0.5 rounded hover:bg-cyan-200/70 dark:hover:bg-cyan-900/50 text-cyan-800 dark:text-cyan-300 cursor-pointer"
+                            >
+                              <ArrowLeftRight className="w-3 h-3" />
+                            </button>
+                          </div>
                           <span className="text-[13.5px] font-mono-num font-bold text-cyan-900 dark:text-cyan-200">
                             {fmtSec(activeTransition.mixIn.sec)}{' '}
                             <span className="text-[11px] font-semibold opacity-75">
@@ -2332,9 +3237,22 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                   </div>
                 </>
               ) : (
-                <div className="text-[12.5px] text-[#64748b] dark:text-slate-400 p-4">
-                  Select any transition connector on the left to inspect its Mix-Out and Mix-In
-                  points.
+                <div className="text-[12.5px] text-[#64748b] dark:text-slate-400 p-6 flex flex-col items-start gap-2.5">
+                  <p>
+                    {blueprint.entries.length < 2
+                      ? 'Add at least one more track to create and inspect transitions between tracks.'
+                      : 'Select any transition connector on the left to inspect its Mix-Out and Mix-In points.'}
+                  </p>
+                  {blueprint.entries.length < 2 && (
+                    <button
+                      type="button"
+                      onClick={() => openTrackPicker({ kind: 'add', insertAfterIdx: null })}
+                      className="px-3 py-1.5 rounded-md bg-[#0891b2] hover:bg-[#0e7490] text-white text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Add Track from Library
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -2375,6 +3293,21 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                 <option value="free_slots">Cues → Free Pads (safe)</option>
                 <option value="pads_7_8">Cues → Pads 7 &amp; 8</option>
               </select>
+              <label
+                className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[#475569] dark:text-slate-300 cursor-pointer select-none pl-1"
+                {...infoTip(
+                  'Write Cues & Outro Loops on Save',
+                  'When enabled, Save Mix Blueprint writes the ordered playlist AND stamps Mix-In/Mix-Out cues and Smart Outro Loops into Engine DJ m.db in one step.'
+                )}
+              >
+                <input
+                  type="checkbox"
+                  checked={includeCuesOnSave}
+                  onChange={(e) => setIncludeCuesOnSave(e.target.checked)}
+                  className="rounded border-[#c8d2e1] dark:border-slate-700 accent-emerald-600 cursor-pointer"
+                />
+                + Cues &amp; Loops
+              </label>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -2388,15 +3321,16 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                 className="h-7 px-2.5 rounded-md bg-amber-600 hover:bg-amber-700 text-white text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
               >
                 <Tag className="w-3.5 h-3.5" />
-                Write Cues &amp; Loops
+                Write Cues Only
               </button>
               <button
                 type="button"
+                disabled={savingPlaylist}
                 onClick={() => void handleSavePlaylistClick()}
-                className="h-7 px-3 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                className="h-7 px-3 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
               >
                 <Save className="w-3.5 h-3.5" />
-                Save Mix Blueprint
+                {savingPlaylist ? 'Saving...' : 'Save Mix Blueprint'}
               </button>
               <div className="h-4 w-px bg-[#e2e8f0] dark:bg-slate-800 mx-0.5 hidden sm:block" />
               <button
@@ -2415,6 +3349,175 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                 <Download className="w-3.5 h-3.5" />
                 .m3u8
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Smart Library Track Picker Modal (Add / Insert / Replace Track) */}
+      {trackPickerMode && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-[1px] flex items-center justify-center p-4"
+          onClick={() => {
+            if (pickerBusyId === null) setTrackPickerMode(null);
+          }}
+        >
+          <div
+            className="w-full max-w-2xl max-h-[82vh] flex flex-col rounded-xl border border-[#cbd5e1] dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-[#e2e8f0] dark:border-slate-800 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h3 className="text-[14px] font-bold tracking-tight flex items-center gap-2">
+                  {trackPickerMode.kind === 'replace' ? (
+                    <>
+                      <ArrowLeftRight className="w-4 h-4 text-[#0891b2] dark:text-cyan-400" />
+                      Replace Track #{String(trackPickerMode.replaceIdx + 1).padStart(2, '0')}
+                    </>
+                  ) : (
+                    <>
+                      <Plus className="w-4 h-4 text-[#0891b2] dark:text-cyan-400" />
+                      {trackPickerMode.insertAfterIdx !== null
+                        ? `Insert Track After #${String(trackPickerMode.insertAfterIdx + 1).padStart(2, '0')}`
+                        : 'Add Track to Mix Blueprint'}
+                    </>
+                  )}
+                </h3>
+                <p className="text-[11.5px] text-[#64748b] dark:text-slate-400 truncate mt-0.5">
+                  {trackPickerMode.kind === 'replace'
+                    ? `Swapping "${
+                        orderedEntries[trackPickerMode.replaceIdx]?.item.track.title ||
+                        orderedEntries[trackPickerMode.replaceIdx]?.item.track.filename ||
+                        ''
+                      }" — sorted by harmonic & BPM fit with neighbors`
+                    : 'Sorted by harmonic & BPM compatibility with the adjacent track'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTrackPickerMode(null)}
+                disabled={pickerBusyId !== null}
+                className="p-1.5 rounded-md hover:bg-[#f1f5f9] dark:hover:bg-slate-800 text-[#64748b] dark:text-slate-400 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Search & Filter Bar */}
+            <div className="px-4 py-2.5 bg-[#f8fafc] dark:bg-slate-950/60 border-b border-[#e2e8f0] dark:border-slate-800 flex flex-wrap items-center gap-2">
+              <div className="relative flex-1 min-w-[180px]">
+                <Search className="w-3.5 h-3.5 text-[#94a3b8] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  autoFocus
+                  value={pickerSearch}
+                  onChange={(e) => setPickerSearch(e.target.value)}
+                  placeholder="Search title, artist, Camelot key (e.g. 8A), BPM, genre..."
+                  className="w-full h-8 pl-8 pr-3 rounded-md border border-[#cbd5e1] dark:border-slate-700 bg-white dark:bg-slate-900 text-[12px]"
+                />
+              </div>
+
+              <select
+                value={pickerPlaylistId === 'all' ? 'all' : String(pickerPlaylistId)}
+                onChange={(e) =>
+                  setPickerPlaylistId(e.target.value === 'all' ? 'all' : Number(e.target.value))
+                }
+                className="h-8 px-2 rounded-md border border-[#cbd5e1] dark:border-slate-700 bg-white dark:bg-slate-900 text-[11.5px] max-w-[175px]"
+              >
+                <option value="all">All Library ({rows.length})</option>
+                {leafPlaylists.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.title} ({p.count})
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={pickerSort}
+                onChange={(e) => setPickerSort(e.target.value as 'fit' | 'bpm' | 'title')}
+                className="h-8 px-2 rounded-md border border-[#cbd5e1] dark:border-slate-700 bg-white dark:bg-slate-900 text-[11.5px]"
+              >
+                <option value="fit">Sort: Best Mix Fit</option>
+                <option value="bpm">Sort: BPM</option>
+                <option value="title">Sort: Title A–Z</option>
+              </select>
+            </div>
+
+            {/* Candidate List */}
+            <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-[#f1f5f9] dark:divide-slate-800/80">
+              {pickerCandidates.length === 0 ? (
+                <div className="p-8 text-center text-[12.5px] text-[#64748b] dark:text-slate-400">
+                  No matching tracks found outside the current Mix Blueprint.
+                </div>
+              ) : (
+                pickerCandidates.map((cand) => {
+                  const isBusy = pickerBusyId === cand.track.id;
+                  return (
+                    <div
+                      key={cand.track.id}
+                      className="px-4 py-2 flex items-center justify-between gap-3 hover:bg-[#f8fafc] dark:hover:bg-slate-800/50 transition-colors"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[12.5px] font-semibold truncate">
+                          {cand.track.title || cand.track.filename}
+                        </div>
+                        <div className="text-[11px] text-[#64748b] dark:text-slate-400 truncate flex items-center gap-2">
+                          <span className="truncate">{cand.track.artist || 'Unknown Artist'}</span>
+                          {cand.track.length > 0 && (
+                            <span className="font-mono-num opacity-75 shrink-0">
+                              {fmtSec(cand.track.length)}
+                            </span>
+                          )}
+                          {cand.fitLabel && (
+                            <span className="text-[#0e7490] dark:text-cyan-400 font-medium shrink-0">
+                              · {cand.fitLabel}
+                              {cand.bpmPct !== null
+                                ? ` (${cand.bpmPct > 0 ? '+' : ''}${cand.bpmPct}%)`
+                                : ''}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0 font-mono-num text-[11px]">
+                        <span
+                          className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${scoreColorClasses(
+                            cand.fitScore
+                          )}`}
+                        >
+                          Fit {cand.fitScore}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-[#e0f2fe] dark:bg-cyan-950/70 text-[#0369a1] dark:text-cyan-300 font-bold min-w-[30px] text-center">
+                          {cand.camelotKey || '-'}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-[#f1f5f9] dark:bg-slate-800 font-semibold min-w-[46px] text-center">
+                          {cand.track.bpmAnalyzed > 0 ? cand.track.bpmAnalyzed.toFixed(1) : '--'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onPlayTrack(cand.track, 0)}
+                          title="Preview track"
+                          className="p-1.5 rounded border border-[#cbd5e1] dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 cursor-pointer"
+                        >
+                          <Play className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={pickerBusyId !== null}
+                          onClick={() => void handlePickTrackFromLibrary(cand.track)}
+                          className="h-7 px-2.5 rounded-md bg-[#0891b2] hover:bg-[#0e7490] disabled:opacity-50 text-white font-sans text-[11.5px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                        >
+                          {isBusy
+                            ? 'Adding...'
+                            : trackPickerMode.kind === 'replace'
+                              ? 'Swap In'
+                              : 'Add'}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
             </div>
           </div>
         </div>

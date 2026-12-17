@@ -453,19 +453,69 @@ function registerEngineIpc() {
     }
     const abs = path.resolve(String(dbPath));
     const dir = path.dirname(abs);
+    const dataBuf = Buffer.from(bytes);
     let backupPath;
 
     if (backupFilename && backupBytes) {
-      const safeName = path.basename(String(backupFilename));
-      backupPath = path.join(dir, safeName);
-      await fs.promises.writeFile(backupPath, Buffer.from(backupBytes));
+      try {
+        const safeName = path.basename(String(backupFilename));
+        backupPath = path.join(dir, safeName);
+        await fs.promises.writeFile(backupPath, Buffer.from(backupBytes));
+      } catch {
+        // Backup write is best-effort; do not block primary m.db write if backup filename clashes
+      }
     }
 
     const tmpPath = path.join(dir, `${path.basename(abs)}.tmp-${Date.now()}`);
-    await fs.promises.writeFile(tmpPath, Buffer.from(bytes));
-    await fs.promises.rename(tmpPath, abs);
+    await fs.promises.writeFile(tmpPath, dataBuf);
 
-    // Clear stale SQLite WAL/SHM/journal files so Engine DJ never replays deleted rows
+    let replaced = false;
+    let lastRenameErr = null;
+    const retryDelays = [120, 220, 350, 500, 750];
+    for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+      try {
+        await fs.promises.rename(tmpPath, abs);
+        replaced = true;
+        break;
+      } catch (err) {
+        lastRenameErr = err;
+        const code = err && err.code ? String(err.code) : '';
+        if (attempt < retryDelays.length && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')) {
+          await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+          continue;
+        }
+        break;
+      }
+    }
+
+    if (!replaced) {
+      // Fallback: overwrite m.db directly (handles Windows Defender rename locks / EXDEV)
+      try {
+        await fs.promises.writeFile(abs, dataBuf);
+        replaced = true;
+      } catch (directErr) {
+        try {
+          await fs.promises.unlink(tmpPath);
+        } catch {
+          // ignore
+        }
+        const code = directErr && directErr.code ? String(directErr.code) : '';
+        if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') {
+          throw new Error(
+            `Cannot write to "${abs}" (${code}). Close Engine DJ Desktop if it is running, then try saving again.`
+          );
+        }
+        throw directErr || lastRenameErr;
+      } finally {
+        try {
+          if (fs.existsSync(tmpPath)) await fs.promises.unlink(tmpPath);
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    // Clear stale SQLite WAL/SHM/journal files so Engine DJ never replays old rows
     for (const suffix of ['-wal', '-shm', '-journal']) {
       try {
         await fs.promises.unlink(`${abs}${suffix}`);
@@ -606,7 +656,7 @@ function registerEngineIpc() {
   }
 
   function readAppVersionString() {
-    let appVersion = '3.2.0';
+    let appVersion = '3.3.0';
     try {
       const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
       if (pkg && pkg.version) appVersion = String(pkg.version);

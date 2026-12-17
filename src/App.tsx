@@ -1041,6 +1041,7 @@ export default function App() {
     markMixOrderInDb?: boolean;
     orderedTrackIds: number[];
     updates: Map<number, Uint8Array>;
+    loopUpdates?: Map<number, { loops: Uint8Array; activeOnLoadMask: number }>;
     beatUpdates: Map<number, { beatData: Uint8Array; bpm?: number }>;
     writeCuesAndBeatgrids: boolean;
     onProgress?: (done: number, total: number, detail: string) => void;
@@ -1070,11 +1071,14 @@ export default function App() {
         const rep = lib.replacePlaylistTracks(targetPlId, payload.orderedTrackIds);
         backup = rep.backup;
       } else if (effectiveMode === 'create') {
-        const created = lib.createPlaylist(payload.title, payload.parentFolderId);
+        const created = lib.createPlaylistWithTracks(
+          payload.title,
+          payload.parentFolderId,
+          payload.orderedTrackIds
+        );
         targetPlId = created.id;
-        targetTitle = payload.title;
+        targetTitle = created.title;
         backup = created.backup;
-        lib.addTracksToPlaylist(targetPlId, payload.orderedTrackIds, false);
       } else {
         // mark_only: leave original playlist entity order 100% untouched!
         const activePl =
@@ -1096,14 +1100,18 @@ export default function App() {
       }
 
       let cuesWritten = 0;
+      let loopsWritten = 0;
       let beatsWritten = 0;
       if (payload.writeCuesAndBeatgrids) {
-        await emitStage(2, 'Writing hot cues & Fluid Beatgrids to m.db...');
+        await emitStage(2, 'Writing hot cues, outro loops & beatgrids to m.db...');
         if (payload.beatUpdates.size > 0) {
           beatsWritten = lib.writeBeatGrids(payload.beatUpdates);
         }
         if (payload.updates.size > 0) {
           cuesWritten = lib.writeQuickCues(payload.updates);
+        }
+        if (payload.loopUpdates && payload.loopUpdates.size > 0) {
+          loopsWritten = lib.writeLoops(payload.loopUpdates);
         }
       } else {
         await emitStage(2, 'Preserving existing hot cues & beatgrids...');
@@ -1125,10 +1133,11 @@ export default function App() {
       }
       await emitStage(4, 'Done');
 
-      const cueSuffix =
-        cuesWritten > 0 || beatsWritten > 0
-          ? ` + ${cuesWritten} cues / ${beatsWritten} beatgrids`
-          : '';
+      const cueParts: string[] = [];
+      if (cuesWritten > 0) cueParts.push(`${cuesWritten} cue track(s)`);
+      if (loopsWritten > 0) cueParts.push(`${loopsWritten} outro loop(s)`);
+      if (beatsWritten > 0) cueParts.push(`${beatsWritten} beatgrid(s)`);
+      const cueSuffix = cueParts.length > 0 ? ` + ${cueParts.join(' / ')}` : '';
       const markSuffix =
         markedCount > 0
           ? ` + marked ${markedCount} track(s) in DB ([Mix #01] Comment & playOrder)`
@@ -1221,6 +1230,36 @@ export default function App() {
       const msg = e instanceof Error ? e.message : String(e);
       setStatus(`Failed to write Mix Blueprint cues: ${msg}`);
       showAlert('Engine DJ Database Write Error', msg, 'error');
+    }
+  };
+
+  const handleUpdateBlueprintTrackMetadata = async (
+    trackId: number,
+    patch: Partial<TrackRow>
+  ): Promise<{ savedToDb: boolean; message?: string }> => {
+    if (!lib) return { savedToDb: false, message: 'No Engine DJ database loaded.' };
+    try {
+      const updates = new Map<number, Partial<TrackRow>>();
+      updates.set(trackId, patch);
+      const { updated, backup } = lib.updateTracksMetadata(updates);
+      if (updated <= 0) {
+        return { savedToDb: false, message: 'No database columns were updated.' };
+      }
+      const diskRes = await persistDbChanges(backup, {
+        quiet: true,
+        downloadFallbackOnReadonly: false,
+      });
+      refreshLibraryState(lib, currentList);
+      setBandVersion((v) => v + 1);
+      const note = diskRes.saved
+        ? `Saved track edits to Engine DJ database (${lib.dbPath}).`
+        : 'Updated track metadata in session (use Save m.db to export).';
+      setStatus(note);
+      return { savedToDb: true, message: note };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      showAlert('Engine DJ Metadata Update Error', msg, 'error');
+      return { savedToDb: false, message: msg };
     }
   };
 
@@ -5502,6 +5541,12 @@ export default function App() {
               }}
               onStageBlueprintDualDeck={handleStageBlueprintDualDeck}
               onWriteMixCues={handleWriteMixBlueprintCues}
+              onUpdateTrackMetadata={handleUpdateBlueprintTrackMetadata}
+              onOpenTrackInCueEditor={(track) => {
+                setSelectedTracks(new Set([track.id]));
+                setWorkspaceMode('cue_gen');
+                setStatus(`Opened "${track.title || track.filename}" in Cue Generator.`);
+              }}
               onSaveMixOrderPlaylist={(payload) =>
                 handleCommitMixPlaylist({
                   title: payload.title,
@@ -5510,9 +5555,10 @@ export default function App() {
                   saveMode: payload.saveMode,
                   markMixOrderInDb: false,
                   orderedTrackIds: payload.orderedTrackIds,
-                  updates: new Map(),
+                  updates: payload.updates ?? new Map(),
+                  loopUpdates: payload.loopUpdates,
                   beatUpdates: new Map(),
-                  writeCuesAndBeatgrids: false,
+                  writeCuesAndBeatgrids: Boolean(payload.writeCuesAndBeatgrids),
                 })
               }
               onStatus={setStatus}
