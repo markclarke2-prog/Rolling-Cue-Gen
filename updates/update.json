@@ -1,10 +1,10 @@
 {
-  "version": "3.2.0",
-  "buildTime": "12/17/2026 00:35:19",
-  "url": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/download/v3.2.0/Rollin.Cue.Generator.Setup.3.2.0.exe",
-  "sha256": "983653e1ea2c81d01102c4d1ec0207ea2b3553e7d73d0e58bc2c28e9dc08c572",
-  "size": 88859509,
-  "releasePage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v3.2.0",
-  "notes": "Rollin Cue Generator v3.2.0 — Tightly Beatmatched Mix Blueprint Preview (analyzed BPM tempo & key lock, startup-latency compensation, continuous proportional phase-lock controller, beat-exact EQ/bass-swap & loops, smooth solo tempo glide, and 1-click auto-play) plus a cleaned & polished Mix Blueprint workspace with collapsible Mix Rules tray and streamlined Save & Export bar."
+  "version": "3.3.0",
+  "buildTime": "12/17/2026 18:40:58",
+  "url": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/download/v3.3.0/Rollin.Cue.Generator.Setup.3.3.0.exe",
+  "sha256": "aedd10f443792e6d073d63ceb7edc08e167c5f5e0478dbd1148a09bf69491eb4",
+  "size": 88885068,
+  "releasePage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v3.3.0",
+  "notes": "Rollin Cue Generator v3.3.0 — Engine DJ Database Write Fix for Mix Blueprint (atomic playlist + track linked-list inserts, automatic duplicate title disambiguation, databaseUuid fallback, Windows Defender rename retry, and 1-click saving of ordered playlists + Mix-In/Mix-Out cues & Smart Outro Loops), plus inline Mix Blueprint Track Editing (metadata editing, drag-and-drop reordering, undo history, and compatibility-ranked Add/Insert/Replace Track Picker) and Beatmatched Mix Blueprint Preview."
 }
 
