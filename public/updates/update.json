@@ -1,9 +1,10 @@
 {
   "version": "3.1.0",
-  "buildTime": "2026-12-16T23:01:08.765Z",
-  "url": "Rollin Cue Generator Setup 3.1.0.exe",
-  "sha256": "1da510ff74c8d22cc9fc6de967549124ae2eb582fec51635d1aab8ef905f3777",
-  "size": 932133,
-  "releasePage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases",
-  "notes": "Rollin Cue Generator v3.0.0 — Fixed online updates (Electron main-process fetch + Node HTTPS redirect fallback, live download progress, same-version build refresh detection, and cross-origin download fix), plus Mix Blueprint workspace with Load Mix into Dual Decks preview and maximized startup keeping the top bar."
+  "buildTime": "12/17/2026 00:05:26",
+  "url": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/download/v3.1.0/Rollin.Cue.Generator.Setup.3.1.0.exe",
+  "sha256": "ac45fd6e2e5093e179a795ccc1c2b280c370ab3e7d1c38fd11985ab8e361c2ac",
+  "size": 88848104,
+  "releasePage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v3.1.0",
+  "notes": "Rollin Cue Generator v3.1.0 — Major Online Updater Reliability Fix (Node HTTPS + Electron net.fetch fallback, 35s stall watchdog, Windows Defender rename retry, safe missing-folder fallback, clean installer launch handoff, Desktop .exe priority, live download progress bar, direct clickable browser download links, and synced CI build timestamps), plus Mix Blueprint Pro upgrades & '(Mix Blueprint)' default save names."
 }
+
