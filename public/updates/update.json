@@ -1,10 +1,9 @@
 {
-  "version": "3.0.0",
-  "buildTime": "2026-12-16T23:23:53.146Z",
-  "url": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/download/v3.0.0/Rollin.Cue.Generator.Setup.3.0.0.exe",
-  "sha256": "43b6bd86d9106c081022ac4d14438e1f32ca4d6eb72e2b290235662575419d29",
-  "size": 88841518,
-  "releasePage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v3.0.0",
-  "notes": "Rollin Cue Generator v3.0.0 — Mix Blueprint Pro upgrades (Exact Optimal DP + Or-Opt/2-Opt set solver, Opener & Closer pinning, Artist Separation, joint Mix-Out/Mix-In optimizer with vocal/bass clash heatmap & Joint Auto-Fix, ±1 semitone Key-Shift rescue, 4-bar quick cuts, Smart Outro Loops written to Engine DJ saved loops, Library Bridge-Track Finder, automated 3-band EQ / Bass-Swap / Filter Dual Deck preview, and '(Mix Blueprint)' default save names), plus fixed online updates and maximized startup keeping the top bar."
+  "version": "3.1.0",
+  "buildTime": "2026-12-16T23:01:08.765Z",
+  "url": "Rollin Cue Generator Setup 3.1.0.exe",
+  "sha256": "1da510ff74c8d22cc9fc6de967549124ae2eb582fec51635d1aab8ef905f3777",
+  "size": 932133,
+  "releasePage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases",
+  "notes": "Rollin Cue Generator v3.0.0 — Fixed online updates (Electron main-process fetch + Node HTTPS redirect fallback, live download progress, same-version build refresh detection, and cross-origin download fix), plus Mix Blueprint workspace with Load Mix into Dual Decks preview and maximized startup keeping the top bar."
 }
-

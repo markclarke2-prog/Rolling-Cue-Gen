@@ -147,6 +147,7 @@ import {
   ensureDesktopDefaultUpdateFolder,
   findDesktopUpdatesInFolder,
   isUpdatePackageFilename,
+  openDesktopExternalUrl,
   openDesktopUpdateFolder,
   parseUpdateJson,
   resolveOnlineDownloadUrl,
@@ -342,6 +343,13 @@ export default function App() {
   const [showFolderUpdateModal, setShowFolderUpdateModal] = useState<boolean>(false);
   const [showShortcutsModal, setShowShortcutsModal] = useState<boolean>(false);
   const [savedBrowserUpdateName, setSavedBrowserUpdateName] = useState<string>('');
+  const [updateDownloadProgress, setUpdateDownloadProgress] = useState<{
+    version: string;
+    filename: string;
+    receivedBytes: number;
+    totalBytes: number;
+    percent: number;
+  } | null>(null);
 
   // Hidden file inputs for universal browser compatibility
   const dbInputRef = useRef<HTMLInputElement | null>(null);
@@ -356,8 +364,13 @@ export default function App() {
 
   // Helper to show modal alerts/confirms
   const showAlert = useCallback(
-    (title: string, message: string, kind: 'info' | 'warning' | 'error' = 'info') => {
-      setDialog({ title, message, kind });
+    (
+      title: string,
+      message: string,
+      kind: 'info' | 'warning' | 'error' = 'info',
+      opts?: { actionHref?: string; actionLabel?: string }
+    ) => {
+      setDialog({ title, message, kind, ...opts });
     },
     []
   );
@@ -366,7 +379,13 @@ export default function App() {
     (
       title: string,
       message: string,
-      options?: { confirmLabel?: string; danger?: boolean }
+      options?: {
+        confirmLabel?: string;
+        cancelLabel?: string;
+        danger?: boolean;
+        actionHref?: string;
+        actionLabel?: string;
+      }
     ): Promise<boolean> => {
       return new Promise((resolve) => {
         setDialog({
@@ -374,7 +393,10 @@ export default function App() {
           message,
           kind: 'confirm',
           confirmLabel: options?.confirmLabel || 'Yes',
+          cancelLabel: options?.cancelLabel,
           danger: options?.danger,
+          actionHref: options?.actionHref,
+          actionLabel: options?.actionLabel,
           onConfirm: () => resolve(true),
           onCancel: () => resolve(false),
         });
@@ -642,7 +664,15 @@ export default function App() {
               );
               if (go && dlUrl) {
                 if (isDesktopApp()) {
-                  setStatus(`Downloading v${res.version} to update folder...`);
+                  const verLabel = res.version || APP_VERSION;
+                  setStatus(`Downloading v${verLabel} to update folder...`);
+                  setUpdateDownloadProgress({
+                    version: verLabel,
+                    filename: '',
+                    receivedBytes: 0,
+                    totalBytes: 0,
+                    percent: 0,
+                  });
                   const unsubProgress = subscribeDesktopUpdateDownloadProgress((p) => {
                     const mbGot = (p.receivedBytes / (1024 * 1024)).toFixed(1);
                     const mbTot =
@@ -650,7 +680,14 @@ export default function App() {
                         ? ` / ${(p.totalBytes / (1024 * 1024)).toFixed(1)} MB`
                         : ' MB';
                     const pct = p.percent >= 0 ? ` ${p.percent}%` : '';
-                    setStatus(`Downloading v${res.version}...${pct} (${mbGot}${mbTot})`);
+                    setStatus(`Downloading v${verLabel}...${pct} (${mbGot}${mbTot})`);
+                    setUpdateDownloadProgress({
+                      version: verLabel,
+                      filename: p.filename || '',
+                      receivedBytes: p.receivedBytes,
+                      totalBytes: p.totalBytes,
+                      percent: p.percent,
+                    });
                   });
                   let saved;
                   try {
@@ -662,9 +699,10 @@ export default function App() {
                     );
                   } finally {
                     unsubProgress();
+                    setUpdateDownloadProgress(null);
                   }
                   if (saved?.ok && saved.filePath) {
-                    setStatus(`Downloaded v${res.version} to ${saved.filePath}`);
+                    setStatus(`Downloaded v${verLabel} to ${saved.filePath}`);
                     const runNow = await askConfirm(
                       'Update downloaded',
                       `Saved ${saved.filename || 'update'} in:\n${saved.folderPath}${
@@ -673,12 +711,41 @@ export default function App() {
                       { confirmLabel: 'Open update' }
                     );
                     if (runNow) {
-                      await runDesktopUpdateInstaller(saved.filePath);
+                      const launchRes = await runDesktopUpdateInstaller(saved.filePath);
+                      if (!launchRes.launched) {
+                        await openDesktopUpdateFolder(saved.folderPath);
+                        showAlert(
+                          'Open update installer',
+                          `Could not auto-launch the installer (${launchRes.error || 'Windows blocked auto-start'}).\n\nYour update folder has been opened — double-click:\n${saved.filename || saved.filePath}`,
+                          'warning'
+                        );
+                      }
+                    }
+                    return;
+                  }
+                  if (saved?.error) {
+                    setStatus('Update download failed.');
+                    const openInBrowser = await askConfirm(
+                      'Download update',
+                      `${saved.error}\n\nWould you like to download v${verLabel} directly in your web browser instead?`,
+                      { confirmLabel: 'Download in browser' }
+                    );
+                    if (openInBrowser) {
+                      const opened = await openDesktopExternalUrl(dlUrl);
+                      if (!opened) {
+                        await triggerOnlinePackageDownload(dlUrl, undefined, res.fallbackUrls);
+                      }
                     }
                     return;
                   }
                 }
                 await triggerOnlinePackageDownload(dlUrl, undefined, res.fallbackUrls);
+                showAlert(
+                  'Update download started',
+                  `Downloading v${res.version} update package.\n\nIf your browser or embedded preview blocked the automatic download, click Direct Download below.`,
+                  'info',
+                  { actionHref: dlUrl, actionLabel: 'Direct Download' }
+                );
               }
             }
           })
@@ -3948,8 +4015,16 @@ export default function App() {
 
     const executeOnlineDownload = async () => {
       if (!dlUrl) return;
+      const verLabel = res.version || APP_VERSION;
       if (isDesktopApp()) {
-        setStatus(`Downloading v${res.version} to update folder...`);
+        setStatus(`Downloading v${verLabel} to update folder...`);
+        setUpdateDownloadProgress({
+          version: verLabel,
+          filename: '',
+          receivedBytes: 0,
+          totalBytes: 0,
+          percent: 0,
+        });
         const unsubProgress = subscribeDesktopUpdateDownloadProgress((p) => {
           const mbGot = (p.receivedBytes / (1024 * 1024)).toFixed(1);
           const mbTot =
@@ -3957,7 +4032,14 @@ export default function App() {
               ? ` / ${(p.totalBytes / (1024 * 1024)).toFixed(1)} MB`
               : ' MB';
           const pct = p.percent >= 0 ? ` ${p.percent}%` : '';
-          setStatus(`Downloading v${res.version}...${pct} (${mbGot}${mbTot})`);
+          setStatus(`Downloading v${verLabel}...${pct} (${mbGot}${mbTot})`);
+          setUpdateDownloadProgress({
+            version: verLabel,
+            filename: p.filename || '',
+            receivedBytes: p.receivedBytes,
+            totalBytes: p.totalBytes,
+            percent: p.percent,
+          });
         });
         let saved;
         try {
@@ -3969,12 +4051,13 @@ export default function App() {
           );
         } finally {
           unsubProgress();
+          setUpdateDownloadProgress(null);
         }
         if (saved?.ok && saved.filePath) {
           if (saved.folderPath && saved.folderPath !== cfg.update_folder) {
             persistConfig({ update_folder: saved.folderPath });
           }
-          setStatus(`Downloaded v${res.version} to ${saved.filePath}`);
+          setStatus(`Downloaded v${verLabel} to ${saved.filePath}`);
           const shaLine =
             saved.sha256Match === true
               ? '\n\nSHA-256 verified.'
@@ -3987,13 +4070,31 @@ export default function App() {
             { confirmLabel: 'Open update' }
           );
           if (runNow) {
-            await runDesktopUpdateInstaller(saved.filePath);
+            const launchRes = await runDesktopUpdateInstaller(saved.filePath);
+            if (!launchRes.launched) {
+              await openDesktopUpdateFolder(saved.folderPath);
+              showAlert(
+                'Open update installer',
+                `Could not auto-launch the installer (${launchRes.error || 'Windows blocked auto-start'}).\n\nYour update folder has been opened — double-click:\n${saved.filename || saved.filePath}`,
+                'warning'
+              );
+            }
           }
           return;
         }
         if (saved?.error) {
           setStatus('Update download failed.');
-          showAlert('Download update', saved.error, 'warning');
+          const openInBrowser = await askConfirm(
+            'Download update',
+            `${saved.error}\n\nWould you like to download v${verLabel} directly in your web browser instead?`,
+            { confirmLabel: 'Download in browser' }
+          );
+          if (openInBrowser) {
+            const opened = await openDesktopExternalUrl(dlUrl);
+            if (!opened) {
+              await triggerOnlinePackageDownload(dlUrl, undefined, res.fallbackUrls);
+            }
+          }
           return;
         }
       }
@@ -4001,8 +4102,14 @@ export default function App() {
       const mode = await triggerOnlinePackageDownload(dlUrl, undefined, res.fallbackUrls);
       setStatus(
         mode === 'downloaded'
-          ? `Downloaded update v${res.version}`
-          : `Opened update download: v${res.version}`
+          ? `Downloaded update v${verLabel}`
+          : `Opened update download: v${verLabel}`
+      );
+      showAlert(
+        'Update download ready',
+        `Download triggered for Rollin Cue Generator v${verLabel}.\n\nIf your browser or preview window blocked the automatic download, click Direct Download below.`,
+        'info',
+        { actionHref: dlUrl, actionLabel: 'Direct Download' }
       );
     };
 
@@ -6809,7 +6916,8 @@ export default function App() {
           savedBrowserUpdateName={savedBrowserUpdateName}
           onLearnStyle={handleLearnMyStyle}
           onUsbUpdate={handleUpdateFromFolder}
-          onNotify={(title, message, tone) => showAlert(title, message, tone)}
+          onNotify={(title, message, tone, opts) => showAlert(title, message, tone, opts)}
+          onAskConfirm={askConfirm}
           onSaved={(newCfg) => {
             setCfg(newCfg);
             if (newCfg.db_path) setDbPath(newCfg.db_path);
@@ -7063,6 +7171,29 @@ export default function App() {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {updateDownloadProgress && (
+        <div className="fixed bottom-9 right-4 z-[55] w-[360px] max-w-[calc(100vw-2rem)] rounded-lg bg-[#ffffff] dark:bg-[#161f2e] border border-[#0891b2]/50 dark:border-cyan-700 shadow-2xl p-3">
+          <WorkspaceProgressBar
+            compact
+            tone="emerald"
+            label={`Downloading Update v${updateDownloadProgress.version}`}
+            done={
+              updateDownloadProgress.percent >= 0
+                ? updateDownloadProgress.percent
+                : Math.min(95, Math.max(10, Math.round((updateDownloadProgress.receivedBytes / (90 * 1024 * 1024)) * 100)))
+            }
+            total={100}
+            detail={`${
+              updateDownloadProgress.filename || `v${updateDownloadProgress.version}`
+            } (${(updateDownloadProgress.receivedBytes / (1024 * 1024)).toFixed(1)}${
+              updateDownloadProgress.totalBytes > 0
+                ? ` / ${(updateDownloadProgress.totalBytes / (1024 * 1024)).toFixed(1)} MB`
+                : ' MB'
+            })`}
+          />
         </div>
       )}
 

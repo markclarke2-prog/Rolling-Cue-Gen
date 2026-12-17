@@ -6,6 +6,8 @@ export interface DialogState {
   kind: 'info' | 'warning' | 'error' | 'confirm';
   confirmLabel?: string;
   cancelLabel?: string;
+  actionHref?: string;
+  actionLabel?: string;
   danger?: boolean;
   onConfirm?: () => void;
   onCancel?: () => void;
@@ -55,7 +57,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({ dialog, onClose }) =
         <div className="flex-1 min-h-0 px-5 py-4 text-[13px] text-[#141b26] dark:text-slate-200 whitespace-pre-wrap leading-relaxed overflow-y-auto">
           {dialog.message}
         </div>
-        <div className="px-5 py-3 bg-[#f4f6fa] dark:bg-[#111827] border-t border-[#e2e8f0] dark:border-slate-700 flex justify-end gap-2 shrink-0">
+        <div className="px-5 py-3 bg-[#f4f6fa] dark:bg-[#111827] border-t border-[#e2e8f0] dark:border-slate-700 flex flex-wrap justify-end gap-2 shrink-0">
           {isConfirm && (
             <button
               type="button"
@@ -64,6 +66,19 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({ dialog, onClose }) =
             >
               {dialog.cancelLabel || 'Cancel'}
             </button>
+          )}
+          {dialog.actionHref && (
+            <a
+              href={dialog.actionHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={() => {
+                onClose();
+              }}
+              className="inline-flex items-center px-4 py-1.5 rounded bg-[#0284c7] hover:bg-[#0369a1] text-white text-[13px] font-semibold cursor-pointer transition-colors no-underline"
+            >
+              {dialog.actionLabel || 'Direct Download'}
+            </a>
           )}
           <button
             type="button"
@@ -75,10 +90,12 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({ dialog, onClose }) =
             className={`px-4 py-1.5 rounded text-[13px] font-semibold cursor-pointer transition-colors ${
               dialog.danger
                 ? 'bg-[#fee2e2] hover:bg-[#fecaca] dark:bg-red-950/60 dark:hover:bg-red-900/70 border border-[#fca5a5] dark:border-red-700 text-[#b91c1c] dark:text-red-300'
+                : dialog.actionHref && !isConfirm
+                ? 'bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100'
                 : 'bg-[#0891b2] hover:bg-[#0e7490] text-white'
             }`}
           >
-            {isConfirm ? dialog.confirmLabel || 'Yes' : 'OK'}
+            {isConfirm ? dialog.confirmLabel || 'Yes' : dialog.actionHref ? 'Close' : 'OK'}
           </button>
         </div>
       </div>

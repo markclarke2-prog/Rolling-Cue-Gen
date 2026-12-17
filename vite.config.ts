@@ -11,7 +11,7 @@ import {buildInstallerKitZip} from './scripts/installerZip';
 export default defineConfig(() => {
   const rootPkgPath = path.resolve(__dirname, 'package.json');
   const rootPkg = JSON.parse(fs.readFileSync(rootPkgPath, 'utf8'));
-  const appVersion = String(rootPkg.version || '3.0.0');
+  const appVersion = String(rootPkg.version || '3.1.0');
   const buildTimeIso = new Date().toISOString();
 
   const syncInstallerVersion = () => {
@@ -177,7 +177,7 @@ export default defineConfig(() => {
             // Only update update.json to point at the .zip if a Windows .exe installer isn't already present here
             const hasExe = fs.existsSync(path.join(targetDir, exeName));
             const manifestPath = path.join(targetDir, 'update.json');
-            const defaultNotes = `Rollin Cue Generator v${appVersion} — Mix Blueprint Pro upgrades (Exact Optimal DP + Or-Opt/2-Opt set solver, Opener & Closer pinning, Artist Separation, joint Mix-Out/Mix-In optimizer with vocal/bass clash heatmap & Joint Auto-Fix, ±1 semitone Key-Shift rescue, 4-bar quick cuts, Smart Outro Loops written to Engine DJ saved loops, Library Bridge-Track Finder, automated 3-band EQ / Bass-Swap / Filter Dual Deck preview, and '(Mix Blueprint)' default save names), plus fixed online updates and maximized startup keeping the top bar.`;
+            const defaultNotes = `Rollin Cue Generator v${appVersion} — Major Online Updater Reliability Fix (Node HTTPS + Electron net.fetch fallback, 35s stall watchdog, Windows Defender rename retry, safe missing-folder fallback, clean installer launch handoff, Desktop .exe priority, live download progress bar, direct clickable browser download links, and synced CI build timestamps), plus Mix Blueprint Pro upgrades & '(Mix Blueprint)' default save names.`;
             let existingNotes = defaultNotes;
             let existingReleasePage =
               'https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases';

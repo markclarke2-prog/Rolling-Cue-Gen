@@ -37,6 +37,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke('updater:runInstaller', installerPath),
   openUpdateFolder: (folderPath) =>
     ipcRenderer.invoke('updater:openFolder', folderPath),
+  openExternalUrl: (url) =>
+    ipcRenderer.invoke('updater:openExternal', url),
   fetchOnlineText: (url, accept) =>
     ipcRenderer.invoke('updater:fetchText', { url, accept }),
   downloadUpdateToFolder: (downloadUrl, folderPath, expectedSha256, fallbackUrls) =>

@@ -125,8 +125,8 @@ export function isSameVersionBuildNewer(
   const remoteMs = Date.parse(candidateBuildTime);
   const localMs = Date.parse(localBuildTime);
   if (!Number.isFinite(remoteMs) || !Number.isFinite(localMs)) return false;
-  // Require at least 90s difference so a newly compiled build never flags itself
-  return remoteMs > localMs + 90_000;
+  // Require at least 10 minutes difference so a CI build duration never causes a false self-update loop
+  return remoteMs > localMs + 10 * 60 * 1000;
 }
 
 export function parseUpdateJson(raw: string, localName?: string): UpdateCheckResult {
@@ -535,17 +535,17 @@ export async function checkUpdatesOnline(url: string): Promise<UpdateCheckResult
     const vb = b.res.version || '0.0.0';
     if (isNewer(va, vb)) return -1;
     if (isNewer(vb, va)) return 1;
-    // Same version: prefer newer buildTime timestamp
-    const ta = a.res.buildTime ? Date.parse(a.res.buildTime) : 0;
-    const tb = b.res.buildTime ? Date.parse(b.res.buildTime) : 0;
-    if (Number.isFinite(ta) && Number.isFinite(tb) && Math.abs(ta - tb) > 5000) {
-      return tb - ta;
-    }
-    // On Desktop, prefer sources that provide a Windows .exe/.msi installer
+    // On Desktop, always prefer sources that provide a Windows .exe/.msi installer over a .zip
     if (desktopMode) {
       const aExe = /\.(exe|msi)(\?|$)/i.test(a.res.url || '') ? 1 : 0;
       const bExe = /\.(exe|msi)(\?|$)/i.test(b.res.url || '') ? 1 : 0;
       if (aExe !== bExe) return bExe - aExe;
+    }
+    // Same version & package type: prefer newer buildTime timestamp
+    const ta = a.res.buildTime ? Date.parse(a.res.buildTime) : 0;
+    const tb = b.res.buildTime ? Date.parse(b.res.buildTime) : 0;
+    if (Number.isFinite(ta) && Number.isFinite(tb) && Math.abs(ta - tb) > 5000) {
+      return tb - ta;
     }
     return b.priority - a.priority;
   });
@@ -695,6 +695,14 @@ export async function triggerOnlinePackageDownload(
   // and serve Content-Disposition: attachment. Use target="_blank" so embedded iframes
   // never hit X-Frame-Options: deny and the running SPA is never unloaded.
   const firstUrl = candidates[0] || '';
+  if (isDesktopApp() && firstUrl && window.electronAPI?.openExternalUrl) {
+    try {
+      const opened = await window.electronAPI.openExternalUrl(firstUrl);
+      if (opened?.ok) return 'opened';
+    } catch {
+      // Fall through to anchor fallback
+    }
+  }
   if (/^https?:\/\/github\.com\/[^/]+\/[^/]+\/releases\/download\//i.test(firstUrl)) {
     const cleanName =
       expectedFilename || safeUrlTail(firstUrl) || 'Rollin-Cue-Generator-Setup.exe';
@@ -1232,20 +1240,42 @@ export async function findDesktopUpdatesInFolder(folderPath?: string): Promise<{
   };
 }
 
+export async function openDesktopExternalUrl(url: string): Promise<boolean> {
+  if (!window.electronAPI?.openExternalUrl) return false;
+  try {
+    const res = await window.electronAPI.openExternalUrl(url);
+    return Boolean(res?.ok);
+  } catch {
+    return false;
+  }
+}
+
 export async function runDesktopUpdateInstaller(
   installerPath: string
 ): Promise<{ ok: boolean; launched: boolean; error?: string }> {
   if (!window.electronAPI?.runUpdateInstaller) {
     return { ok: false, launched: false };
   }
-  return window.electronAPI.runUpdateInstaller(installerPath);
+  try {
+    return await window.electronAPI.runUpdateInstaller(installerPath);
+  } catch (e) {
+    return {
+      ok: false,
+      launched: false,
+      error: e instanceof Error ? e.message : String(e),
+    };
+  }
 }
 
 export async function openDesktopUpdateFolder(
   folderPath?: string
 ): Promise<{ folderPath: string; opened: boolean } | null> {
   if (!window.electronAPI?.openUpdateFolder) return null;
-  return window.electronAPI.openUpdateFolder(folderPath);
+  try {
+    return await window.electronAPI.openUpdateFolder(folderPath);
+  } catch {
+    return null;
+  }
 }
 
 export async function downloadDesktopUpdateToFolder(
@@ -1257,12 +1287,20 @@ export async function downloadDesktopUpdateToFolder(
   if (!window.electronAPI?.downloadUpdateToFolder) {
     return null;
   }
-  return window.electronAPI.downloadUpdateToFolder(
-    downloadUrl,
-    folderPath,
-    expectedSha256,
-    fallbackUrls
-  );
+  try {
+    return await window.electronAPI.downloadUpdateToFolder(
+      downloadUrl,
+      folderPath,
+      expectedSha256,
+      fallbackUrls
+    );
+  } catch (e) {
+    return {
+      ok: false,
+      folderPath: folderPath || '',
+      error: e instanceof Error ? e.message : String(e),
+    };
+  }
 }
 
 export function subscribeDesktopUpdateDownloadProgress(

@@ -24,7 +24,10 @@ import {
   checkUpdatesOnline,
   downloadDesktopUpdateToFolder,
   getSameOriginUpdateManifestUrl,
+  openDesktopExternalUrl,
+  openDesktopUpdateFolder,
   resolveOnlineDownloadUrl,
+  runDesktopUpdateInstaller,
   subscribeDesktopUpdateDownloadProgress,
   triggerOnlinePackageDownload,
 } from '../core/updater';
@@ -77,7 +80,23 @@ interface SettingsModalProps {
   savedBrowserUpdateName?: string;
   onLearnStyle: () => Promise<LearnedStyleProfile | null>;
   onUsbUpdate: (folderPath?: string) => void;
-  onNotify: (title: string, message: string, tone?: 'info' | 'warning' | 'error') => void;
+  onNotify: (
+    title: string,
+    message: string,
+    tone?: 'info' | 'warning' | 'error',
+    opts?: { actionHref?: string; actionLabel?: string }
+  ) => void;
+  onAskConfirm?: (
+    title: string,
+    message: string,
+    options?: {
+      confirmLabel?: string;
+      cancelLabel?: string;
+      danger?: boolean;
+      actionHref?: string;
+      actionLabel?: string;
+    }
+  ) => Promise<boolean>;
 }
 
 function templateToText(tpl?: TemplateItem[]): string {
@@ -135,6 +154,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onLearnStyle,
   onUsbUpdate,
   onNotify,
+  onAskConfirm,
 }) => {
   const initial = useMemo(() => loadSettings(), []);
   const initialMik = useMemo(() => ({ ...autocue.DEFAULTS, ...(initial.mik || {}) }), [initial]);
@@ -445,15 +465,51 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               : saved.sha256Match === false
                 ? '\n\nDownloaded directly from official GitHub Releases.'
                 : '';
-          onNotify(
-            'Updates',
-            `Downloaded v${res.version} to your update folder:\n${saved.filePath}${shaLine}\n\nClick "Update from folder..." to install or open it.`,
-            'info'
-          );
+          if (onAskConfirm) {
+            const runNow = await onAskConfirm(
+              'Update downloaded',
+              `Downloaded v${res.version} to your update folder:\n${saved.filePath}${shaLine}\n\nOpen / run the installer now?`,
+              { confirmLabel: 'Open update' }
+            );
+            if (runNow) {
+              const launchRes = await runDesktopUpdateInstaller(saved.filePath);
+              if (!launchRes.launched) {
+                await openDesktopUpdateFolder(saved.folderPath);
+                onNotify(
+                  'Open update installer',
+                  `Could not auto-launch the installer (${launchRes.error || 'Windows blocked auto-start'}).\n\nYour update folder has been opened — double-click:\n${saved.filename || saved.filePath}`,
+                  'warning'
+                );
+              }
+            }
+          } else {
+            onNotify(
+              'Updates',
+              `Downloaded v${res.version} to your update folder:\n${saved.filePath}${shaLine}\n\nClick "Update from folder..." to install or open it.`,
+              'info'
+            );
+          }
           return;
         }
         if (saved?.error) {
-          onNotify('Download Update', saved.error, 'warning');
+          if (onAskConfirm) {
+            const openInBrowser = await onAskConfirm(
+              'Download Update',
+              `${saved.error}\n\nWould you like to download v${res.version} directly in your web browser instead?`,
+              { confirmLabel: 'Download in browser' }
+            );
+            if (openInBrowser) {
+              const opened = await openDesktopExternalUrl(dlUrl);
+              if (!opened) {
+                await triggerOnlinePackageDownload(dlUrl, undefined, res.fallbackUrls);
+              }
+            }
+          } else {
+            onNotify('Download Update', saved.error, 'warning', {
+              actionHref: dlUrl,
+              actionLabel: 'Direct Download',
+            });
+          }
           return;
         }
       }
@@ -476,9 +532,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         `${lead}${
           res.sourceLabel ? ` (${res.sourceLabel})` : ''
         }${buildLine}\n\n${res.notes || ''}${
-          dlUrl ? `\n\nDownloaded from: ${dlUrl}\nUpdate folder: ${activeFolder}` : ''
+          dlUrl
+            ? `\n\nDownloaded from: ${dlUrl}\nUpdate folder: ${activeFolder}\n\nIf your browser blocked the automatic download, click Direct Download below.`
+            : ''
         }`,
-        'info'
+        'info',
+        dlUrl ? { actionHref: dlUrl, actionLabel: 'Direct Download' } : undefined
       );
     } finally {
       setModalProgress(null);
@@ -1489,7 +1548,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                {...infoTip('Restore Defaults', 'Resets all settings in this window back to the factory v3.0 defaults (save to apply).')}
+                {...infoTip('Restore Defaults', `Resets all settings in this window back to the factory v${APP_VERSION} defaults (save to apply).`)}
                 onClick={restoreDefaults}
                 className="px-3 py-1.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 text-[13px] cursor-pointer whitespace-nowrap shrink-0"
               >
@@ -1497,7 +1556,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </button>
               <button
                 type="button"
-                {...infoTip('Check for Updates', 'Queries the configured update.json manifest and GitHub Releases online to download any newer v3.0 build.')}
+                {...infoTip('Check for Updates', 'Queries the configured update.json manifest and GitHub Releases online to download any newer build.')}
                 onClick={handleCheckNow}
                 className="px-3 py-1.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 text-[13px] cursor-pointer whitespace-nowrap shrink-0"
               >

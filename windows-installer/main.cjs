@@ -606,7 +606,7 @@ function registerEngineIpc() {
   }
 
   function readAppVersionString() {
-    let appVersion = '3.0.0';
+    let appVersion = '3.1.0';
     try {
       const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
       if (pkg && pkg.version) appVersion = String(pkg.version);
@@ -1200,18 +1200,27 @@ function registerEngineIpc() {
     }
     const low = abs.toLowerCase();
     if (low.endsWith('.exe') || low.endsWith('.msi')) {
-      const quitSoon = () => {
+      const exitCleanly = () => {
         setTimeout(() => {
           try {
-            app.quit();
+            stopActiveFolderWatch();
           } catch {
             // ignore
           }
-        }, 450);
+          try {
+            app.exit(0);
+          } catch {
+            try {
+              app.quit();
+            } catch {
+              // ignore
+            }
+          }
+        }, 900);
       };
       const openErr = await shell.openPath(abs);
       if (!openErr) {
-        quitSoon();
+        exitCleanly();
         return { ok: true, launched: true };
       }
       if (low.endsWith('.exe')) {
@@ -1220,9 +1229,10 @@ function registerEngineIpc() {
             cwd: path.dirname(abs),
             detached: true,
             stdio: 'ignore',
+            windowsHide: false,
           });
           child.unref();
-          quitSoon();
+          exitCleanly();
           return { ok: true, launched: true };
         } catch (err) {
           return {
@@ -1243,12 +1253,30 @@ function registerEngineIpc() {
   });
 
   ipcMain.handle('updater:openFolder', async (_event, requestedPath) => {
-    const res = ensureUpdateFolderOnDisk(requestedPath);
+    let res;
+    try {
+      res = ensureUpdateFolderOnDisk(requestedPath);
+    } catch {
+      res = ensureUpdateFolderOnDisk();
+    }
     const errStr = await shell.openPath(res.folderPath);
     return {
       folderPath: res.folderPath,
       opened: !errStr,
     };
+  });
+
+  ipcMain.handle('updater:openExternal', async (_event, rawUrl) => {
+    const clean = String(rawUrl || '').trim();
+    if (!/^https?:\/\//i.test(clean)) {
+      return { ok: false, error: 'Only http/https links can be opened.' };
+    }
+    try {
+      await shell.openExternal(clean);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
   });
 
   function isOfficialGitHubReleaseAssetUrl(rawUrl) {
@@ -1263,7 +1291,7 @@ function registerEngineIpc() {
     const userAgent = `Rollin-Cue-Generator/${readAppVersionString()}`;
 
     return new Promise((resolve, reject) => {
-      const attempt = (currentUrl, remaining) => {
+      const attempt = (currentUrl, remaining, isRedirected) => {
         let parsed;
         try {
           parsed = new URL(currentUrl);
@@ -1276,41 +1304,38 @@ function registerEngineIpc() {
           return;
         }
         const transport = parsed.protocol === 'https:' ? https : http;
-        const req = transport.get(
-          parsed,
-          {
-            headers: {
+        const headers = isRedirected
+          ? { 'User-Agent': userAgent }
+          : {
               'User-Agent': userAgent,
               Accept: accept,
               'Cache-Control': 'no-cache',
-            },
-          },
-          (res) => {
-            const code = Number(res.statusCode || 0);
-            const loc = res.headers && res.headers.location;
-            if ([301, 302, 303, 307, 308].includes(code) && loc) {
-              res.resume();
-              if (remaining <= 0) {
-                reject(new Error('Too many redirects while contacting update server.'));
-                return;
-              }
-              try {
-                const nextUrl = new URL(loc, currentUrl).href;
-                attempt(nextUrl, remaining - 1);
-              } catch (err) {
-                reject(err);
-              }
+            };
+        const req = transport.get(parsed, { headers }, (res) => {
+          const code = Number(res.statusCode || 0);
+          const loc = res.headers && res.headers.location;
+          if ([301, 302, 303, 307, 308].includes(code) && loc) {
+            res.resume();
+            if (remaining <= 0) {
+              reject(new Error('Too many redirects while contacting update server.'));
               return;
             }
-            resolve({ res, finalUrl: currentUrl });
+            try {
+              const nextUrl = new URL(loc, currentUrl).href;
+              attempt(nextUrl, remaining - 1, true);
+            } catch (err) {
+              reject(err);
+            }
+            return;
           }
-        );
+          resolve({ res, finalUrl: currentUrl });
+        });
         req.setTimeout(timeoutMs, () => {
           req.destroy(new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s.`));
         });
         req.on('error', (err) => reject(err));
       };
-      attempt(rawUrl, maxRedirects);
+      attempt(rawUrl, maxRedirects, false);
     });
   }
 
@@ -1407,7 +1432,20 @@ function registerEngineIpc() {
     if (candidates.length === 0) {
       return { ok: false, error: 'Missing download URL.' };
     }
-    const { folderPath } = ensureUpdateFolderOnDisk(payload?.folderPath);
+
+    let folderPath;
+    try {
+      folderPath = ensureUpdateFolderOnDisk(payload?.folderPath).folderPath;
+    } catch (folderErr) {
+      logDesktopCrash('updater:downloadToFolder:folderFallback', folderErr);
+      try {
+        folderPath = ensureUpdateFolderOnDisk().folderPath;
+      } catch {
+        folderPath = path.join(os.tmpdir(), 'Rollin Cue Generator Updates');
+        fs.mkdirSync(folderPath, { recursive: true });
+      }
+    }
+
     let lastError = 'Download failed.';
 
     const emitProgress = (filename, receivedBytes, expectedTotal, force = false) => {
@@ -1432,7 +1470,11 @@ function registerEngineIpc() {
     const streamViaNetFetch = async (candidateUrl, safeName, writer, hash, headBytes) => {
       const fetchFn = net && typeof net.fetch === 'function' ? net.fetch.bind(net) : fetch;
       const controller = new AbortController();
-      const connectTimer = setTimeout(() => controller.abort(), 30000);
+      let stallTimer = setTimeout(() => controller.abort(), 35000);
+      const bumpStall = () => {
+        clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => controller.abort(), 35000);
+      };
       let resp;
       try {
         resp = await fetchFn(candidateUrl, {
@@ -1443,57 +1485,59 @@ function registerEngineIpc() {
             Accept: 'application/octet-stream,*/*',
           },
         });
-      } finally {
-        clearTimeout(connectTimer);
-      }
-      if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status} at ${candidateUrl}`);
-      }
-      const expectedTotal = Number(resp.headers?.get?.('content-length') || 0);
-      let totalBytes = 0;
-      emitProgress(safeName, 0, expectedTotal, true);
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status} at ${candidateUrl}`);
+        }
+        const expectedTotal = Number(resp.headers?.get?.('content-length') || 0);
+        let totalBytes = 0;
+        emitProgress(safeName, 0, expectedTotal, true);
 
-      if (resp.body && typeof resp.body.getReader === 'function') {
-        const reader = resp.body.getReader();
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (!value || value.length === 0) continue;
-          const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-          totalBytes += chunk.length;
-          hash.update(chunk);
-          if (headBytes.length < 4) {
-            for (let b = 0; b < chunk.length && headBytes.length < 4; b += 1) {
-              headBytes.push(chunk[b]);
+        if (resp.body && typeof resp.body.getReader === 'function') {
+          const reader = resp.body.getReader();
+          while (true) {
+            bumpStall();
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value || value.length === 0) continue;
+            const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+            totalBytes += chunk.length;
+            hash.update(chunk);
+            if (headBytes.length < 4) {
+              for (let b = 0; b < chunk.length && headBytes.length < 4; b += 1) {
+                headBytes.push(chunk[b]);
+              }
             }
+            if (!writer.write(chunk)) {
+              await new Promise((resolve, reject) => {
+                writer.once('drain', resolve);
+                writer.once('error', reject);
+              });
+            }
+            emitProgress(safeName, totalBytes, expectedTotal);
           }
-          if (!writer.write(chunk)) {
-            await new Promise((resolve, reject) => {
-              writer.once('drain', resolve);
-              writer.once('error', reject);
-            });
+        } else {
+          bumpStall();
+          const arrBuf = await resp.arrayBuffer();
+          const chunk = Buffer.from(arrBuf);
+          totalBytes = chunk.length;
+          hash.update(chunk);
+          for (let b = 0; b < chunk.length && headBytes.length < 4; b += 1) {
+            headBytes.push(chunk[b]);
           }
-          emitProgress(safeName, totalBytes, expectedTotal);
+          writer.write(chunk);
+          emitProgress(safeName, totalBytes, expectedTotal || totalBytes, true);
         }
-      } else {
-        const arrBuf = await resp.arrayBuffer();
-        const chunk = Buffer.from(arrBuf);
-        totalBytes = chunk.length;
-        hash.update(chunk);
-        for (let b = 0; b < chunk.length && headBytes.length < 4; b += 1) {
-          headBytes.push(chunk[b]);
-        }
-        writer.write(chunk);
         emitProgress(safeName, totalBytes, expectedTotal || totalBytes, true);
+        return totalBytes;
+      } finally {
+        clearTimeout(stallTimer);
       }
-      emitProgress(safeName, totalBytes, expectedTotal || totalBytes, true);
-      return totalBytes;
     };
 
     const streamViaNodeHttps = async (candidateUrl, safeName, writer, hash, headBytes) => {
       const { res } = await nodeRequestWithRedirects(
         candidateUrl,
-        { accept: 'application/octet-stream,*/*', timeoutMs: 120000 },
+        { accept: 'application/octet-stream,*/*', timeoutMs: 35000 },
         10
       );
       const status = Number(res.statusCode || 0);
@@ -1506,7 +1550,23 @@ function registerEngineIpc() {
       emitProgress(safeName, 0, expectedTotal, true);
 
       await new Promise((resolve, reject) => {
+        let stallTimer = setTimeout(() => {
+          res.destroy(new Error('Download stalled for 35s with no data received.'));
+        }, 35000);
+        const resetStall = () => {
+          clearTimeout(stallTimer);
+          stallTimer = setTimeout(() => {
+            res.destroy(new Error('Download stalled for 35s with no data received.'));
+          }, 35000);
+        };
+        const finish = (err) => {
+          clearTimeout(stallTimer);
+          if (err) reject(err);
+          else resolve();
+        };
+
         res.on('data', (chunk) => {
+          resetStall();
           totalBytes += chunk.length;
           hash.update(chunk);
           if (headBytes.length < 4) {
@@ -1522,12 +1582,36 @@ function registerEngineIpc() {
         });
         res.on('end', () => {
           emitProgress(safeName, totalBytes, expectedTotal || totalBytes, true);
-          resolve();
+          finish();
         });
-        res.on('error', reject);
-        writer.once('error', reject);
+        res.on('error', finish);
+        writer.once('error', finish);
       });
       return totalBytes;
+    };
+
+    const finalizeFile = async (partPath, targetPath) => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          if (fs.existsSync(targetPath)) {
+            try {
+              fs.unlinkSync(targetPath);
+            } catch {
+              // file may be locked by Windows Defender or previous installer
+            }
+          }
+          fs.renameSync(partPath, targetPath);
+          return targetPath;
+        } catch {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      }
+      // Fallback: keep downloaded package under a fresh non-colliding filename
+      const ext = path.extname(targetPath);
+      const base = targetPath.slice(0, targetPath.length - ext.length);
+      const altPath = `${base}-${Date.now()}${ext}`;
+      fs.renameSync(partPath, altPath);
+      return altPath;
     };
 
     for (let i = 0; i < candidates.length; i += 1) {
@@ -1544,9 +1628,9 @@ function registerEngineIpc() {
       const safeName =
         rawName.replace(/[<>:"/\\|?*]+/g, '_') || 'Rollin-Cue-Generator-update.zip';
       const filePath = path.join(folderPath, safeName);
-      const partPath = `${filePath}.part`;
+      const partPath = `${filePath}.${Date.now()}.part`;
 
-      const tryTransport = async (useNodeFallback) => {
+      const tryTransport = async (useNodeHttps) => {
         if (fs.existsSync(partPath)) {
           try { fs.unlinkSync(partPath); } catch { /* ignore */ }
         }
@@ -1554,7 +1638,7 @@ function registerEngineIpc() {
         const headBytes = [];
         const writer = fs.createWriteStream(partPath);
         try {
-          const totalBytes = useNodeFallback
+          const totalBytes = useNodeHttps
             ? await streamViaNodeHttps(candidateUrl, safeName, writer, hash, headBytes)
             : await streamViaNetFetch(candidateUrl, safeName, writer, hash, headBytes);
           await new Promise((resolve, reject) => {
@@ -1571,12 +1655,13 @@ function registerEngineIpc() {
       };
 
       try {
+        // Prefer Node https first for direct GitHub Releases streaming; fall back to Electron net.fetch (OS proxy/VPN)
         let dlResult;
         try {
-          dlResult = await tryTransport(false);
-        } catch (firstErr) {
-          logDesktopCrash('updater:downloadToFolder:netFetchFallback', firstErr);
           dlResult = await tryTransport(true);
+        } catch (firstErr) {
+          logDesktopCrash('updater:downloadToFolder:nodeHttpsFallback', firstErr);
+          dlResult = await tryTransport(false);
         }
 
         const { totalBytes, headBytes, actualSha } = dlResult;
@@ -1603,8 +1688,6 @@ function registerEngineIpc() {
           if (actualSha === expectedSha256) {
             sha256Match = true;
           } else if (isOfficialGitHubReleaseAssetUrl(candidateUrl)) {
-            // raw.githubusercontent.com caches update.json for up to 5 minutes after a re-upload (--clobber).
-            // The official GitHub Releases HTTPS binary has valid PE/ZIP magic bytes, so keep it rather than deleting it.
             sha256Match = false;
           } else {
             try { fs.unlinkSync(partPath); } catch { /* ignore */ }
@@ -1613,15 +1696,12 @@ function registerEngineIpc() {
           }
         }
 
-        if (fs.existsSync(filePath)) {
-          try { fs.unlinkSync(filePath); } catch { /* ignore */ }
-        }
-        fs.renameSync(partPath, filePath);
+        const finalFilePath = await finalizeFile(partPath, filePath);
         return {
           ok: true,
-          filePath,
+          filePath: finalFilePath,
           folderPath,
-          filename: safeName,
+          filename: path.basename(finalFilePath),
           usedUrl: candidateUrl,
           usedFallback,
           sha256Match,

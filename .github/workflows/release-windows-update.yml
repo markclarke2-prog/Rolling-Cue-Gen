@@ -98,7 +98,11 @@ jobs:
           }
           $relPage = if ($relJson.url) { $relJson.url } else { "https://github.com/$repo/releases/tag/$tag" }
 
-          $buildTime = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+          $buildTime = if ($existing -and $existing.buildTime) {
+            [string]$existing.buildTime
+          } else {
+            (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+          }
           $manifest = [ordered]@{
             version = $ver
             buildTime = $buildTime
@@ -111,13 +115,16 @@ jobs:
           $json = ($manifest | ConvertTo-Json -Depth 4) + "`n"
           Set-Content -Path "updates/update.json" -Value $json -Encoding utf8NoBOM
           Set-Content -Path "public/updates/update.json" -Value $json -Encoding utf8NoBOM
+          if (Test-Path "windows-installer/updates") {
+            Set-Content -Path "windows-installer/updates/update.json" -Value $json -Encoding utf8NoBOM
+          }
 
       - name: Commit updated update.json back to main
         shell: pwsh
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add updates/update.json public/updates/update.json
+          git add updates/update.json public/updates/update.json windows-installer/updates/update.json
           $staged = git diff --cached --name-only
           if ($staged) {
             git commit -m "chore(release): publish online update manifest v${{ steps.meta.outputs.version }} [skip ci]"

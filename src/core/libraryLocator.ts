@@ -94,6 +94,7 @@ export interface ElectronEngineAPI {
   openUpdateFolder?: (
     folderPath?: string
   ) => Promise<{ folderPath: string; opened: boolean } | null>;
+  openExternalUrl?: (url: string) => Promise<{ ok: boolean; error?: string }>;
   fetchOnlineText?: (
     url: string,
     accept?: string
