@@ -1,10 +1,10 @@
 {
-  "version": "3.1.0",
-  "buildTime": "12/17/2026 00:05:26",
-  "url": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/download/v3.1.0/Rollin.Cue.Generator.Setup.3.1.0.exe",
-  "sha256": "ac45fd6e2e5093e179a795ccc1c2b280c370ab3e7d1c38fd11985ab8e361c2ac",
-  "size": 88848104,
-  "releasePage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v3.1.0",
-  "notes": "Rollin Cue Generator v3.1.0 — Major Online Updater Reliability Fix (Node HTTPS + Electron net.fetch fallback, 35s stall watchdog, Windows Defender rename retry, safe missing-folder fallback, clean installer launch handoff, Desktop .exe priority, live download progress bar, direct clickable browser download links, and synced CI build timestamps), plus Mix Blueprint Pro upgrades & '(Mix Blueprint)' default save names."
+  "version": "3.2.0",
+  "buildTime": "12/17/2026 00:35:19",
+  "url": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/download/v3.2.0/Rollin.Cue.Generator.Setup.3.2.0.exe",
+  "sha256": "983653e1ea2c81d01102c4d1ec0207ea2b3553e7d73d0e58bc2c28e9dc08c572",
+  "size": 88859509,
+  "releasePage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v3.2.0",
+  "notes": "Rollin Cue Generator v3.2.0 — Tightly Beatmatched Mix Blueprint Preview (analyzed BPM tempo & key lock, startup-latency compensation, continuous proportional phase-lock controller, beat-exact EQ/bass-swap & loops, smooth solo tempo glide, and 1-click auto-play) plus a cleaned & polished Mix Blueprint workspace with collapsible Mix Rules tray and streamlined Save & Export bar."
 }
 
