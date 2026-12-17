@@ -4,12 +4,15 @@ import {
   ArrowDown,
   ArrowUp,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Disc3,
   Download,
   FileText,
   GitMerge,
+  Link2,
   ListMusic,
   Music2,
   Play,
@@ -701,9 +704,10 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
   const [bridgeCandidates, setBridgeCandidates] = useState<BridgeTrackSuggestion[]>([]);
   const [insertingBridgeId, setInsertingBridgeId] = useState<number | null>(null);
 
-  // Auto-load next track during preview
+  // Auto-load next track during preview & collapsible Mix Rules tray
   const [autoLoadNext, setAutoLoadNext] = useState<boolean>(true);
   const [autoJumpAtMixOut, setAutoJumpAtMixOut] = useState<boolean>(false);
+  const [showMixRules, setShowMixRules] = useState<boolean>(true);
   const lastHandledEndNonceRef = useRef<number>(previewEndedNonce);
   const lastMixOutJumpKeyRef = useRef<string>('');
   const queueIdSeqRef = useRef<number>(1);
@@ -802,7 +806,7 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
   }, [blueprint, externalActiveTransitionIdx]);
 
   const buildDualDeckQueue = useCallback(
-    (startIndex: number): BlueprintMixQueue | null => {
+    (startIndex: number, autoPlay = false): BlueprintMixQueue | null => {
       if (!blueprint || blueprint.entries.length < 2) return null;
       const steps = blueprint.entries.map((entry, idx) => {
         const incoming = idx > 0 ? blueprint.transitions[idx - 1] : null;
@@ -811,6 +815,7 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
         const barSec = (60 / bpm) * 4;
         return {
           track: entry.item.track,
+          bpm,
           mixInSec: incoming ? incoming.mixIn.sec : 0,
           mixOutSec: outgoing
             ? outgoing.mixOut.sec
@@ -818,6 +823,8 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
           overlapSec: outgoing ? outgoing.overlapSec : 16,
           mixInBar: incoming ? incoming.mixIn.bar : 1,
           mixOutBar: outgoing ? outgoing.mixOut.bar : undefined,
+          mixInBeat: incoming ? incoming.mixIn.beat : 0,
+          mixOutBeat: outgoing ? outgoing.mixOut.beat : undefined,
           overlapBars: outgoing ? outgoing.overlapBars : undefined,
           style: outgoing ? outgoing.style : undefined,
           styleLabel: outgoing ? TRANSITION_STYLE_META[outgoing.style].shortLabel : undefined,
@@ -835,14 +842,15 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
         playlistName: blueprint.playlistName,
         steps,
         startIndex: Math.max(0, Math.min(steps.length - 2, startIndex)),
+        autoPlay,
       };
     },
     [blueprint]
   );
 
   const handleLoadMixIntoDualDecks = useCallback(
-    (startIndex = 0) => {
-      const q = buildDualDeckQueue(startIndex);
+    (startIndex = 0, autoPlay = false) => {
+      const q = buildDualDeckQueue(startIndex, autoPlay);
       if (!q) {
         onAlert(
           'Need at Least 2 Tracks',
@@ -962,6 +970,7 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
       setBridgePanelForKey(null);
       setBridgeCandidates([]);
       setActiveTransitionIdx(0);
+      setShowMixRules(false);
       if (selectedPlaylist) {
         setSaveTitle(`${selectedPlaylist.title} (Mix Blueprint)`);
       }
@@ -1229,22 +1238,27 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
   }, [blueprint, onStatus, saveTitle, selectedPlaylist]);
 
   const customOverrideCount = Object.keys(overrides).length;
+  const activeCurveLabel =
+    MIX_CURVE_OPTIONS.find((o) => o.id === curve)?.label || 'Warm → Peak';
+  const rulesExpanded = !blueprint || showMixRules;
 
   return (
     <div className="flex-1 min-h-0 flex flex-col bg-[#f5f7fb] dark:bg-slate-950 text-[#182232] dark:text-slate-100 overflow-hidden">
-      {/* Top Planner Control Strip */}
-      <div className="px-4 py-2.5 bg-white dark:bg-slate-900 border-b border-[#d6deea] dark:border-slate-800 shrink-0 space-y-2">
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <div className="flex items-center gap-1.5 pr-1">
-              <GitMerge className="w-4 h-4 text-[#0e7490] dark:text-cyan-400" />
-              <span className="text-[13px] font-bold tracking-tight">Mix Blueprint</span>
+      {/* Top Planner Header: Clean Single-Row Primary Bar + Collapsible Mix Rules Tray */}
+      <div className="bg-white dark:bg-slate-900 border-b border-[#d6deea] dark:border-slate-800 shrink-0">
+        <div className="px-4 py-2 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+            <div className="flex items-center gap-1.5 pr-2 border-r border-[#e2e8f0] dark:border-slate-800">
+              <GitMerge className="w-4 h-4 text-[#0e7490] dark:text-cyan-400 shrink-0" />
+              <span className="text-[13px] font-bold tracking-tight whitespace-nowrap">
+                Mix Blueprint
+              </span>
             </div>
 
             {/* Source Playlist Picker */}
-            <div className="flex items-center gap-1.5">
-              <label className="text-[11.5px] font-medium text-[#526077] dark:text-slate-400">
-                Playlist:
+            <div className="flex items-center gap-1.5 min-w-0">
+              <label className="text-[11.5px] font-medium text-[#526077] dark:text-slate-400 shrink-0">
+                Playlist
               </label>
               <select
                 value={selectedPlaylistId ?? ''}
@@ -1256,7 +1270,7 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                   'Source Engine DJ Playlist',
                   'Pick any synced Engine DJ playlist to calculate an optimal mix order and exact Mix-Out / Mix-In cue points for every transition.'
                 )}
-                className="h-7 px-2 rounded border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[12px] font-medium max-w-[230px]"
+                className="h-7 px-2.5 rounded-md border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[12px] font-medium max-w-[240px]"
               >
                 {leafPlaylists.length === 0 ? (
                   <option value="">No playlists loaded</option>
@@ -1268,21 +1282,77 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                   ))
                 )}
               </select>
-              <span className="text-[11px] font-mono-num text-[#64748b] dark:text-slate-400">
+              <span className="px-1.5 py-0.5 rounded bg-[#f1f5f9] dark:bg-slate-800 text-[11px] font-mono-num font-semibold text-[#475569] dark:text-slate-300 whitespace-nowrap">
                 {playlistTracks.length} track{playlistTracks.length === 1 ? '' : 's'}
               </span>
             </div>
 
-            {/* Energy Curve */}
+            {/* Collapsible Mix Rules Toggle */}
+            {blueprint && (
+              <button
+                type="button"
+                onClick={() => setShowMixRules((v) => !v)}
+                {...infoTip(
+                  'Mix Rules & Pinning Options',
+                  'Expand or hide Energy Arc, Harmonic Key Rule, Max BPM jump, Opener/Closer pinning, and Artist Separation controls.'
+                )}
+                className={`h-7 px-2.5 rounded-md border text-[11.5px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap ${
+                  rulesExpanded
+                    ? 'bg-[#e0f2fe] dark:bg-cyan-950/60 border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-200'
+                    : 'bg-[#f8fafc] dark:bg-slate-800/80 border-[#cbd5e1] dark:border-slate-700 text-[#475569] dark:text-slate-300 hover:bg-[#eef2f7] dark:hover:bg-slate-700'
+                }`}
+              >
+                <Sliders className="w-3 h-3" />
+                <span>
+                  {activeCurveLabel} · ±{maxBpmJumpPct}%
+                  {pinnedOpenerId || pinnedCloserId ? ' · Pinned' : ''}
+                </span>
+                {rulesExpanded ? (
+                  <ChevronUp className="w-3 h-3 opacity-75" />
+                ) : (
+                  <ChevronDown className="w-3 h-3 opacity-75" />
+                )}
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {analyzedItems.length >= 2 && !analyzing && (
+              <button
+                type="button"
+                onClick={handleReoptimizeOrder}
+                {...infoTip(
+                  'Re-Solve Mix Order',
+                  'Instantly re-runs harmonic & energy set ordering using the updated Arc, Key, BPM, or Opener settings without re-scanning audio.'
+                )}
+                className="h-7 px-2.5 rounded-md border border-[#c8d2e1] dark:border-slate-700 bg-[#f8fafc] hover:bg-[#eef2f7] dark:bg-slate-800 dark:hover:bg-slate-700 text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Re-Order
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleAnalyzeAndBuild()}
+              disabled={analyzing || !lib || playlistTracks.length < 2}
+              className="h-7 px-3 rounded-md bg-[#0891b2] hover:bg-[#0e7490] disabled:opacity-45 text-white text-[12px] font-semibold inline-flex items-center gap-1.5 shadow-xs cursor-pointer transition-colors"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              {analyzing ? 'Analysing...' : blueprint ? 'Rebuild Blueprint' : 'Analyse & Build Blueprint'}
+            </button>
+          </div>
+        </div>
+
+        {/* Collapsible Mix Rules Tray */}
+        {rulesExpanded && (
+          <div className="px-4 py-1.5 bg-[#f8fafc] dark:bg-slate-950/60 border-t border-[#e2e8f0] dark:border-slate-800/80 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11.5px]">
             <div className="flex items-center gap-1.5">
-              <label className="text-[11.5px] font-medium text-[#526077] dark:text-slate-400">
-                Arc:
-              </label>
+              <label className="font-medium text-[#526077] dark:text-slate-400">Arc</label>
               <select
                 value={curve}
                 onChange={(e) => setCurve(e.target.value as MixCurveStyle)}
                 disabled={analyzing}
-                className="h-7 px-2 rounded border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[12px]"
+                className="h-6.5 px-2 rounded border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[11.5px]"
               >
                 {MIX_CURVE_OPTIONS.map((opt) => (
                   <option key={opt.id} value={opt.id}>
@@ -1292,16 +1362,13 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
               </select>
             </div>
 
-            {/* Harmonic Rule */}
             <div className="flex items-center gap-1.5">
-              <label className="text-[11.5px] font-medium text-[#526077] dark:text-slate-400">
-                Keys:
-              </label>
+              <label className="font-medium text-[#526077] dark:text-slate-400">Keys</label>
               <select
                 value={harmonicRule}
                 onChange={(e) => setHarmonicRule(e.target.value as HarmonicRuleStyle)}
                 disabled={analyzing}
-                className="h-7 px-2 rounded border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[12px]"
+                className="h-6.5 px-2 rounded border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[11.5px]"
               >
                 {HARMONIC_RULE_OPTIONS.map((opt) => (
                   <option key={opt.id} value={opt.id}>
@@ -1311,16 +1378,13 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
               </select>
             </div>
 
-            {/* BPM Tolerance */}
             <div className="flex items-center gap-1.5">
-              <label className="text-[11.5px] font-medium text-[#526077] dark:text-slate-400">
-                Max BPM:
-              </label>
+              <label className="font-medium text-[#526077] dark:text-slate-400">Max BPM</label>
               <select
                 value={maxBpmJumpPct}
                 onChange={(e) => setMaxBpmJumpPct(Number(e.target.value))}
                 disabled={analyzing}
-                className="h-7 px-1.5 rounded border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[12px] font-mono-num"
+                className="h-6.5 px-1.5 rounded border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[11.5px] font-mono-num"
               >
                 <option value={3}>±3%</option>
                 <option value={5}>±5%</option>
@@ -1330,13 +1394,10 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
               </select>
             </div>
 
-            {/* Pin Opener & Closer + Artist Separation */}
             {playlistTracks.length >= 2 && (
               <>
                 <div className="flex items-center gap-1.5">
-                  <label className="text-[11.5px] font-medium text-[#526077] dark:text-slate-400">
-                    Opener:
-                  </label>
+                  <label className="font-medium text-[#526077] dark:text-slate-400">Opener</label>
                   <select
                     value={pinnedOpenerId ?? ''}
                     onChange={(e) => {
@@ -1345,7 +1406,7 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                       if (v !== null && v === pinnedCloserId) setPinnedCloserId(null);
                     }}
                     disabled={analyzing}
-                    className="h-7 px-2 rounded border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[12px] max-w-[155px]"
+                    className="h-6.5 px-2 rounded border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[11.5px] max-w-[155px]"
                   >
                     <option value="">Auto Opener</option>
                     {playlistTracks.map((t) => (
@@ -1357,9 +1418,7 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                 </div>
 
                 <div className="flex items-center gap-1.5">
-                  <label className="text-[11.5px] font-medium text-[#526077] dark:text-slate-400">
-                    Closer:
-                  </label>
+                  <label className="font-medium text-[#526077] dark:text-slate-400">Closer</label>
                   <select
                     value={pinnedCloserId ?? ''}
                     onChange={(e) => {
@@ -1368,7 +1427,7 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                       if (v !== null && v === pinnedOpenerId) setPinnedOpenerId(null);
                     }}
                     disabled={analyzing}
-                    className="h-7 px-2 rounded border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[12px] max-w-[155px]"
+                    className="h-6.5 px-2 rounded border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[11.5px] max-w-[155px]"
                   >
                     <option value="">Auto Closer</option>
                     {playlistTracks.map((t) => (
@@ -1387,7 +1446,7 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                     'Artist Separation',
                     'Penalizes playing two tracks by the same primary artist back-to-back during set order optimization.'
                   )}
-                  className={`h-7 px-2 rounded border text-[11.5px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap ${
+                  className={`h-6.5 px-2 rounded border text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap ${
                     avoidBackToBackArtist
                       ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-300'
                       : 'bg-white dark:bg-slate-800 border-[#c8d2e1] dark:border-slate-700 text-[#526077] dark:text-slate-300'
@@ -1399,46 +1458,22 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
               </>
             )}
           </div>
-
-          <div className="flex items-center gap-2">
-            {analyzedItems.length >= 2 && !analyzing && (
-              <button
-                type="button"
-                onClick={handleReoptimizeOrder}
-                {...infoTip(
-                  'Re-Solve Mix Order',
-                  'Instantly re-runs harmonic & energy set ordering using the updated Arc, Key, BPM, or Opener settings without re-scanning audio.'
-                )}
-                className="h-7 px-2.5 rounded border border-[#c8d2e1] dark:border-slate-700 bg-[#f8fafc] hover:bg-[#eef2f7] dark:bg-slate-800 dark:hover:bg-slate-700 text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                Re-Order
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => void handleAnalyzeAndBuild()}
-              disabled={analyzing || !lib || playlistTracks.length < 2}
-              className="h-7 px-3 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:opacity-45 text-white text-[12px] font-semibold inline-flex items-center gap-1.5 shadow-sm cursor-pointer"
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              {analyzing ? 'Analysing...' : 'Analyse & Build Mix Blueprint'}
-            </button>
-          </div>
-        </div>
+        )}
 
         {analyzing && (
-          <WorkspaceProgressBar
-            label="Building Mix Blueprint"
-            done={progress.done}
-            total={progress.total}
-            detail={progress.detail}
-            tone="cyan"
-            compact
-            onCancel={() => {
-              cancelRef.current = true;
-            }}
-          />
+          <div className="px-4 py-2 border-t border-[#e2e8f0] dark:border-slate-800">
+            <WorkspaceProgressBar
+              label="Building Mix Blueprint"
+              done={progress.done}
+              total={progress.total}
+              detail={progress.detail}
+              tone="cyan"
+              compact
+              onCancel={() => {
+                cancelRef.current = true;
+              }}
+            />
+          </div>
         )}
       </div>
 
@@ -1446,68 +1481,68 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
       {!blueprint ? (
         <div className="flex-1 min-h-0 flex items-center justify-center p-6 overflow-y-auto">
           <div className="max-w-2xl w-full bg-white dark:bg-slate-900 border border-[#d6deea] dark:border-slate-800 rounded-xl p-6 shadow-sm space-y-5">
-            <div className="flex items-start gap-3">
+            <div className="flex items-start gap-3.5">
               <div className="w-10 h-10 rounded-lg bg-[#e0f2fe] dark:bg-cyan-950/60 text-[#0284c7] dark:text-cyan-400 flex items-center justify-center shrink-0">
                 <GitMerge className="w-5 h-5" />
               </div>
               <div>
-                <h2 className="text-[16px] font-bold">
-                  Playlist-to-Set Mix Blueprint &amp; Transition Planner
+                <h2 className="text-[16px] font-bold tracking-tight">
+                  Playlist-to-Set Mix Blueprint &amp; Beatmatched Planner
                 </h2>
                 <p className="text-[12.5px] text-[#526077] dark:text-slate-400 mt-1 leading-relaxed">
-                  Pick any Engine DJ playlist above and click{' '}
-                  <strong>Analyse &amp; Build Mix Blueprint</strong>. The planner solves the
-                  smoothest harmonic &amp; energy track order and maps the exact phrase-locked{' '}
-                  <strong>Mix-Out</strong> and <strong>Mix-In</strong> cue points for every
-                  consecutive transition.
+                  Select any Engine DJ playlist above and click{' '}
+                  <strong>Analyse &amp; Build Blueprint</strong>. Rollin Cue solves the smoothest
+                  harmonic &amp; energy sequence, maps phrase-locked <strong>Mix-Out</strong> and{' '}
+                  <strong>Mix-In</strong> cues, and previews every transition beatmatched on Dual
+                  Decks.
                 </p>
               </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-[12px]">
-              <div className="p-3 rounded-lg bg-[#f8fafc] dark:bg-slate-800/60 border border-[#e2e8f0] dark:border-slate-700/70">
+              <div className="p-3.5 rounded-lg bg-[#f8fafc] dark:bg-slate-800/60 border border-[#e2e8f0] dark:border-slate-700/70">
                 <div className="font-semibold flex items-center gap-1.5 text-[#0e7490] dark:text-cyan-400 mb-1">
                   <ListMusic className="w-3.5 h-3.5" />
-                  1. Smart Set Order
+                  1. Optimal Set Order
                 </div>
-                <p className="text-[#526077] dark:text-slate-400 text-[11.5px]">
-                  Optimises Camelot key flow, BPM pitch jumps (including 0.5x/2x), and energy arc,
-                  with manual up/down reorder controls.
+                <p className="text-[#526077] dark:text-slate-400 text-[11.5px] leading-relaxed">
+                  Optimises Camelot key flow, BPM pitch jumps (including ½x/2x), energy arc, and
+                  artist separation with optional Opener/Closer pinning.
                 </p>
               </div>
-              <div className="p-3 rounded-lg bg-[#f8fafc] dark:bg-slate-800/60 border border-[#e2e8f0] dark:border-slate-700/70">
+              <div className="p-3.5 rounded-lg bg-[#f8fafc] dark:bg-slate-800/60 border border-[#e2e8f0] dark:border-slate-700/70">
                 <div className="font-semibold flex items-center gap-1.5 text-amber-600 dark:text-amber-400 mb-1">
                   <Sliders className="w-3.5 h-3.5" />
                   2. Exact Mix Points
                 </div>
-                <p className="text-[#526077] dark:text-slate-400 text-[11.5px]">
-                  Locks Mix-Out &amp; Mix-In to exact beatgrid phrase bars, detects vocal/bass
-                  clashes, and recommends overlap length &amp; EQ swap bar.
+                <p className="text-[#526077] dark:text-slate-400 text-[11.5px] leading-relaxed">
+                  Locks Mix-Out &amp; Mix-In to beatgrid phrases, detects vocal/bass clashes, and
+                  schedules EQ bass-swaps and smart outro loops.
                 </p>
               </div>
-              <div className="p-3 rounded-lg bg-[#f8fafc] dark:bg-slate-800/60 border border-[#e2e8f0] dark:border-slate-700/70">
+              <div className="p-3.5 rounded-lg bg-[#f8fafc] dark:bg-slate-800/60 border border-[#e2e8f0] dark:border-slate-700/70">
                 <div className="font-semibold flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 mb-1">
                   <Disc3 className="w-3.5 h-3.5" />
-                  3. Audition &amp; Stamp
+                  3. Beatmatched Preview
                 </div>
-                <p className="text-[#526077] dark:text-slate-400 text-[11.5px]">
-                  Preview transitions live on Dual Decks, stamp cyan/amber Mix-In &amp; Mix-Out hot
-                  cues to m.db, or print a gig cue sheet.
+                <p className="text-[#526077] dark:text-slate-400 text-[11.5px] leading-relaxed">
+                  Audition tempo- &amp; phase-locked transitions live on Dual Decks, stamp hot cues
+                  &amp; loops to m.db, or export a printable gig sheet.
                 </p>
               </div>
             </div>
 
             {selectedPlaylist && (
-              <div className="flex items-center justify-between pt-1 border-t border-[#e2e8f0] dark:border-slate-800 text-[12px]">
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#e2e8f0] dark:border-slate-800 text-[12px]">
                 <span className="text-[#526077] dark:text-slate-400">
-                  Ready to analyse: <strong>{selectedPlaylist.title}</strong> ({playlistTracks.length}{' '}
-                  tracks)
+                  Ready to analyse: <strong className="text-[#182232] dark:text-slate-100">{selectedPlaylist.title}</strong>{' '}
+                  ({playlistTracks.length} tracks)
                 </span>
                 <button
                   type="button"
                   onClick={() => void handleAnalyzeAndBuild()}
                   disabled={analyzing || playlistTracks.length < 2}
-                  className="px-3.5 py-1.5 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:opacity-45 text-white font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  className="px-4 py-1.5 rounded-md bg-[#0891b2] hover:bg-[#0e7490] disabled:opacity-45 text-white font-semibold inline-flex items-center gap-1.5 cursor-pointer shadow-xs transition-colors"
                 >
                   <Sparkles className="w-3.5 h-3.5" />
                   Build Blueprint Now
@@ -1518,37 +1553,39 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
         </div>
       ) : (
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-          {/* Set KPI Bar */}
-          <div className="px-4 py-1.5 bg-[#eef2f7] dark:bg-slate-900/70 border-b border-[#d6deea] dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11.5px] shrink-0">
-            <div className="flex flex-wrap items-center gap-4 font-mono-num">
-              <span>
-                <strong className="font-sans text-[#475569] dark:text-slate-400">Tracks:</strong>{' '}
-                {blueprint.entries.length}
+          {/* Clean Set KPI & Beatmatched Preview Strip */}
+          <div className="px-4 py-1.5 bg-[#eef2f7] dark:bg-slate-900/75 border-b border-[#d6deea] dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11.5px] shrink-0">
+            <div className="flex flex-wrap items-center gap-3.5 font-mono-num">
+              <span className="inline-flex items-center gap-1">
+                <span className="font-sans text-[#64748b] dark:text-slate-400">Tracks</span>
+                <strong className="text-[#182232] dark:text-slate-100">{blueprint.entries.length}</strong>
               </span>
-              <span>
-                <strong className="font-sans text-[#475569] dark:text-slate-400">Live Mix Time:</strong>{' '}
-                {fmtSec(blueprint.effectiveMixDurationSec)}{' '}
-                <span className="text-[#64748b] dark:text-slate-500">
-                  (raw {fmtSec(blueprint.totalDurationSec)})
+              <span className="inline-flex items-center gap-1">
+                <span className="font-sans text-[#64748b] dark:text-slate-400">Mix Time</span>
+                <strong className="text-[#182232] dark:text-slate-100">
+                  {fmtSec(blueprint.effectiveMixDurationSec)}
+                </strong>
+                <span className="text-[10.5px] text-[#64748b] dark:text-slate-500">
+                  / {fmtSec(blueprint.totalDurationSec)}
                 </span>
               </span>
-              <span>
-                <strong className="font-sans text-[#475569] dark:text-slate-400">Flow Score:</strong>{' '}
-                <span className="font-bold text-[#0e7490] dark:text-cyan-400">
+              <span className="inline-flex items-center gap-1">
+                <span className="font-sans text-[#64748b] dark:text-slate-400">Flow</span>
+                <strong className="text-[#0e7490] dark:text-cyan-400">
                   {blueprint.avgScore}/100
-                </span>
+                </strong>
               </span>
-              <span>
-                <strong className="font-sans text-[#475569] dark:text-slate-400">Alerts:</strong>{' '}
-                <span
+              <span className="inline-flex items-center gap-1">
+                <span className="font-sans text-[#64748b] dark:text-slate-400">Alerts</span>
+                <strong
                   className={
                     blueprint.clashCount > 0
-                      ? 'font-bold text-amber-600 dark:text-amber-400'
-                      : 'font-bold text-emerald-600 dark:text-emerald-400'
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-emerald-600 dark:text-emerald-400'
                   }
                 >
                   {blueprint.clashCount}
-                </span>
+                </strong>
               </span>
               {blueprint.solverUsed && (
                 <span
@@ -1560,10 +1597,10 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                         ? 'Optimized via directional Or-Opt block relocation + 2-Opt refinement.'
                         : 'Custom manually adjusted sequence.'
                   )}
-                  className="px-1.5 py-0.5 rounded bg-white/80 dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 text-[10px] font-sans font-semibold text-[#475569] dark:text-slate-300"
+                  className="px-1.5 py-0.5 rounded bg-white/85 dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 text-[10px] font-sans font-semibold text-[#475569] dark:text-slate-300"
                 >
                   {blueprint.solverUsed === 'exact_dp'
-                    ? 'Exact Optimal DP'
+                    ? 'Exact DP'
                     : blueprint.solverUsed === 'or_opt_2opt'
                       ? 'Or-Opt + 2-Opt'
                       : 'Manual Order'}
@@ -1571,60 +1608,73 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
               )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 disabled={blueprint.entries.length < 2}
-                onClick={() => handleLoadMixIntoDualDecks(0)}
+                onClick={() => handleLoadMixIntoDualDecks(0, true)}
                 {...infoTip(
-                  'Load Mix Blueprint into Dual Decks',
-                  'Opens the Dual Deck A/B player with your full Mix Blueprint queued from Track #1 → #2, cued to Mix-Out & Mix-In with Auto-Load Next enabled.'
+                  'Play Beatmatched Mix from Start',
+                  'Opens Dual Decks and immediately starts playing your Mix Blueprint beatmatched from Track #1 → #2 with phase-locked tempo sync, automated EQ/bass-swap, and continuous auto-load.'
                 )}
-                className="px-2.5 py-0.5 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:opacity-45 text-white text-[11px] font-semibold inline-flex items-center gap-1.5 shadow-xs cursor-pointer transition-colors"
+                className="px-2.5 py-0.5 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 text-white text-[11px] font-semibold inline-flex items-center gap-1.5 shadow-xs cursor-pointer transition-colors"
               >
-                <Disc3 className="w-3.5 h-3.5" />
-                Load Mix into Dual Decks
+                <Play className="w-3 h-3 fill-current" />
+                Play Beatmatched Mix
+              </button>
+              <button
+                type="button"
+                disabled={blueprint.entries.length < 2}
+                onClick={() => handleLoadMixIntoDualDecks(activeTransitionIdx, false)}
+                {...infoTip(
+                  'Stage on Dual Decks (Manual Rehearsal)',
+                  'Loads the current transition onto Dual Deck A/B cued to Mix-Out & Mix-In with Auto-Beatmatch armed, paused for manual practice.'
+                )}
+                className="px-2 py-0.5 rounded-md border border-[#bae6fd] dark:border-cyan-800 bg-white dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 disabled:opacity-45 text-[#0e7490] dark:text-cyan-300 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors"
+              >
+                <Disc3 className="w-3 h-3" />
+                Stage Decks
               </button>
               <button
                 type="button"
                 onClick={() => setAutoLoadNext((v) => !v)}
                 {...infoTip(
                   'Auto-Load Next Track',
-                  'When previewing your Mix Blueprint, automatically loads and plays the next track in mix order at its Mix-In cue point.'
+                  'When previewing your Mix Blueprint, automatically cues and continues into the next track in mix order.'
                 )}
-                className={`px-2 py-0.5 rounded border text-[11px] font-semibold cursor-pointer transition-colors ${
+                className={`px-2 py-0.5 rounded-md border text-[11px] font-semibold cursor-pointer transition-colors ${
                   autoLoadNext
-                    ? 'bg-emerald-100 text-emerald-800 border-emerald-300 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-700'
+                    ? 'bg-emerald-100/90 text-emerald-800 border-emerald-300 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-700'
                     : 'bg-white dark:bg-slate-800 text-[#475569] dark:text-slate-300 border-[#cbd5e1] dark:border-slate-700'
                 }`}
               >
-                Auto-Load Next: {autoLoadNext ? 'ON' : 'OFF'}
+                Auto-Next: {autoLoadNext ? 'ON' : 'OFF'}
               </button>
               {autoLoadNext && (
                 <button
                   type="button"
                   onClick={() => setAutoJumpAtMixOut((v) => !v)}
                   {...infoTip(
-                    'Jump at Mix-Out Point',
-                    'When ON, single-deck preview automatically jumps into the next track at its Mix-In point right after Mix-Out so you can audition the entire set quickly.'
+                    'Single-Deck Jump at Mix-Out',
+                    'When auditing individual tracks in single-deck mode, jumps to the next track Mix-In right after Mix-Out.'
                   )}
-                  className={`px-2 py-0.5 rounded border text-[11px] font-semibold cursor-pointer transition-colors ${
+                  className={`px-2 py-0.5 rounded-md border text-[11px] font-medium cursor-pointer transition-colors ${
                     autoJumpAtMixOut
                       ? 'bg-cyan-100 text-cyan-800 border-cyan-300 dark:bg-cyan-950/60 dark:text-cyan-300 dark:border-cyan-700'
-                      : 'bg-white dark:bg-slate-800 text-[#475569] dark:text-slate-300 border-[#cbd5e1] dark:border-slate-700'
+                      : 'bg-white dark:bg-slate-800 text-[#64748b] dark:text-slate-400 border-[#cbd5e1] dark:border-slate-700'
                   }`}
                 >
-                  Jump @ Mix-Out: {autoJumpAtMixOut ? 'ON' : 'OFF'}
+                  Jump @ Out: {autoJumpAtMixOut ? 'ON' : 'OFF'}
                 </button>
               )}
               {customOverrideCount > 0 && (
                 <button
                   type="button"
                   onClick={() => setOverrides({})}
-                  className="text-[11px] font-semibold text-[#0e7490] dark:text-cyan-400 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                  className="text-[11px] font-semibold text-[#0e7490] dark:text-cyan-400 hover:underline inline-flex items-center gap-1 ml-1 cursor-pointer"
                 >
                   <RotateCcw className="w-3 h-3" />
-                  Reset {customOverrideCount} custom nudge{customOverrideCount === 1 ? '' : 's'}
+                  Reset {customOverrideCount}
                 </button>
               )}
             </div>
@@ -1637,32 +1687,52 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
             onSelectTransition={(idx) => setActiveTransitionIdx(idx)}
           />
 
-          {/* 2-Pane Split: Left Set Order + Transitions | Right Active Transition Inspector */}
+          {/* 2-Pane Split: Left Set Sequence | Right Active Transition Inspector */}
           <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
             {/* Left Pane: Mix Sequence & Transition Cards */}
-            <div className="h-[44%] min-h-[140px] max-h-[48%] lg:h-auto lg:min-h-0 lg:max-h-none lg:w-[42%] xl:w-[40%] shrink-0 border-b lg:border-b-0 lg:border-r border-[#d6deea] dark:border-slate-800 overflow-y-auto p-3 space-y-1.5 bg-[#f8fafc] dark:bg-slate-950/60">
+            <div className="h-[42%] min-h-[140px] max-h-[46%] lg:h-auto lg:min-h-0 lg:max-h-none lg:w-[40%] xl:w-[38%] shrink-0 border-b lg:border-b-0 lg:border-r border-[#d6deea] dark:border-slate-800 overflow-y-auto p-3 space-y-1.5 bg-[#f8fafc] dark:bg-slate-950/60">
               {blueprint.entries.map((entry, idx) => {
                 const trOut = idx < blueprint.transitions.length ? blueprint.transitions[idx] : null;
                 const trIn = idx > 0 ? blueprint.transitions[idx - 1] : null;
-                const isPlaying = playingTrackId === entry.item.track.id;
+                const isDeckPlaying =
+                  playingTrackId === entry.item.track.id ||
+                  dualDeckPos?.trackAId === entry.item.track.id ||
+                  dualDeckPos?.trackBId === entry.item.track.id;
+                const isInActivePair =
+                  idx === activeTransitionIdx || idx === activeTransitionIdx + 1;
 
                 return (
                   <React.Fragment key={entry.item.track.id}>
                     {/* Track Card */}
                     <div
-                      className={`rounded-lg border px-2.5 py-2 bg-white dark:bg-slate-900 transition-colors ${
-                        isPlaying
-                          ? 'border-[#0891b2] dark:border-cyan-500 ring-1 ring-[#0891b2]/25'
-                          : 'border-[#d6deea] dark:border-slate-800'
+                      onClick={() => {
+                        if (idx < blueprint.transitions.length) {
+                          setActiveTransitionIdx(idx);
+                        } else if (idx > 0) {
+                          setActiveTransitionIdx(idx - 1);
+                        }
+                      }}
+                      className={`rounded-lg border px-2.5 py-2 bg-white dark:bg-slate-900 transition-all cursor-pointer ${
+                        isDeckPlaying
+                          ? 'border-[#0891b2] dark:border-cyan-500 ring-1 ring-[#0891b2]/25 shadow-xs'
+                          : isInActivePair
+                            ? 'border-[#94a3b8]/70 dark:border-slate-700'
+                            : 'border-[#e2e8f0] dark:border-slate-800/90 hover:border-[#cbd5e1] dark:hover:border-slate-700'
                       }`}
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex items-start gap-2 min-w-0">
-                          <span className="w-6 h-6 rounded bg-[#eef2f7] dark:bg-slate-800 text-[11px] font-mono-num font-bold flex items-center justify-center shrink-0 mt-0.5 text-[#334155] dark:text-slate-300">
+                          <span
+                            className={`w-6 h-6 rounded-md text-[11px] font-mono-num font-bold flex items-center justify-center shrink-0 mt-0.5 ${
+                              isInActivePair
+                                ? 'bg-[#e0f2fe] dark:bg-cyan-950/70 text-[#0369a1] dark:text-cyan-300'
+                                : 'bg-[#eef2f7] dark:bg-slate-800 text-[#475569] dark:text-slate-300'
+                            }`}
+                          >
                             {String(idx + 1).padStart(2, '0')}
                           </span>
                           <div className="min-w-0">
-                            <div className="text-[12.5px] font-semibold truncate">
+                            <div className="text-[12.5px] font-semibold truncate leading-snug">
                               {entry.item.track.title || entry.item.track.filename}
                             </div>
                             <div className="text-[11px] text-[#64748b] dark:text-slate-400 truncate">
@@ -1671,38 +1741,47 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-1 shrink-0">
-                          <span className="px-1.5 py-0.5 rounded bg-[#e0f2fe] dark:bg-cyan-950/70 text-[#0369a1] dark:text-cyan-300 text-[10.5px] font-mono-num font-bold">
+                        <div className="flex items-center gap-1 shrink-0 font-mono-num text-[10.5px]">
+                          <span className="px-1.5 py-0.5 rounded bg-[#e0f2fe] dark:bg-cyan-950/70 text-[#0369a1] dark:text-cyan-300 font-bold">
                             {entry.item.camelotKey || '-'}
                           </span>
-                          <span className="px-1.5 py-0.5 rounded bg-[#f1f5f9] dark:bg-slate-800 text-[10.5px] font-mono-num font-semibold">
+                          <span className="px-1.5 py-0.5 rounded bg-[#f1f5f9] dark:bg-slate-800 font-semibold text-[#1e293b] dark:text-slate-200">
                             {entry.item.bpm.toFixed(1)}
                           </span>
-                          <span className="px-1.5 py-0.5 rounded bg-[#f1f5f9] dark:bg-slate-800 text-[10.5px] font-mono-num text-[#475569] dark:text-slate-300">
+                          <span className="px-1.5 py-0.5 rounded bg-[#f1f5f9] dark:bg-slate-800 text-[#64748b] dark:text-slate-400">
                             E{entry.item.energyRating}
                           </span>
                         </div>
                       </div>
 
-                      <div className="mt-1.5 flex items-center justify-between gap-2 text-[10.5px] text-[#526077] dark:text-slate-400 font-mono-num">
+                      <div className="mt-1.5 pt-1 border-t border-[#f1f5f9] dark:border-slate-800/70 flex items-center justify-between gap-2 text-[10.5px] font-mono-num">
                         <div className="flex items-center gap-2.5 flex-wrap">
                           {trIn ? (
                             <span className="text-[#0e7490] dark:text-cyan-400">
-                              IN {fmtSec(trIn.mixIn.sec)} (B{trIn.mixIn.bar})
+                              IN {fmtSec(trIn.mixIn.sec)}{' '}
+                              <span className="opacity-75">B{trIn.mixIn.bar}</span>
                             </span>
                           ) : (
-                            <span className="text-[#64748b] dark:text-slate-500">OPENER</span>
+                            <span className="text-[10px] font-sans font-semibold uppercase tracking-wider text-[#64748b] dark:text-slate-500">
+                              Opener
+                            </span>
                           )}
                           {trOut ? (
                             <span className="text-amber-700 dark:text-amber-400">
-                              OUT {fmtSec(trOut.mixOut.sec)} (B{trOut.mixOut.bar})
+                              OUT {fmtSec(trOut.mixOut.sec)}{' '}
+                              <span className="opacity-75">B{trOut.mixOut.bar}</span>
                             </span>
                           ) : (
-                            <span className="text-[#64748b] dark:text-slate-500">CLOSER</span>
+                            <span className="text-[10px] font-sans font-semibold uppercase tracking-wider text-[#64748b] dark:text-slate-500">
+                              Closer
+                            </span>
                           )}
                         </div>
 
-                        <div className="flex items-center gap-1">
+                        <div
+                          className="flex items-center gap-0.5"
+                          onClick={(e) => e.stopPropagation()}
+                        >
                           <button
                             type="button"
                             onClick={() =>
@@ -1711,8 +1790,8 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                                 trIn ? trIn.mixIn.sec : 0
                               )
                             }
-                            title="Preview track"
-                            className="p-1 rounded hover:bg-[#e2e8f0] dark:hover:bg-slate-800 text-[#334155] dark:text-slate-300 cursor-pointer"
+                            title="Preview track solo"
+                            className="p-1 rounded hover:bg-[#e2e8f0] dark:hover:bg-slate-800 text-[#475569] dark:text-slate-300 cursor-pointer"
                           >
                             <Play className="w-3 h-3" />
                           </button>
@@ -1720,7 +1799,7 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                             type="button"
                             onClick={() => handleMoveTrack(idx, -1)}
                             disabled={idx === 0}
-                            title="Move track earlier in mix"
+                            title="Move track earlier"
                             className="p-1 rounded hover:bg-[#e2e8f0] dark:hover:bg-slate-800 disabled:opacity-30 cursor-pointer"
                           >
                             <ArrowUp className="w-3 h-3" />
@@ -1729,7 +1808,7 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                             type="button"
                             onClick={() => handleMoveTrack(idx, 1)}
                             disabled={idx === blueprint.entries.length - 1}
-                            title="Move track later in mix"
+                            title="Move track later"
                             className="p-1 rounded hover:bg-[#e2e8f0] dark:hover:bg-slate-800 disabled:opacity-30 cursor-pointer"
                           >
                             <ArrowDown className="w-3 h-3" />
@@ -1738,35 +1817,37 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                       </div>
                     </div>
 
-                    {/* Transition Connector Button */}
+                    {/* Transition Connector Strip */}
                     {trOut && (
-                      <button
-                        type="button"
-                        onClick={() => setActiveTransitionIdx(idx)}
-                        className={`w-full text-left px-3 py-1.5 rounded-md border flex items-center justify-between gap-2 text-[11.5px] transition-all cursor-pointer ${
+                      <div
+                        className={`w-full px-2.5 py-1 rounded-md border flex items-center justify-between gap-2 text-[11px] transition-all ${
                           activeTransitionIdx === idx
-                            ? 'bg-[#e0f2fe] dark:bg-cyan-950/60 border-[#0891b2] dark:border-cyan-500 shadow-sm'
-                            : 'bg-white/70 dark:bg-slate-900/50 border-dashed border-[#cbd5e1] dark:border-slate-700 hover:border-[#0891b2]/60'
+                            ? 'bg-[#e0f2fe] dark:bg-cyan-950/60 border-[#0891b2] dark:border-cyan-500 shadow-xs'
+                            : 'bg-white/65 dark:bg-slate-900/45 border-dashed border-[#cbd5e1] dark:border-slate-700/80 hover:border-[#0891b2]/60'
                         }`}
                       >
-                        <div className="flex items-center gap-2 min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => setActiveTransitionIdx(idx)}
+                          className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer"
+                        >
                           <span
-                            className={`px-1.5 py-0.5 rounded border text-[10.5px] font-mono-num font-bold ${scoreColorClasses(
+                            className={`px-1.5 py-0.5 rounded border text-[10px] font-mono-num font-bold shrink-0 ${scoreColorClasses(
                               trOut.audit.score
                             )}`}
                           >
                             {Math.round(trOut.audit.score)}
                           </span>
                           <span className="font-semibold truncate">
-                            Mix #{idx + 1} → #{idx + 2} · {TRANSITION_STYLE_META[trOut.style].shortLabel}
+                            Mix #{idx + 1}→#{idx + 2} · {TRANSITION_STYLE_META[trOut.style].shortLabel}
                           </span>
-                          <span className="text-[10.5px] font-mono-num text-[#64748b] dark:text-slate-400">
+                          <span className="text-[10.5px] font-mono-num text-[#64748b] dark:text-slate-400 shrink-0">
                             {trOut.overlapBars}b
                           </span>
-                        </div>
+                        </button>
                         <div className="flex items-center gap-1.5 shrink-0">
                           {trOut.bpmPitchPct !== null && (
-                            <span className="text-[10.5px] font-mono-num text-[#475569] dark:text-slate-400">
+                            <span className="text-[10px] font-mono-num text-[#475569] dark:text-slate-400">
                               {trOut.bpmPitchPct > 0 ? '+' : ''}
                               {trOut.bpmPitchPct}%
                             </span>
@@ -1776,8 +1857,19 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                           ) : (
                             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
                           )}
+                          <button
+                            type="button"
+                            onClick={() => handleLoadMixIntoDualDecks(idx, true)}
+                            {...infoTip(
+                              `Preview Beatmatched Mix #${idx + 1} → #${idx + 2}`,
+                              'Immediately plays this transition beatmatched on Dual Decks A/B.'
+                            )}
+                            className="p-1 rounded bg-[#0891b2]/15 hover:bg-[#0891b2] text-[#0e7490] dark:text-cyan-300 hover:text-white transition-colors cursor-pointer"
+                          >
+                            <Play className="w-2.5 h-2.5 fill-current" />
+                          </button>
                         </div>
-                      </button>
+                      </div>
                     )}
                   </React.Fragment>
                 );
@@ -1785,14 +1877,14 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
             </div>
 
             {/* Right Pane: Active Transition Inspector */}
-            <div className="flex-1 min-h-0 min-w-0 overflow-y-auto p-4 space-y-3.5 bg-white dark:bg-slate-900">
+            <div className="flex-1 min-h-0 min-w-0 overflow-y-auto p-4 space-y-3 bg-white dark:bg-slate-900">
               {activeTransition ? (
                 <>
                   {/* Transition Header */}
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="min-w-0">
+                  <div className="flex flex-wrap items-center justify-between gap-3 pb-2 border-b border-[#e2e8f0] dark:border-slate-800">
+                    <div className="min-w-0 space-y-1">
                       <div className="flex items-center gap-2 flex-wrap">
-                        <div className="inline-flex items-center rounded border border-[#cbd5e1] dark:border-slate-700 bg-[#eef2f7] dark:bg-slate-800 overflow-hidden">
+                        <div className="inline-flex items-center rounded-md border border-[#cbd5e1] dark:border-slate-700 bg-[#f1f5f9] dark:bg-slate-800 overflow-hidden">
                           <button
                             type="button"
                             disabled={activeTransition.index <= 0}
@@ -1804,8 +1896,8 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                           >
                             <ChevronLeft className="w-3.5 h-3.5" />
                           </button>
-                          <span className="text-[11px] font-mono-num font-bold uppercase tracking-wider px-2 py-0.5 text-[#334155] dark:text-slate-300">
-                            Transition #{activeTransition.index + 1} → #{activeTransition.index + 2}
+                          <span className="text-[11px] font-mono-num font-bold uppercase tracking-wider px-2 py-0.5 text-[#334155] dark:text-slate-200">
+                            Mix #{activeTransition.index + 1} → #{activeTransition.index + 2}
                           </span>
                           <button
                             type="button"
@@ -1828,15 +1920,15 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                             activeTransition.audit.score
                           )}`}
                         >
-                          Score {Math.round(activeTransition.audit.score)}/100
+                          {Math.round(activeTransition.audit.score)}/100
                         </span>
                         <span className="text-[11.5px] font-medium text-[#0e7490] dark:text-cyan-400">
-                          {activeTransition.from.camelotKey} → {activeTransition.to.camelotKey} (
-                          {activeTransition.camelotRelation})
+                          {activeTransition.from.camelotKey} → {activeTransition.to.camelotKey} ·{' '}
+                          {activeTransition.camelotRelation}
                         </span>
                         {activeTransition.bpmPitchPct !== null && (
-                          <span className="text-[11.5px] font-mono-num text-[#475569] dark:text-slate-300">
-                            Pitch B:{' '}
+                          <span className="text-[11px] font-mono-num px-1.5 py-0.5 rounded bg-[#f1f5f9] dark:bg-slate-800 text-[#475569] dark:text-slate-300">
+                            Sync B:{' '}
                             <strong>
                               {activeTransition.bpmPitchPct > 0 ? '+' : ''}
                               {activeTransition.bpmPitchPct}%
@@ -1849,11 +1941,11 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                           </span>
                         )}
                       </div>
-                      <h3 className="text-[14.5px] font-bold mt-1.5 leading-snug">
+                      <h3 className="text-[14px] font-bold leading-snug truncate">
                         <span className="text-amber-700 dark:text-amber-400">
                           {activeTransition.from.track.title || activeTransition.from.track.filename}
                         </span>{' '}
-                        <span className="text-[#94a3b8]">→</span>{' '}
+                        <span className="text-[#94a3b8] font-normal mx-1">→</span>
                         <span className="text-[#0e7490] dark:text-cyan-400">
                           {activeTransition.to.track.title || activeTransition.to.track.filename}
                         </span>
@@ -1862,11 +1954,15 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
 
                     <button
                       type="button"
-                      onClick={() => handleLoadMixIntoDualDecks(activeTransition.index)}
-                      className="px-3 py-1.5 rounded-md bg-[#0f172a] hover:bg-[#1e293b] dark:bg-cyan-600 dark:hover:bg-cyan-500 text-white text-[12px] font-semibold inline-flex items-center gap-1.5 shadow-sm cursor-pointer shrink-0"
+                      onClick={() => handleLoadMixIntoDualDecks(activeTransition.index, true)}
+                      {...infoTip(
+                        'Preview Beatmatched A → B Transition',
+                        'Loads both tracks into Dual Decks and immediately starts a tempo- & phase-locked beatmatched preview from 4 bars before Mix-Out with automated EQ / Bass-Swap.'
+                      )}
+                      className="px-3.5 py-1.5 rounded-md bg-[#0891b2] hover:bg-[#0e7490] text-white text-[12px] font-semibold inline-flex items-center gap-1.5 shadow-sm cursor-pointer shrink-0 transition-colors"
                     >
-                      <Disc3 className="w-3.5 h-3.5" />
-                      Audition A → B on Dual Decks
+                      <Link2 className="w-3.5 h-3.5" />
+                      Preview Beatmatched A → B
                     </button>
                   </div>
 
@@ -1883,35 +1979,37 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                   {/* Mix-Out & Mix-In Fine-Tuning Cards */}
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     {/* Deck A Mix-Out Card */}
-                    <div className="rounded-lg border border-amber-300/80 dark:border-amber-700/60 bg-amber-50/40 dark:bg-amber-950/20 p-3 space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">
-                          Deck A · Mix-Out Point
-                        </span>
-                        <span className="text-[14px] font-mono-num font-bold text-amber-900 dark:text-amber-200">
-                          {fmtSec(activeTransition.mixOut.sec)}{' '}
-                          <span className="text-[11.5px] font-semibold opacity-80">
-                            (Bar {activeTransition.mixOut.bar})
+                    <div className="rounded-lg border border-amber-300/75 dark:border-amber-700/60 bg-amber-50/35 dark:bg-amber-950/20 p-3 flex flex-col justify-between gap-2">
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10.5px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">
+                            Deck A · Mix-Out
                           </span>
-                        </span>
-                      </div>
-                      <p className="text-[11.5px] text-[#475569] dark:text-slate-300">
-                        {activeTransition.mixOut.reason}
-                      </p>
-                      {activeTransition.mixOut.existingCueMatch && (
-                        <div className="text-[11px] text-amber-800 dark:text-amber-300 inline-flex items-center gap-1">
-                          <Tag className="w-3 h-3" />
-                          Near existing cue: <strong>{activeTransition.mixOut.existingCueMatch}</strong>
+                          <span className="text-[13.5px] font-mono-num font-bold text-amber-900 dark:text-amber-200">
+                            {fmtSec(activeTransition.mixOut.sec)}{' '}
+                            <span className="text-[11px] font-semibold opacity-75">
+                              Bar {activeTransition.mixOut.bar}
+                            </span>
+                          </span>
                         </div>
-                      )}
-                      <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1">
-                        <div className="flex items-center gap-1">
+                        <p className="text-[11.5px] text-[#475569] dark:text-slate-300 leading-snug">
+                          {activeTransition.mixOut.reason}
+                        </p>
+                        {activeTransition.mixOut.existingCueMatch && (
+                          <div className="text-[11px] text-amber-800 dark:text-amber-300 inline-flex items-center gap-1">
+                            <Tag className="w-3 h-3" />
+                            Near cue: <strong>{activeTransition.mixOut.existingCueMatch}</strong>
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1.5 border-t border-amber-200/70 dark:border-amber-800/40">
+                        <div className="inline-flex items-center gap-1">
                           {[-8, -4, 4, 8].map((d) => (
                             <button
                               key={d}
                               type="button"
                               onClick={() => nudgeBar(activeTransition.key, 'mixOutBarDelta', d)}
-                              className="px-1.5 py-0.5 rounded border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 hover:bg-amber-100 dark:hover:bg-amber-900/40 text-[11px] font-mono-num font-semibold cursor-pointer"
+                              className="px-1.5 py-0.5 rounded border border-amber-300/90 dark:border-amber-700 bg-white dark:bg-slate-900 hover:bg-amber-100 dark:hover:bg-amber-900/40 text-[11px] font-mono-num font-semibold cursor-pointer"
                             >
                               {d > 0 ? `+${d}b` : `${d}b`}
                             </button>
@@ -1928,10 +2026,10 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                                 Math.max(0, activeTransition.mixOut.sec - barSec * 4)
                               );
                             }}
-                            title="Play 4 bars before Mix-Out so you hear the approach into START MIX"
-                            className="px-2 py-0.5 rounded border border-amber-400 dark:border-amber-700 bg-white dark:bg-slate-900 hover:bg-amber-100 dark:hover:bg-amber-900/40 text-amber-800 dark:text-amber-300 text-[11px] font-semibold cursor-pointer"
+                            title="Play 4 bars before Mix-Out"
+                            className="px-2 py-0.5 rounded border border-amber-400/90 dark:border-amber-700 bg-white dark:bg-slate-900 hover:bg-amber-100 dark:hover:bg-amber-900/40 text-amber-800 dark:text-amber-300 text-[11px] font-semibold cursor-pointer"
                           >
-                            -4b Lead-In
+                            -4b
                           </button>
                           <button
                             type="button"
@@ -1944,42 +2042,44 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                             className="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
                           >
                             <Volume2 className="w-3 h-3" />
-                            Play Mix-Out
+                            Mix-Out
                           </button>
                         </div>
                       </div>
                     </div>
 
                     {/* Deck B Mix-In Card */}
-                    <div className="rounded-lg border border-cyan-300/80 dark:border-cyan-700/60 bg-cyan-50/40 dark:bg-cyan-950/20 p-3 space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11px] font-bold uppercase tracking-wider text-cyan-800 dark:text-cyan-300">
-                          Deck B · Mix-In Point
-                        </span>
-                        <span className="text-[14px] font-mono-num font-bold text-cyan-900 dark:text-cyan-200">
-                          {fmtSec(activeTransition.mixIn.sec)}{' '}
-                          <span className="text-[11.5px] font-semibold opacity-80">
-                            (Bar {activeTransition.mixIn.bar})
+                    <div className="rounded-lg border border-cyan-300/75 dark:border-cyan-700/60 bg-cyan-50/35 dark:bg-cyan-950/20 p-3 flex flex-col justify-between gap-2">
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10.5px] font-bold uppercase tracking-wider text-cyan-800 dark:text-cyan-300">
+                            Deck B · Mix-In
                           </span>
-                        </span>
-                      </div>
-                      <p className="text-[11.5px] text-[#475569] dark:text-slate-300">
-                        {activeTransition.mixIn.reason}
-                      </p>
-                      {activeTransition.mixIn.existingCueMatch && (
-                        <div className="text-[11px] text-cyan-800 dark:text-cyan-300 inline-flex items-center gap-1">
-                          <Tag className="w-3 h-3" />
-                          Near existing cue: <strong>{activeTransition.mixIn.existingCueMatch}</strong>
+                          <span className="text-[13.5px] font-mono-num font-bold text-cyan-900 dark:text-cyan-200">
+                            {fmtSec(activeTransition.mixIn.sec)}{' '}
+                            <span className="text-[11px] font-semibold opacity-75">
+                              Bar {activeTransition.mixIn.bar}
+                            </span>
+                          </span>
                         </div>
-                      )}
-                      <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1">
-                        <div className="flex items-center gap-1">
+                        <p className="text-[11.5px] text-[#475569] dark:text-slate-300 leading-snug">
+                          {activeTransition.mixIn.reason}
+                        </p>
+                        {activeTransition.mixIn.existingCueMatch && (
+                          <div className="text-[11px] text-cyan-800 dark:text-cyan-300 inline-flex items-center gap-1">
+                            <Tag className="w-3 h-3" />
+                            Near cue: <strong>{activeTransition.mixIn.existingCueMatch}</strong>
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1.5 border-t border-cyan-200/70 dark:border-cyan-800/40">
+                        <div className="inline-flex items-center gap-1">
                           {[-8, -4, 4, 8].map((d) => (
                             <button
                               key={d}
                               type="button"
                               onClick={() => nudgeBar(activeTransition.key, 'mixInBarDelta', d)}
-                              className="px-1.5 py-0.5 rounded border border-cyan-300 dark:border-cyan-700 bg-white dark:bg-slate-900 hover:bg-cyan-100 dark:hover:bg-cyan-900/40 text-[11px] font-mono-num font-semibold cursor-pointer"
+                              className="px-1.5 py-0.5 rounded border border-cyan-300/90 dark:border-cyan-700 bg-white dark:bg-slate-900 hover:bg-cyan-100 dark:hover:bg-cyan-900/40 text-[11px] font-mono-num font-semibold cursor-pointer"
                             >
                               {d > 0 ? `+${d}b` : `${d}b`}
                             </button>
@@ -1996,7 +2096,7 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                           className="px-2 py-0.5 rounded bg-[#0891b2] hover:bg-[#0e7490] text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
                         >
                           <Volume2 className="w-3 h-3" />
-                          Play Mix-In
+                          Mix-In
                         </button>
                       </div>
                     </div>
@@ -2007,33 +2107,35 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                     <div className="flex flex-wrap items-center justify-between gap-2.5">
                       <div className="flex flex-wrap items-center gap-3">
                         <div className="flex items-center gap-1.5">
-                          <span className="text-[11.5px] font-semibold text-[#475569] dark:text-slate-400">
-                            Overlap:
+                          <span className="text-[11px] font-semibold text-[#526077] dark:text-slate-400">
+                            Overlap
                           </span>
-                          {([4, 8, 16, 32] as OverlapBars[]).map((bars) => (
-                            <button
-                              key={bars}
-                              type="button"
-                              onClick={() =>
-                                patchOverride(activeTransition.key, { overlapBars: bars })
-                              }
-                              className={`px-2 py-0.5 rounded text-[11.5px] font-mono-num font-semibold border cursor-pointer ${
-                                activeTransition.overlapBars === bars
-                                  ? 'bg-[#0891b2] text-white border-[#0891b2]'
-                                  : 'bg-white dark:bg-slate-900 border-[#cbd5e1] dark:border-slate-700 hover:bg-[#eef2f7]'
-                              }`}
-                            >
-                              {bars}b
-                            </button>
-                          ))}
+                          <div className="inline-flex rounded-md border border-[#cbd5e1] dark:border-slate-700 overflow-hidden bg-white dark:bg-slate-900">
+                            {([4, 8, 16, 32] as OverlapBars[]).map((bars) => (
+                              <button
+                                key={bars}
+                                type="button"
+                                onClick={() =>
+                                  patchOverride(activeTransition.key, { overlapBars: bars })
+                                }
+                                className={`px-2 py-0.5 text-[11px] font-mono-num font-semibold border-r last:border-r-0 border-[#cbd5e1] dark:border-slate-700 cursor-pointer transition-colors ${
+                                  activeTransition.overlapBars === bars
+                                    ? 'bg-[#0891b2] text-white'
+                                    : 'hover:bg-[#eef2f7] dark:hover:bg-slate-800 text-[#334155] dark:text-slate-300'
+                                }`}
+                              >
+                                {bars}b
+                              </button>
+                            ))}
+                          </div>
                           <span className="text-[11px] font-mono-num text-[#64748b] dark:text-slate-400">
-                            ({Math.round(activeTransition.overlapSec)}s)
+                            {Math.round(activeTransition.overlapSec)}s
                           </span>
                         </div>
 
                         <div className="flex items-center gap-1.5">
-                          <span className="text-[11.5px] font-semibold text-[#475569] dark:text-slate-400">
-                            Style:
+                          <span className="text-[11px] font-semibold text-[#526077] dark:text-slate-400">
+                            Style
                           </span>
                           <select
                             value={activeTransition.style}
@@ -2042,7 +2144,7 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                                 style: e.target.value as TransitionStyle,
                               })
                             }
-                            className="h-6 px-2 rounded border border-[#cbd5e1] dark:border-slate-700 bg-white dark:bg-slate-900 text-[11.5px] font-medium"
+                            className="h-6.5 px-2 rounded-md border border-[#cbd5e1] dark:border-slate-700 bg-white dark:bg-slate-900 text-[11.5px] font-medium"
                           >
                             {(Object.keys(TRANSITION_STYLE_META) as TransitionStyle[]).map((st) => (
                               <option key={st} value={st}>
@@ -2053,20 +2155,20 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                         </div>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
                         <span
                           className={`px-2 py-0.5 rounded border font-semibold ${clashBadgeClasses(
                             activeTransition.vocalClashRisk
                           )}`}
                         >
-                          Vocal Clash: {activeTransition.vocalClashRisk.toUpperCase()}
+                          Vocal: {activeTransition.vocalClashRisk.toUpperCase()}
                         </span>
                         <span
                           className={`px-2 py-0.5 rounded border font-semibold ${clashBadgeClasses(
                             activeTransition.bassClashRisk
                           )}`}
                         >
-                          Bass Clash: {activeTransition.bassClashRisk.toUpperCase()}
+                          Bass: {activeTransition.bassClashRisk.toUpperCase()}
                         </span>
                         {activeTransition.keyShiftSuggestion && (
                           <span
@@ -2091,7 +2193,7 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                             className="px-2 py-0.5 rounded border bg-emerald-100 text-emerald-800 border-emerald-300 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-700 font-semibold inline-flex items-center gap-1"
                           >
                             <Repeat className="w-3 h-3" />
-                            Outro Loop {activeTransition.recommendedLoop.bars}b @ B
+                            Loop {activeTransition.recommendedLoop.bars}b @ B
                             {activeTransition.recommendedLoop.startBar}
                           </span>
                         )}
@@ -2099,7 +2201,7 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                     </div>
 
                     {/* DJ Coaching Cue Note */}
-                    <div className="rounded-md bg-white dark:bg-slate-900 border border-[#e2e8f0] dark:border-slate-800 px-3 py-2 text-[12px] leading-relaxed">
+                    <div className="rounded-md bg-white dark:bg-slate-900 border border-[#e2e8f0] dark:border-slate-800 border-l-2 border-l-[#0891b2] px-3 py-2 text-[12px] leading-relaxed">
                       <span className="font-bold text-[#0e7490] dark:text-cyan-400 mr-1.5">
                         Mix Cue:
                       </span>
@@ -2107,9 +2209,9 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                     </div>
 
                     {(activeTransition.warnings.length > 0 || activeTransition.audit.score < 74) && (
-                      <div className="space-y-1.5">
+                      <div className="space-y-1.5 pt-0.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-[11px] font-bold uppercase tracking-wider text-amber-700 dark:text-amber-400">
+                          <span className="text-[10.5px] font-bold uppercase tracking-wider text-amber-700 dark:text-amber-400">
                             {activeTransition.warnings.length > 0
                               ? `Transition Alerts (${activeTransition.warnings.length})`
                               : 'Transition Rescue Tools'}
@@ -2126,7 +2228,7 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                             >
                               <GitMerge className="w-3 h-3" />
                               {bridgePanelForKey === activeTransition.key
-                                ? 'Hide Bridge Tracks'
+                                ? 'Hide Bridges'
                                 : 'Suggest Bridge Track'}
                             </button>
                             {activeTransition.warnings.length > 0 && (
@@ -2165,13 +2267,13 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                                 {activeTransition.to.camelotKey})
                               </span>
                               <span className="text-[#64748b] dark:text-slate-400">
-                                Direct score: {Math.round(activeTransition.audit.score)}/100
+                                Direct: {Math.round(activeTransition.audit.score)}/100
                               </span>
                             </div>
                             {bridgeCandidates.length === 0 ? (
                               <div className="text-[11.5px] text-[#64748b] dark:text-slate-400 py-1">
                                 No tracks in your loaded library significantly bridge this gap. Try
-                                switching transition style to Echo-Out or applying a ±1 Key Shift.
+                                switching style to Echo-Out or applying a ±1 Key Shift.
                               </div>
                             ) : (
                               <div className="space-y-1">
@@ -2238,23 +2340,23 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
             </div>
           </div>
 
-          {/* Bottom Save & Export Action Bar */}
+          {/* Dedicated Bottom Save & Export Action Bar */}
           <div className="px-4 py-2 bg-white dark:bg-slate-900 border-t border-[#d6deea] dark:border-slate-800 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
             <div className="flex flex-wrap items-center gap-2">
               <label className="text-[11.5px] font-semibold text-[#475569] dark:text-slate-400">
-                Save Name:
+                Save Name
               </label>
               <input
                 type="text"
                 value={saveTitle}
                 onChange={(e) => setSaveTitle(e.target.value)}
                 placeholder="Mix Blueprint playlist name"
-                className="h-7 px-2.5 rounded border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[12px] w-[210px]"
+                className="h-7 px-2.5 rounded-md border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[12px] w-[220px]"
               />
               <select
                 value={saveMode}
                 onChange={(e) => setSaveMode(e.target.value as 'create' | 'overwrite')}
-                className="h-7 px-2 rounded border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[11.5px]"
+                className="h-7 px-2 rounded-md border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[11.5px]"
               >
                 <option value="create">Save as New Playlist</option>
                 {selectedPlaylist && (
@@ -2268,27 +2370,14 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                   'Hot Cue Pad Placement',
                   'Free Slots preserves all existing hot cues and places Mix In / Mix Out on empty pads. Pads 7 & 8 always stamps Mix In on Pad 7 and Mix Out on Pad 8.'
                 )}
-                className="h-7 px-2 rounded border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[11.5px]"
+                className="h-7 px-2 rounded-md border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[11.5px]"
               >
-                <option value="free_slots">Mix Cues → Free Pads (safe)</option>
-                <option value="pads_7_8">Mix Cues → Pads 7 &amp; 8</option>
+                <option value="free_slots">Cues → Free Pads (safe)</option>
+                <option value="pads_7_8">Cues → Pads 7 &amp; 8</option>
               </select>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={blueprint.entries.length < 2}
-                onClick={() => handleLoadMixIntoDualDecks(0)}
-                {...infoTip(
-                  'Load Created Mix Blueprint into Dual Decks',
-                  'Loads your full Mix Blueprint into Dual Deck A/B preview starting at Track #1 → #2 with exact Mix-Out/Mix-In cues and Auto-Load Next.'
-                )}
-                className="h-7 px-2.5 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:opacity-45 text-white text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <Disc3 className="w-3.5 h-3.5" />
-                Load into Dual Decks
-              </button>
               <button
                 type="button"
                 onClick={() => void handleWriteCuesClick()}
@@ -2296,7 +2385,7 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                   'Write Mix Cues & Outro Loops to m.db',
                   'Stamps cyan Mix-In and amber Mix-Out hot cues plus emerald Smart Outro Loops (for short outros) into your Engine DJ database.'
                 )}
-                className="h-7 px-2.5 rounded bg-amber-600 hover:bg-amber-700 text-white text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                className="h-7 px-2.5 rounded-md bg-amber-600 hover:bg-amber-700 text-white text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
               >
                 <Tag className="w-3.5 h-3.5" />
                 Write Cues &amp; Loops
@@ -2304,23 +2393,24 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
               <button
                 type="button"
                 onClick={() => void handleSavePlaylistClick()}
-                className="h-7 px-2.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                className="h-7 px-3 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
               >
                 <Save className="w-3.5 h-3.5" />
                 Save Mix Blueprint
               </button>
+              <div className="h-4 w-px bg-[#e2e8f0] dark:bg-slate-800 mx-0.5 hidden sm:block" />
               <button
                 type="button"
                 onClick={handleExportHtmlSheet}
-                className="h-7 px-2.5 rounded border border-[#c8d2e1] dark:border-slate-700 bg-[#f8fafc] hover:bg-[#eef2f7] dark:bg-slate-800 dark:hover:bg-slate-700 text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                className="h-7 px-2.5 rounded-md border border-[#c8d2e1] dark:border-slate-700 bg-[#f8fafc] hover:bg-[#eef2f7] dark:bg-slate-800 dark:hover:bg-slate-700 text-[11.5px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
               >
                 <FileText className="w-3.5 h-3.5" />
-                Mix Sheet (.html)
+                Mix Sheet
               </button>
               <button
                 type="button"
                 onClick={handleExportM3u8}
-                className="h-7 px-2.5 rounded border border-[#c8d2e1] dark:border-slate-700 bg-[#f8fafc] hover:bg-[#eef2f7] dark:bg-slate-800 dark:hover:bg-slate-700 text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                className="h-7 px-2.5 rounded-md border border-[#c8d2e1] dark:border-slate-700 bg-[#f8fafc] hover:bg-[#eef2f7] dark:bg-slate-800 dark:hover:bg-slate-700 text-[11.5px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
               >
                 <Download className="w-3.5 h-3.5" />
                 .m3u8

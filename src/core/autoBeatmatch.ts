@@ -41,11 +41,14 @@ export interface DualDeckSyncTelemetry {
 
 /**
  * Builds a beat-position <-> time-seconds model from Engine DJ PerformanceData.beatData,
- * supporting both fluid multi-anchor beatgrids and uniform BPM fallbacks.
+ * supporting both fluid multi-anchor beatgrids and uniform BPM fallbacks anchored to
+ * a known Mix Blueprint downbeat cue point.
  */
 export function buildDeckBeatModel(
   lib: EngineLibrary | null,
-  track: TrackRow | null
+  track: TrackRow | null,
+  overrideBpm?: number,
+  anchorSec?: number
 ): DeckBeatModel | null {
   if (!track) return null;
 
@@ -70,14 +73,31 @@ export function buildDeckBeatModel(
       ? track.sample_rate
       : 44100;
 
-  const bpm =
-    hasGrid && gridInfo.avgBpm > 0 && (!track.bpmAnalyzed || Math.abs(gridInfo.avgBpm - track.bpmAnalyzed) >= 0.2)
-      ? gridInfo.avgBpm
-      : track.bpmAnalyzed && track.bpmAnalyzed > 0
+  const validOverrideBpm =
+    overrideBpm && Number.isFinite(overrideBpm) && overrideBpm > 40 && overrideBpm < 260
+      ? overrideBpm
+      : 0;
+  const validTrackBpm =
+    track.bpmAnalyzed && track.bpmAnalyzed > 40 && track.bpmAnalyzed < 260
       ? track.bpmAnalyzed
-      : gridInfo.avgBpm > 0
+      : 0;
+
+  const bpm =
+    hasGrid &&
+    gridInfo.avgBpm > 40 &&
+    gridInfo.avgBpm < 260 &&
+    (!validTrackBpm || Math.abs(gridInfo.avgBpm - validTrackBpm) >= 0.2)
       ? gridInfo.avgBpm
-      : 128;
+      : validTrackBpm || validOverrideBpm || (gridInfo.avgBpm > 40 ? gridInfo.avgBpm : 128);
+
+  const beatDurSec = 60 / bpm;
+  // When a track has no stored Engine DJ beatgrid, anchor beat 0 to the Mix Blueprint cue
+  // so Mix-Out / Mix-In land on exact integer beats rather than drifting off 0.000s.
+  let gridOriginSec = 0;
+  if (!hasGrid && anchorSec !== undefined && Number.isFinite(anchorSec) && anchorSec > 0) {
+    const rem = anchorSec % beatDurSec;
+    gridOriginSec = rem > beatDurSec * 0.5 ? rem - beatDurSec : rem;
+  }
 
   return {
     trackId: track.id,
@@ -90,13 +110,13 @@ export function buildDeckBeatModel(
       if (hasGrid && beat) {
         return fluidSampleToBeat(beat, safeSec * sampleRate);
       }
-      return (safeSec * bpm) / 60;
+      return (safeSec - gridOriginSec) / beatDurSec;
     },
     beatToTime: (beatNum: number) => {
       if (hasGrid && beat) {
         return Math.max(0, fluidBeatToSample(beat, beatNum) / sampleRate);
       }
-      return Math.max(0, (beatNum * 60) / bpm);
+      return Math.max(0, gridOriginSec + beatNum * beatDurSec);
     },
   };
 }
@@ -154,6 +174,28 @@ export function wrapHalfBeat(diff: number): number {
   let d = ((diff + 0.5) % 1 + 1) % 1 - 0.5;
   if (Object.is(d, -0)) d = 0;
   return d;
+}
+
+/**
+ * Proportional phase-lock pitch controller for live beatmatching.
+ * - <= 8 ms: locked at exact targetRate
+ * - 8..140 ms: smooth proportional pitch bend (pulls drift in ~1s without audible clicks)
+ * - > 140 ms: requests an immediate beat-phase snap seek so tracks never sit off-beat
+ */
+export function computePhaseLockCorrection(
+  targetRate: number,
+  deltaMs: number
+): { mode: 'locked' | 'bend' | 'snap'; rate: number } {
+  const abs = Math.abs(deltaMs);
+  if (abs <= 8) {
+    return { mode: 'locked', rate: targetRate };
+  }
+  if (abs > 140) {
+    return { mode: 'snap', rate: targetRate };
+  }
+  const trim = Math.max(-0.06, Math.min(0.06, (deltaMs / 1000) * 0.45));
+  const rate = Math.min(2.0, Math.max(0.5, targetRate + trim));
+  return { mode: 'bend', rate };
 }
 
 /**

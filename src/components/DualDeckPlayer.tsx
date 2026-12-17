@@ -20,10 +20,12 @@ import {
 } from 'lucide-react';
 import { argbHex } from '../core/autocue';
 import {
+  DeckBeatModel,
   PlaybackRatePlan,
   buildDeckBeatModel,
   computePhaseAlignedTime,
   computePhaseDeltaMs,
+  computePhaseLockCorrection,
   computePlaybackRatePlan,
   currentBarBeat,
 } from '../core/autoBeatmatch';
@@ -59,11 +61,14 @@ interface DeckRuntime {
 
 export interface BlueprintMixStep {
   track: TrackRow;
+  bpm?: number;
   mixInSec: number;
   mixOutSec: number;
   overlapSec: number;
   mixInBar?: number;
   mixOutBar?: number;
+  mixInBeat?: number;
+  mixOutBeat?: number;
   overlapBars?: number;
   style?: TransitionStyle;
   styleLabel?: string;
@@ -80,6 +85,7 @@ export interface BlueprintMixQueue {
   playlistName: string;
   steps: BlueprintMixStep[];
   startIndex: number;
+  autoPlay?: boolean;
 }
 
 export interface DualDeckPlaybackTick {
@@ -266,9 +272,18 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
     nextIdx: number;
   }>({ deckAIdx: 0, deckBIdx: 1, nextIdx: 2 });
   const queueStateRef = useRef(queueState);
+  const autoBeatmatchRef = useRef<boolean>(true);
+  const keyLockRef = useRef<boolean>(true);
+  const masterSlotRef = useRef<'A' | 'B'>('A');
   const autoLoadNextRef = useRef<boolean>(true);
   const autoEqMixRef = useRef<boolean>(true);
   const lastEqUiSyncMsRef = useRef<number>(0);
+  const lastSnapMsRef = useRef<number>(0);
+  const rateGlideRef = useRef<{ slot: 'A' | 'B' | null; targetRate: number }>({
+    slot: null,
+    targetRate: 1,
+  });
+  const pendingAutoPlayQueueIdRef = useRef<number | null>(null);
   const blueprintQueueRef = useRef<BlueprintMixQueue | null>(blueprintQueue);
   const crossfaderRef = useRef<number>(50);
   const pendingSeekRef = useRef<{ A?: number; B?: number }>({});
@@ -281,10 +296,21 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
     mixOutSec: number;
     mixInSec: number;
     overlapSec: number;
+    overlapBars: number;
     inTriggered: boolean;
     triggerWallMs: number;
+    settleCheckAtMs: number;
+    settleDone: boolean;
     style: TransitionStyle;
     swapFrac: number;
+    outModel: DeckBeatModel | null;
+    inModel: DeckBeatModel | null;
+    outStartBeat: number;
+    inStartBeat: number;
+    inTargetRate: number;
+    inMultiplier: 0.5 | 1 | 2;
+    effectiveBpm: number;
+    continuous: boolean;
     outLoopBars?: 4 | 8;
     outLoopStartSec?: number;
     outLoopBarSec?: number;
@@ -296,10 +322,21 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
     mixOutSec: 0,
     mixInSec: 0,
     overlapSec: 16,
+    overlapBars: 8,
     inTriggered: false,
     triggerWallMs: 0,
+    settleCheckAtMs: 0,
+    settleDone: false,
     style: 'bass_swap',
     swapFrac: 0.5,
+    outModel: null,
+    inModel: null,
+    outStartBeat: 0,
+    inStartBeat: 0,
+    inTargetRate: 1,
+    inMultiplier: 1,
+    effectiveBpm: 128,
+    continuous: true,
     outLoopTriggered: false,
   });
   const deckATrackRef = useRef<TrackRow | null>(deckATrack);
@@ -320,6 +357,10 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
   }, [queueState]);
 
   useEffect(() => {
+    autoBeatmatchRef.current = autoBeatmatch;
+  }, [autoBeatmatch]);
+
+  useEffect(() => {
     autoLoadNextRef.current = autoLoadNext;
   }, [autoLoadNext]);
 
@@ -334,6 +375,7 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
   useEffect(() => {
     blueprintQueueRef.current = blueprintQueue;
     autoMixRef.current.active = false;
+    rateGlideRef.current = { slot: null, targetRate: 1 };
     setAutoMixActive(false);
     if (blueprintQueue && blueprintQueue.steps.length >= 2) {
       const start = Math.max(
@@ -344,7 +386,11 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
       queueStateRef.current = next;
       setQueueState(next);
       setCollapsed(false);
+      masterSlotRef.current = 'A';
       setMasterSlot('A');
+      autoBeatmatchRef.current = true;
+      setAutoBeatmatch(true);
+      crossfaderRef.current = 0;
       setCrossfader(0);
       setEqA(DEFAULT_EQ);
       setEqB(DEFAULT_EQ);
@@ -355,6 +401,9 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
       if (audioBRef.current && !audioBRef.current.paused) {
         audioBRef.current.pause();
         setDeckB((p) => ({ ...p, playing: false }));
+      }
+      if (blueprintQueue.autoPlay) {
+        pendingAutoPlayQueueIdRef.current = blueprintQueue.id;
       }
     }
   }, [blueprintQueue]);
@@ -615,6 +664,15 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
   };
   const [keyLock, setKeyLock] = useState<boolean>(true);
   const [masterSlot, setMasterSlot] = useState<'A' | 'B'>('A');
+
+  useEffect(() => {
+    keyLockRef.current = keyLock;
+  }, [keyLock]);
+
+  useEffect(() => {
+    masterSlotRef.current = masterSlot;
+  }, [masterSlot]);
+
   const [livePhase, setLivePhase] = useState<{
     barBeatA: number;
     barBeatB: number;
@@ -627,14 +685,38 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
     locked: true,
   });
 
-  // Build Beatgrid models for both decks
+  // Build Beatgrid models for both decks (passing Mix Blueprint analyzed BPM & cue anchor when available)
+  const stepForA = useMemo(() => {
+    if (!blueprintQueue || !deckA.track) return null;
+    const s = blueprintQueue.steps[queueState.deckAIdx];
+    return s && s.track.id === deckA.track.id ? s : null;
+  }, [blueprintQueue, queueState.deckAIdx, deckA.track]);
+
+  const stepForB = useMemo(() => {
+    if (!blueprintQueue || !deckB.track) return null;
+    const s = blueprintQueue.steps[queueState.deckBIdx];
+    return s && s.track.id === deckB.track.id ? s : null;
+  }, [blueprintQueue, queueState.deckBIdx, deckB.track]);
+
   const beatModelA = useMemo(
-    () => buildDeckBeatModel(lib, deckA.track),
-    [lib, deckA.track]
+    () =>
+      buildDeckBeatModel(
+        lib,
+        deckA.track,
+        stepForA?.bpm,
+        stepForA ? (queueState.deckAIdx <= queueState.deckBIdx ? stepForA.mixOutSec : stepForA.mixInSec) : undefined
+      ),
+    [lib, deckA.track, stepForA, queueState.deckAIdx, queueState.deckBIdx]
   );
   const beatModelB = useMemo(
-    () => buildDeckBeatModel(lib, deckB.track),
-    [lib, deckB.track]
+    () =>
+      buildDeckBeatModel(
+        lib,
+        deckB.track,
+        stepForB?.bpm,
+        stepForB ? (queueState.deckBIdx < queueState.deckAIdx ? stepForB.mixOutSec : stepForB.mixInSec) : undefined
+      ),
+    [lib, deckB.track, stepForB, queueState.deckAIdx, queueState.deckBIdx]
   );
 
   // Compute live playback rate plan for follower deck
@@ -814,15 +896,20 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
     }
 
     if (masterSlot === 'A') {
-      elA.playbackRate = 1;
+      // Do not abruptly snap a deck that is smoothly gliding back to 1.0x after a transition
+      if (rateGlideRef.current.slot !== 'A') {
+        elA.playbackRate = 1;
+      }
       elB.playbackRate = ratePlan.targetRate;
     } else {
-      elB.playbackRate = 1;
+      if (rateGlideRef.current.slot !== 'B') {
+        elB.playbackRate = 1;
+      }
       elA.playbackRate = ratePlan.targetRate;
     }
   }, [autoBeatmatch, keyLock, masterSlot, ratePlan.targetRate, beatModelA, beatModelB]);
 
-  // Real-time Beat LED + Auto-Beatmatch Phase Drift Monitor + Seamless Auto-Loops + Master VU
+  // High-precision 20ms Beat LED + Auto-Beatmatch Phase-Lock Controller + Seamless Auto-Loops + Master VU
   useEffect(() => {
     const vuBuf = new Uint8Array(128);
     const timer = window.setInterval(() => {
@@ -830,14 +917,48 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
       const elB = audioBRef.current;
       if (!elA || !elB) return;
 
-      // Seamless Auto-Loop wrap check on both decks
+      // Phase-preserving Seamless Auto-Loop wrap check on both decks
       const lpA = loopARef.current;
-      if (lpA.active && !elA.paused && lpA.endSec > lpA.startSec + 0.1 && elA.currentTime >= lpA.endSec - 0.025) {
-        elA.currentTime = lpA.startSec;
+      if (
+        lpA.active &&
+        !elA.paused &&
+        lpA.endSec > lpA.startSec + 0.1 &&
+        elA.currentTime >= lpA.endSec - 0.015
+      ) {
+        const overshoot = Math.max(0, elA.currentTime - lpA.endSec);
+        elA.currentTime = lpA.startSec + overshoot;
       }
       const lpB = loopBRef.current;
-      if (lpB.active && !elB.paused && lpB.endSec > lpB.startSec + 0.1 && elB.currentTime >= lpB.endSec - 0.025) {
-        elB.currentTime = lpB.startSec;
+      if (
+        lpB.active &&
+        !elB.paused &&
+        lpB.endSec > lpB.startSec + 0.1 &&
+        elB.currentTime >= lpB.endSec - 0.015
+      ) {
+        const overshoot = Math.max(0, elB.currentTime - lpB.endSec);
+        elB.currentTime = lpB.startSec + overshoot;
+      }
+
+      // Gentle solo-deck tempo glide back to natural 1.0x after a beatmatched transition completes
+      const glide = rateGlideRef.current;
+      if (glide.slot) {
+        const gEl = glide.slot === 'A' ? elA : elB;
+        const otherEl = glide.slot === 'A' ? elB : elA;
+        if (!gEl.paused && otherEl.paused) {
+          const diff = glide.targetRate - gEl.playbackRate;
+          if (Math.abs(diff) <= 0.0025) {
+            gEl.playbackRate = glide.targetRate;
+            rateGlideRef.current = { slot: null, targetRate: 1 };
+          } else {
+            gEl.playbackRate = Math.min(
+              2.0,
+              Math.max(0.5, gEl.playbackRate + Math.sign(diff) * 0.0025)
+            );
+          }
+        } else if (!otherEl.paused) {
+          // Stop gliding once a second deck joins so tempo stays rock-solid during the mix
+          rateGlideRef.current = { slot: null, targetRate: 1 };
+        }
       }
 
       // Live Master VU meter & Recording timer
@@ -860,10 +981,11 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
       const secA = elA.currentTime || 0;
       const secB = elB.currentTime || 0;
 
-      // Emit throttled dual-deck playhead telemetry (~4 Hz) for live Mix Blueprint waveform needles
+      // Emit dual-deck playhead telemetry (~10 Hz during auto-mix, ~4.5 Hz otherwise)
       if (onDeckPlaybackTickRef.current && (!elA.paused || !elB.paused)) {
         const now = Date.now();
-        if (now - lastTickEmitMsRef.current >= 220) {
+        const intervalMs = autoMixRef.current.active ? 95 : 220;
+        if (now - lastTickEmitMsRef.current >= intervalMs) {
           lastTickEmitMsRef.current = now;
           onDeckPlaybackTickRef.current({
             trackAId: deckATrackRef.current?.id ?? null,
@@ -874,37 +996,115 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
         }
       }
 
-      // Automated Blueprint Transition Preview (cues incoming deck at Mix-Out, applies 3-band EQ / Bass-Swap / Filter curves & Smart Outro Loop)
+      // Automated Beatmatched Blueprint Transition Preview
       const am = autoMixRef.current;
       if (am.active) {
         const outEl = am.outSlot === 'A' ? elA : elB;
         const inEl = am.inSlot === 'A' ? elA : elB;
+        const outSetter = am.outSlot === 'A' ? setDeckA : setDeckB;
         const inSetter = am.inSlot === 'A' ? setDeckA : setDeckB;
         const outSec = am.outSlot === 'A' ? secA : secB;
+
+        const computeExpectedInSec = (currentOutSec: number): number => {
+          const dur =
+            inEl.duration && !Number.isNaN(inEl.duration) ? inEl.duration : undefined;
+          let target: number;
+          if (am.outModel && am.inModel) {
+            const outBeatNow = am.outModel.timeToBeat(currentOutSec);
+            const elapsedBeats = Math.max(0, outBeatNow - am.outStartBeat);
+            const expectedInBeat = am.inStartBeat + elapsedBeats / am.inMultiplier;
+            target = am.inModel.beatToTime(expectedInBeat);
+          } else {
+            const overshoot = Math.max(0, currentOutSec - am.mixOutSec);
+            target = am.mixInSec + overshoot * am.inTargetRate;
+          }
+          if (dur !== undefined) {
+            return Math.min(Math.max(0, dur - 0.25), Math.max(0, target));
+          }
+          return Math.max(0, target);
+        };
+
         if (outEl.paused && !am.inTriggered) {
           am.active = false;
           setAutoMixActive(false);
-        } else if (outSec >= am.mixOutSec || am.inTriggered) {
+        } else if (outSec >= am.mixOutSec - 0.012 || am.inTriggered) {
           if (!am.inTriggered) {
             am.inTriggered = true;
             am.triggerWallMs = Date.now();
+            am.settleCheckAtMs = am.triggerWallMs + 130;
+            am.settleDone = false;
+            rateGlideRef.current = { slot: null, targetRate: 1 };
+
+            // Recompute exact targetRate against outEl's live playbackRate right at drop-in
+            if (am.outModel && am.inModel) {
+              const liveOutRate = outEl.playbackRate || 1;
+              const livePlan = computePlaybackRatePlan(
+                am.outModel.bpm,
+                liveOutRate,
+                am.inModel.bpm
+              );
+              am.inTargetRate = livePlan.targetRate;
+              am.inMultiplier = livePlan.multiplier;
+              am.effectiveBpm = livePlan.effectiveBpm;
+            }
+
             if (inEl.src) {
-              const dur = inEl.duration && !Number.isNaN(inEl.duration) ? inEl.duration : undefined;
-              const targetSeek = dur !== undefined ? Math.min(Math.max(0, dur - 0.25), am.mixInSec) : Math.max(0, am.mixInSec);
-              inEl.currentTime = targetSeek;
-              if (autoBeatmatch && beatModelA && beatModelB) {
-                inEl.playbackRate = ratePlan.targetRate;
-              }
+              applyPitchLock(inEl, keyLockRef.current);
+              inEl.playbackRate = am.inTargetRate;
+              inEl.currentTime = computeExpectedInSec(outEl.currentTime || am.mixOutSec);
               void inEl
                 .play()
                 .then(() => {
-                  inSetter((p) => ({ ...p, playing: true, posMs: inEl.currentTime * 1000, error: '' }));
+                  // Immediately compensate for async HTMLAudioElement .play() startup latency
+                  if (autoMixRef.current.active && !outEl.paused && !inEl.paused) {
+                    const expectedNow = computeExpectedInSec(outEl.currentTime || am.mixOutSec);
+                    const errSec = expectedNow - (inEl.currentTime || 0);
+                    if (Math.abs(errSec) > 0.014) {
+                      const dur =
+                        inEl.duration && !Number.isNaN(inEl.duration)
+                          ? inEl.duration
+                          : undefined;
+                      const compensated = expectedNow + 0.01;
+                      inEl.currentTime =
+                        dur !== undefined
+                          ? Math.min(Math.max(0, dur - 0.25), Math.max(0, compensated))
+                          : Math.max(0, compensated);
+                    }
+                    inEl.playbackRate = am.inTargetRate;
+                  }
+                  inSetter((p) => ({
+                    ...p,
+                    playing: true,
+                    posMs: inEl.currentTime * 1000,
+                    error: '',
+                  }));
                 })
                 .catch(() => {});
             }
+          } else if (
+            !am.settleDone &&
+            Date.now() >= am.settleCheckAtMs &&
+            !outEl.paused &&
+            !inEl.paused
+          ) {
+            // Second post-warmup latency settle verification (~130ms after trigger)
+            am.settleDone = true;
+            if (!am.outLoopTriggered) {
+              const expectedNow = computeExpectedInSec(outEl.currentTime || am.mixOutSec);
+              const errSec = expectedNow - (inEl.currentTime || 0);
+              if (Math.abs(errSec) > 0.018 && Math.abs(errSec) < 0.6) {
+                const dur =
+                  inEl.duration && !Number.isNaN(inEl.duration) ? inEl.duration : undefined;
+                const compensated = expectedNow + 0.008;
+                inEl.currentTime =
+                  dur !== undefined
+                    ? Math.min(Math.max(0, dur - 0.25), Math.max(0, compensated))
+                    : Math.max(0, compensated);
+              }
+            }
           }
 
-          // Engage short-outro Smart Auto-Loop on outgoing deck if planned
+          // Engage short-outro Smart Auto-Loop on outgoing deck snapped to exact beatgrid bars
           if (
             am.outLoopBars &&
             am.outLoopStartSec !== undefined &&
@@ -912,12 +1112,19 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
             outSec >= am.outLoopStartSec
           ) {
             am.outLoopTriggered = true;
-            const barLen = Math.max(1.2, am.outLoopBarSec || 2);
+            let loopEndSec: number;
+            if (am.outModel) {
+              const startBeat = am.outModel.timeToBeat(am.outLoopStartSec);
+              loopEndSec = am.outModel.beatToTime(startBeat + am.outLoopBars * 4);
+            } else {
+              const barLen = Math.max(1.2, am.outLoopBarSec || 2);
+              loopEndSec = am.outLoopStartSec + am.outLoopBars * barLen;
+            }
             const nextLoop: DeckLoopState = {
               active: true,
               bars: am.outLoopBars,
               startSec: am.outLoopStartSec,
-              endSec: am.outLoopStartSec + am.outLoopBars * barLen,
+              endSec: loopEndSec,
             };
             if (am.outSlot === 'A') {
               loopARef.current = nextLoop;
@@ -928,12 +1135,24 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
             }
           }
 
-          const span = Math.max(2, am.overlapSec);
-          const elapsedSec =
-            am.triggerWallMs > 0
-              ? (Date.now() - am.triggerWallMs) / 1000
-              : Math.max(0, outSec - am.mixOutSec);
-          const progress = Math.max(0, Math.min(1, elapsedSec / span));
+          // Beat-accurate transition progress so Bass-Swap & Drop-Cut land right on the downbeat
+          const totalOverlapBeats = Math.max(4, am.overlapBars * 4);
+          let progress: number;
+          if (am.outModel && !am.outLoopTriggered) {
+            const elapsedBeats = Math.max(
+              0,
+              am.outModel.timeToBeat(outSec) - am.outStartBeat
+            );
+            progress = Math.max(0, Math.min(1, elapsedBeats / totalOverlapBeats));
+          } else {
+            const beatSec = 60 / Math.max(40, am.effectiveBpm || 128);
+            const span = Math.max(2, totalOverlapBeats * beatSec);
+            const elapsedSec =
+              am.triggerWallMs > 0
+                ? (Date.now() - am.triggerWallMs) / 1000
+                : Math.max(0, outSec - am.mixOutSec);
+            progress = Math.max(0, Math.min(1, elapsedSec / span));
+          }
           const frame = evaluateTransitionAutomation(am.style, progress, am.swapFrac);
 
           const targetXf =
@@ -966,7 +1185,7 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
             applyEqToDsp(dspBRef.current, eqForB);
 
             const nowMs = Date.now();
-            if (nowMs - lastEqUiSyncMsRef.current >= 140) {
+            if (nowMs - lastEqUiSyncMsRef.current >= 110) {
               lastEqUiSyncMsRef.current = nowMs;
               setEqA(eqForA);
               setEqB(eqForB);
@@ -974,8 +1193,18 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
           }
 
           if (progress >= 1) {
+            const finishedOutSlot = am.outSlot;
+            const liveInSlot = am.inSlot;
+            const keepContinuous = am.continuous && autoLoadNextRef.current;
+
             am.active = false;
             setAutoMixActive(false);
+
+            // Pause silent outgoing deck cleanly & reset EQ/loop
+            if (!outEl.paused) {
+              outEl.pause();
+              outSetter((p) => ({ ...p, playing: false }));
+            }
             if (autoEqMixRef.current) {
               applyEqToDsp(dspARef.current, DEFAULT_EQ);
               applyEqToDsp(dspBRef.current, DEFAULT_EQ);
@@ -983,7 +1212,7 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
               setEqB(DEFAULT_EQ);
             }
             if (am.outLoopTriggered) {
-              if (am.outSlot === 'A') {
+              if (finishedOutSlot === 'A') {
                 loopARef.current = EMPTY_LOOP;
                 setLoopA(EMPTY_LOOP);
               } else {
@@ -991,13 +1220,142 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
                 setLoopB(EMPTY_LOOP);
               }
             }
+
+            // Transfer Tempo Master to the now-solo incoming deck and glide its tempo gently to 1.0x
+            masterSlotRef.current = liveInSlot;
+            setMasterSlot(liveInSlot);
+            if (Math.abs((inEl.playbackRate || 1) - 1) > 0.003) {
+              rateGlideRef.current = { slot: liveInSlot, targetRate: 1 };
+            }
+
+            // Auto-load next blueprint track onto the silent outgoing deck & optionally arm next beatmatched mix
+            const bqNow = blueprintQueueRef.current;
+            const curNow = queueStateRef.current;
+            if (bqNow && autoLoadNextRef.current && curNow.nextIdx < bqNow.steps.length) {
+              const nextStep = bqNow.steps[curNow.nextIdx];
+              const currentLiveStepIdx =
+                liveInSlot === 'A' ? curNow.deckAIdx : curNow.deckBIdx;
+              const liveStep = bqNow.steps[currentLiveStepIdx];
+              if (nextStep) {
+                const updated =
+                  finishedOutSlot === 'A'
+                    ? {
+                        deckAIdx: curNow.nextIdx,
+                        deckBIdx: curNow.deckBIdx,
+                        nextIdx: curNow.nextIdx + 1,
+                      }
+                    : {
+                        deckAIdx: curNow.deckAIdx,
+                        deckBIdx: curNow.nextIdx,
+                        nextIdx: curNow.nextIdx + 1,
+                      };
+                queueStateRef.current = updated;
+                setQueueState(updated);
+
+                if (finishedOutSlot === 'A') {
+                  pendingSeekRef.current.A = nextStep.mixInSec;
+                  if (deckATrackRef.current?.id === nextStep.track.id) {
+                    elA.currentTime = nextStep.mixInSec;
+                    setDeckA((p) => ({
+                      ...p,
+                      playing: false,
+                      posMs: nextStep.mixInSec * 1000,
+                    }));
+                    pendingSeekRef.current.A = undefined;
+                  } else {
+                    onAssignDeckARef.current(nextStep.track);
+                  }
+                } else {
+                  pendingSeekRef.current.B = nextStep.mixInSec;
+                  if (deckBTrackRef.current?.id === nextStep.track.id) {
+                    elB.currentTime = nextStep.mixInSec;
+                    setDeckB((p) => ({
+                      ...p,
+                      playing: false,
+                      posMs: nextStep.mixInSec * 1000,
+                    }));
+                    pendingSeekRef.current.B = undefined;
+                  } else {
+                    onAssignDeckBRef.current(nextStep.track);
+                  }
+                }
+
+                if (currentLiveStepIdx >= 0 && currentLiveStepIdx < bqNow.steps.length - 1) {
+                  onBlueprintStepChangeRef.current?.(currentLiveStepIdx);
+                }
+
+                // Arm next beatmatched transition seamlessly when playing through the blueprint
+                if (keepContinuous && liveStep) {
+                  const nextOutModel = buildDeckBeatModel(
+                    lib,
+                    liveStep.track,
+                    liveStep.bpm,
+                    liveStep.mixOutSec
+                  );
+                  const nextInModel = buildDeckBeatModel(
+                    lib,
+                    nextStep.track,
+                    nextStep.bpm,
+                    nextStep.mixInSec
+                  );
+                  const nextPlan = computePlaybackRatePlan(
+                    nextOutModel?.bpm || liveStep.bpm || 128,
+                    inEl.playbackRate || 1,
+                    nextInModel?.bpm || nextStep.bpm || 128
+                  );
+                  const nextSwapFrac =
+                    liveStep.overlapBars && liveStep.bassSwapAtBar
+                      ? Math.max(
+                          0.15,
+                          Math.min(0.85, liveStep.bassSwapAtBar / liveStep.overlapBars)
+                        )
+                      : 0.5;
+                  autoMixRef.current = {
+                    active: true,
+                    outSlot: liveInSlot,
+                    inSlot: finishedOutSlot,
+                    mixOutSec: liveStep.mixOutSec,
+                    mixInSec: nextStep.mixInSec,
+                    overlapSec: Math.max(4, liveStep.overlapSec || 16),
+                    overlapBars: liveStep.overlapBars || 8,
+                    inTriggered: false,
+                    triggerWallMs: 0,
+                    settleCheckAtMs: 0,
+                    settleDone: false,
+                    style: liveStep.style || 'bass_swap',
+                    swapFrac: nextSwapFrac,
+                    outModel: nextOutModel,
+                    inModel: nextInModel,
+                    outStartBeat: nextOutModel
+                      ? nextOutModel.timeToBeat(liveStep.mixOutSec)
+                      : 0,
+                    inStartBeat: nextInModel
+                      ? nextInModel.timeToBeat(nextStep.mixInSec)
+                      : 0,
+                    inTargetRate: nextPlan.targetRate,
+                    inMultiplier: nextPlan.multiplier,
+                    effectiveBpm: nextPlan.effectiveBpm,
+                    continuous: true,
+                    outLoopBars: liveStep.recommendedLoopBars,
+                    outLoopStartSec: liveStep.recommendedLoopStartSec,
+                    outLoopBarSec: liveStep.barSec,
+                    outLoopTriggered: false,
+                  };
+                  setAutoMixActive(true);
+                }
+
+                onStatusRef.current(
+                  `Beatmatched transition complete — Deck ${liveInSlot} playing · auto-cued #${String(curNow.nextIdx + 1).padStart(2, '0')} "${nextStep.track.title || nextStep.track.filename}" on Deck ${finishedOutSlot} @ Mix-In ${fmtTime(nextStep.mixInSec * 1000)}.`
+                );
+              }
+            }
           }
         }
       }
 
-      // Auto-load next Mix Blueprint track onto outgoing deck once faded out past the overlap
+      // Manual crossfade Auto-Load Next Blueprint Track onto outgoing deck once faded out past the overlap
       const bq = blueprintQueueRef.current;
-      if (bq && autoLoadNextRef.current) {
+      if (bq && autoLoadNextRef.current && !autoMixRef.current.active) {
         const cur = queueStateRef.current;
         if (cur.nextIdx < bq.steps.length) {
           const stepA = bq.steps[cur.deckAIdx];
@@ -1014,7 +1372,11 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
             if (nextStep) {
               elA.pause();
               setDeckA((p) => ({ ...p, playing: false }));
+              masterSlotRef.current = 'B';
               setMasterSlot('B');
+              if (Math.abs((elB.playbackRate || 1) - 1) > 0.003) {
+                rateGlideRef.current = { slot: 'B', targetRate: 1 };
+              }
               const updated = {
                 deckAIdx: cur.nextIdx,
                 deckBIdx: cur.deckBIdx,
@@ -1048,7 +1410,11 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
             if (nextStep) {
               elB.pause();
               setDeckB((p) => ({ ...p, playing: false }));
+              masterSlotRef.current = 'A';
               setMasterSlot('A');
+              if (Math.abs((elA.playbackRate || 1) - 1) > 0.003) {
+                rateGlideRef.current = { slot: 'A', targetRate: 1 };
+              }
               const updated = {
                 deckAIdx: cur.deckAIdx,
                 deckBIdx: cur.nextIdx,
@@ -1075,39 +1441,78 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
         }
       }
 
-      const barA = currentBarBeat(beatModelA, secA);
-      const barB = currentBarBeat(beatModelB, secB);
+      // Active beat models (prefer autoMixRef's fresh models during an active automated transition)
+      const useAmModels = Boolean(am.active && am.inTriggered && am.outModel && am.inModel);
+      const activeMasterSlot = useAmModels ? am.outSlot : masterSlotRef.current;
+      const modelA = useAmModels
+        ? am.outSlot === 'A'
+          ? am.outModel
+          : am.inModel
+        : beatModelA;
+      const modelB = useAmModels
+        ? am.outSlot === 'B'
+          ? am.outModel
+          : am.inModel
+        : beatModelB;
 
-      if (!beatModelA || !beatModelB) {
+      const barA = currentBarBeat(modelA, secA);
+      const barB = currentBarBeat(modelB, secB);
+
+      if (!modelA || !modelB) {
         setLivePhase({ barBeatA: barA, barBeatB: barB, deltaMs: 0, locked: false });
         return;
       }
 
-      const masterModel = masterSlot === 'A' ? beatModelA : beatModelB;
-      const followerModel = masterSlot === 'A' ? beatModelB : beatModelA;
-      const masterSec = masterSlot === 'A' ? secA : secB;
-      const followerSec = masterSlot === 'A' ? secB : secA;
-      const followerEl = masterSlot === 'A' ? elB : elA;
-      const masterEl = masterSlot === 'A' ? elA : elB;
+      const masterModel = activeMasterSlot === 'A' ? modelA : modelB;
+      const followerModel = activeMasterSlot === 'A' ? modelB : modelA;
+      const masterSec = activeMasterSlot === 'A' ? secA : secB;
+      const followerSec = activeMasterSlot === 'A' ? secB : secA;
+      const followerEl = activeMasterSlot === 'A' ? elB : elA;
+      const masterEl = activeMasterSlot === 'A' ? elA : elB;
+
+      const liveMasterRate = masterEl.playbackRate || 1;
+      const livePlan = useAmModels
+        ? {
+            targetRate: am.inTargetRate,
+            multiplier: am.inMultiplier,
+            effectiveBpm: am.effectiveBpm,
+          }
+        : computePlaybackRatePlan(masterModel.bpm, liveMasterRate, followerModel.bpm);
 
       const deltaMs = computePhaseDeltaMs(
         masterModel,
         masterSec,
         followerModel,
         followerSec,
-        ratePlan.effectiveBpm,
-        ratePlan.multiplier
+        livePlan.effectiveBpm,
+        livePlan.multiplier
       );
       const locked = Math.abs(deltaMs) <= 18;
 
-      if (autoBeatmatch && !masterEl.paused && !followerEl.paused) {
-        if (Math.abs(deltaMs) > 20 && Math.abs(deltaMs) <= 180) {
-          const trim = deltaMs > 0 ? 0.018 : -0.018;
-          followerEl.playbackRate = Math.min(2.0, Math.max(0.5, ratePlan.targetRate + trim));
-        } else {
-          if (Math.abs(followerEl.playbackRate - ratePlan.targetRate) > 0.0005) {
-            followerEl.playbackRate = ratePlan.targetRate;
+      if (autoBeatmatchRef.current && !masterEl.paused && !followerEl.paused) {
+        const corr = computePhaseLockCorrection(livePlan.targetRate, deltaMs);
+        if (corr.mode === 'snap') {
+          const nowMs = Date.now();
+          if (nowMs - lastSnapMsRef.current >= 600) {
+            lastSnapMsRef.current = nowMs;
+            const dur =
+              followerEl.duration && !Number.isNaN(followerEl.duration)
+                ? followerEl.duration
+                : undefined;
+            const aligned = computePhaseAlignedTime(
+              masterModel,
+              masterSec,
+              followerModel,
+              followerSec,
+              livePlan.multiplier,
+              'beat',
+              dur
+            );
+            followerEl.currentTime = aligned;
+            followerEl.playbackRate = livePlan.targetRate;
           }
+        } else if (Math.abs(followerEl.playbackRate - corr.rate) > 0.0004) {
+          followerEl.playbackRate = corr.rate;
         }
       }
 
@@ -1117,10 +1522,10 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
         deltaMs,
         locked,
       });
-    }, 45);
+    }, 20);
 
     return () => window.clearInterval(timer);
-  }, [autoBeatmatch, beatModelA, beatModelB, masterSlot, ratePlan]);
+  }, [lib, autoBeatmatch, beatModelA, beatModelB, masterSlot, ratePlan]);
 
   // Clear deck loop when track changes
   useEffect(() => {
@@ -1382,14 +1787,33 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
       const inStep = bq.steps[aIsOut ? cur.deckBIdx : cur.deckAIdx];
       if (!outStep || !inStep) return;
 
-      const leadBarsSec = outStep.barSec ? outStep.barSec * 4 : 8;
-      const leadInOut = Math.max(0, outStep.mixOutSec - leadBarsSec);
+      // Build exact fresh beat models directly from lib + blueprint analyzed BPMs (immune to stale React state)
+      const outModel = buildDeckBeatModel(lib, outStep.track, outStep.bpm, outStep.mixOutSec);
+      const inModel = buildDeckBeatModel(lib, inStep.track, inStep.bpm, inStep.mixInSec);
+      const transitionPlan = computePlaybackRatePlan(
+        outModel?.bpm || outStep.bpm || 128,
+        1,
+        inModel?.bpm || inStep.bpm || 128
+      );
+
+      // Snap 4-bar lead-in directly onto the beatgrid when available
+      const leadInOut = outModel
+        ? Math.max(0, outModel.beatToTime(Math.max(0, outModel.timeToBeat(outStep.mixOutSec) - 16)))
+        : Math.max(0, outStep.mixOutSec - (outStep.barSec ? outStep.barSec * 4 : 8));
 
       autoMixRef.current.active = false;
+      rateGlideRef.current = { slot: null, targetRate: 1 };
       setAutoMixActive(false);
+
+      // Force Auto-Beatmatch ON & designate outgoing deck as Tempo Master immediately
+      autoBeatmatchRef.current = true;
+      setAutoBeatmatch(true);
+      masterSlotRef.current = outSlot;
       setMasterSlot(outSlot);
-      setCrossfader(outSlot === 'A' ? 0 : 100);
-      crossfaderRef.current = outSlot === 'A' ? 0 : 100;
+
+      const initialXf = outSlot === 'A' ? 0 : 100;
+      crossfaderRef.current = initialXf;
+      setCrossfader(initialXf);
       loopARef.current = EMPTY_LOOP;
       loopBRef.current = EMPTY_LOOP;
       setLoopA(EMPTY_LOOP);
@@ -1419,6 +1843,16 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
         loadTrackIntoAudio(inSlot, inStep.track, inStep.mixInSec, false),
       ]);
 
+      // Enforce exact beatmatched tempo & pitch lock on both elements immediately after load
+      if (outEl) {
+        applyPitchLock(outEl, keyLockRef.current);
+        outEl.playbackRate = 1;
+      }
+      if (inEl) {
+        applyPitchLock(inEl, keyLockRef.current);
+        inEl.playbackRate = transitionPlan.targetRate;
+      }
+
       if (autoStartTransition) {
         const stillPlaying = outEl && !outEl.paused;
         if (stillPlaying) {
@@ -1434,30 +1868,60 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
             mixOutSec: outStep.mixOutSec,
             mixInSec: inStep.mixInSec,
             overlapSec: Math.max(4, outStep.overlapSec || 16),
+            overlapBars: outStep.overlapBars || 8,
             inTriggered: false,
             triggerWallMs: 0,
+            settleCheckAtMs: 0,
+            settleDone: false,
             style,
             swapFrac,
+            outModel,
+            inModel,
+            outStartBeat: outModel ? outModel.timeToBeat(outStep.mixOutSec) : 0,
+            inStartBeat: inModel ? inModel.timeToBeat(inStep.mixInSec) : 0,
+            inTargetRate: transitionPlan.targetRate,
+            inMultiplier: transitionPlan.multiplier,
+            effectiveBpm: transitionPlan.effectiveBpm,
+            continuous: autoLoadNextRef.current,
             outLoopBars: outStep.recommendedLoopBars,
             outLoopStartSec: outStep.recommendedLoopStartSec,
             outLoopBarSec: outStep.barSec,
             outLoopTriggered: false,
           };
           setAutoMixActive(true);
-          const eqTag = autoEqMixRef.current ? ` · Auto ${outStep.styleLabel || 'EQ/Bass-Swap'}` : '';
-          const loopTag = outStep.recommendedLoopBars ? ` · Auto ${outStep.recommendedLoopBars}b Outro Loop` : '';
+          const pitchStr =
+            Math.abs(transitionPlan.pitchDeltaPct) >= 0.05
+              ? ` · Synced ${transitionPlan.effectiveBpm.toFixed(1)} BPM (${transitionPlan.pitchDeltaPct >= 0 ? '+' : ''}${transitionPlan.pitchDeltaPct.toFixed(1)}%)`
+              : ` · Locked ${transitionPlan.effectiveBpm.toFixed(1)} BPM`;
+          const eqTag = autoEqMixRef.current ? ` · ${outStep.styleLabel || 'EQ/Bass-Swap'}` : '';
+          const loopTag = outStep.recommendedLoopBars ? ` · ${outStep.recommendedLoopBars}b Outro Loop` : '';
           onStatus(
-            `Previewing Mix #${Math.min(cur.deckAIdx, cur.deckBIdx) + 1} → #${Math.max(cur.deckAIdx, cur.deckBIdx) + 1}: Deck ${outSlot} leading in (-4b) → Deck ${inSlot} drops @ ${fmtTime(outStep.mixOutSec * 1000)}${eqTag}${loopTag}.`
+            `Beatmatched Preview #${Math.min(cur.deckAIdx, cur.deckBIdx) + 1} → #${Math.max(cur.deckAIdx, cur.deckBIdx) + 1}: Deck ${outSlot} (-4b) → Deck ${inSlot} drops @ ${fmtTime(outStep.mixOutSec * 1000)}${pitchStr}${eqTag}${loopTag}.`
           );
         }
       } else {
         onStatus(
-          `Cued Mix Points — Deck ${outSlot} @ ${fmtTime(leadInOut * 1000)} (-4b before Mix-Out) · Deck ${inSlot} @ Mix-In ${fmtTime(inStep.mixInSec * 1000)}.`
+          `Cued Beatmatched Mix — Deck ${outSlot} @ ${fmtTime(leadInOut * 1000)} (-4b) · Deck ${inSlot} @ Mix-In ${fmtTime(inStep.mixInSec * 1000)} (${transitionPlan.effectiveBpm.toFixed(1)} BPM sync ready).`
         );
       }
     },
-    [ensureEqGraph, loadTrackIntoAudio, onStatus]
+    [ensureEqGraph, lib, loadTrackIntoAudio, onStatus]
   );
+
+  // Automatically kick off beatmatched preview when Mix Blueprint triggers an autoPlay queue
+  useEffect(() => {
+    if (
+      blueprintQueue &&
+      blueprintQueue.autoPlay &&
+      pendingAutoPlayQueueIdRef.current === blueprintQueue.id
+    ) {
+      pendingAutoPlayQueueIdRef.current = null;
+      const t = window.setTimeout(() => {
+        void cueBlueprintMixPoints(true);
+      }, 40);
+      return () => window.clearTimeout(t);
+    }
+  }, [blueprintQueue, cueBlueprintMixPoints]);
 
   const jumpBlueprintTransition = useCallback(
     (delta: -1 | 1) => {
@@ -2258,6 +2722,19 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
                     }`
                   : 'Final tracks loaded'}
               </span>
+              {autoBeatmatch && beatModelA && beatModelB && (
+                <span
+                  className={`px-1.5 py-0.5 rounded border font-mono-num text-[10px] font-bold whitespace-nowrap ${
+                    livePhase.locked
+                      ? 'bg-emerald-100 dark:bg-emerald-950/70 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-300'
+                      : 'bg-amber-100 dark:bg-amber-950/70 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300'
+                  }`}
+                >
+                  BEATMATCH {ratePlan.effectiveBpm.toFixed(1)} BPM · Δ
+                  {livePhase.deltaMs >= 0 ? '+' : ''}
+                  {livePhase.deltaMs}ms
+                </span>
+              )}
             </div>
             <div className="flex flex-wrap items-center gap-1.5 shrink-0">
               <button
@@ -2270,14 +2747,14 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
                     applyEqToDsp(dspBRef.current, DEFAULT_EQ);
                     setEqA(DEFAULT_EQ);
                     setEqB(DEFAULT_EQ);
-                    onStatus('Stopped automated transition — manual mixer control active.');
+                    onStatus('Stopped automated beatmatched transition — manual mixer control active.');
                   } else {
                     void cueBlueprintMixPoints(true);
                   }
                 }}
                 {...infoTip(
-                  autoMixActive ? 'Stop Auto-Mix Preview' : 'Preview A → B Transition Automatically',
-                  'Plays the outgoing deck from 4 bars before Mix-Out, starts the incoming deck beat-synced at Mix-In, and automates crossfader + 3-band EQ/Bass-Swap/Filter across the planned overlap.'
+                  autoMixActive ? 'Stop Auto-Mix Preview' : 'Preview Beatmatched A → B Transition',
+                  'Plays the outgoing deck from 4 bars before Mix-Out, locks tempo & downbeat phase on the incoming deck at Mix-In, and automates crossfader + 3-band EQ/Bass-Swap/Filter across the overlap.'
                 )}
                 className={`px-2 py-0.5 rounded border text-[10.5px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap ${
                   autoMixActive
@@ -2286,7 +2763,7 @@ export const DualDeckPlayer: React.FC<DualDeckPlayerProps> = ({
                 }`}
               >
                 {autoMixActive ? <Square size={9} /> : <Play size={10} />}
-                {autoMixActive ? 'Stop Auto-Mix' : 'Preview Transition'}
+                {autoMixActive ? 'Stop Auto-Mix' : 'Preview Beatmatched'}
               </button>
               <button
                 type="button"

@@ -1015,7 +1015,9 @@ export default function App() {
     setDeckBSeekSec(stepB.mixInSec);
     setDeckSeekNonce((n) => n + 1);
     setStatus(
-      `Loaded Mix Blueprint #${start + 1} → #${start + 2} into Dual Decks (Auto-Load Next ON) — Deck A @ ${fmtTime(leadInA * 1000)}, Deck B @ ${fmtTime(stepB.mixInSec * 1000)}.`
+      queue.autoPlay
+        ? `Starting beatmatched Mix Blueprint #${start + 1} → #${start + 2} on Dual Decks — Deck A @ ${fmtTime(leadInA * 1000)} → Deck B @ ${fmtTime(stepB.mixInSec * 1000)}.`
+        : `Staged Mix Blueprint #${start + 1} → #${start + 2} on Dual Decks (Auto-Beatmatch ON) — Deck A @ ${fmtTime(leadInA * 1000)}, Deck B @ ${fmtTime(stepB.mixInSec * 1000)}.`
     );
   }, []);
 
