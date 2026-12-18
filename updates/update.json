@@ -1,10 +1,9 @@
 {
-  "version": "3.3.1",
-  "buildTime": "12/18/2026 11:15:08",
-  "url": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/download/v3.3.1/Rollin.Cue.Generator.Setup.3.3.1.exe",
-  "sha256": "de3a1fb3fbda0b8b8f5c67c48d8d5bd6a806f94d53553cef12d64d30682f8a58",
-  "size": 88890782,
-  "releasePage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v3.3.1",
-  "notes": "Rollin Cue Generator v3.3.1 — Engine DJ Database Write Fix for Mix Blueprint (atomic playlist + track linked-list inserts, automatic duplicate title disambiguation, databaseUuid fallback, Windows Defender rename retry, and 1-click saving of ordered playlists + Mix-In/Mix-Out cues & Smart Outro Loops), plus inline Mix Blueprint Track Editing (metadata editing, drag-and-drop reordering, undo history, and compatibility-ranked Add/Insert/Replace Track Picker) and Beatmatched Mix Blueprint Preview."
+  "version": "3.3.2",
+  "buildTime": "2026-12-18T13:19:00.000Z",
+  "url": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/download/v3.3.2/Rollin.Cue.Generator.Setup.3.3.2.exe",
+  "sha256": "",
+  "size": 0,
+  "releasePage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v3.3.2",
+  "notes": "Rollin Cue Generator v3.3.2 — Added Playlist Bulk Select in Beatgrid & Waveform Audit (multi-playlist checkboxes, folder cascading, Shift+Click range selection, Ctrl+Click toggle, Tick All/Filtered, and Clear) plus exact Engine DJ beatgrid accuracy fixes and reliable Mix Blueprint Engine DJ database saving."
 }
-

@@ -4,6 +4,7 @@ import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  CheckSquare,
   ChevronDown,
   ChevronRight,
   FileAudio,
@@ -11,10 +12,12 @@ import {
   FolderOpen,
   ListMusic,
   Lock,
+  MinusSquare,
   Play,
   Search,
   ShieldCheck,
   Sparkles,
+  Square,
   Unlock,
   Wrench,
   X,
@@ -106,9 +109,11 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
   onAlert,
   onConfirm,
 }) => {
-  const [selectedPlaylistId, setSelectedPlaylistId] = useState<number | 'all'>(() =>
-    currentList !== null ? currentList : 'all'
+  const [selectAllLibrary, setSelectAllLibrary] = useState<boolean>(() => currentList === null);
+  const [selectedPlaylistIds, setSelectedPlaylistIds] = useState<Set<number>>(() =>
+    currentList !== null ? new Set([currentList]) : new Set()
   );
+  const lastPlaylistAnchorRef = useRef<number | null>(currentList);
   const [playlistFilter, setPlaylistFilter] = useState<string>('');
   const [trackFilter, setTrackFilter] = useState<string>('');
   const [expandedFolders, setExpandedFolders] = useState<Set<number>>(() => new Set());
@@ -153,20 +158,32 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
 
   // Reset stale audit state only when a completely different Engine DJ database is opened
   const prevLibRef = useRef(lib);
+  const prevCurrentListRef = useRef(currentList);
   useEffect(() => {
     if (prevLibRef.current !== lib) {
       prevLibRef.current = lib;
+      prevCurrentListRef.current = currentList;
       cancelScanRef.current = true;
       setScanning(false);
       setResults([]);
       setCheckedIds(new Set());
       setActiveTrackId(null);
       setPreScanTrackId(null);
-      setSelectedPlaylistId(currentList !== null ? currentList : 'all');
+      setSelectAllLibrary(currentList === null);
+      setSelectedPlaylistIds(currentList !== null ? new Set([currentList]) : new Set());
+      lastPlaylistAnchorRef.current = currentList;
       return;
     }
-    if (currentList !== null && results.length === 0 && !scanning) {
-      setSelectedPlaylistId(currentList);
+    if (
+      prevCurrentListRef.current !== currentList &&
+      currentList !== null &&
+      results.length === 0 &&
+      !scanning
+    ) {
+      prevCurrentListRef.current = currentList;
+      setSelectAllLibrary(false);
+      setSelectedPlaylistIds(new Set([currentList]));
+      lastPlaylistAnchorRef.current = currentList;
     }
   }, [lib, currentList, results.length, scanning]);
 
@@ -189,26 +206,74 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
     return map;
   }, [playlists]);
 
-  const selectedPlaylistName = useMemo(() => {
-    if (selectedPlaylistId === 'all') return `All Collection Tracks (${rows.length})`;
-    const pl = playlists.find((p) => p.id === selectedPlaylistId);
-    return pl ? `${pl.title} (${pl.count})` : 'Select a playlist';
-  }, [selectedPlaylistId, playlists, rows.length]);
+  const playlistById = useMemo(() => {
+    const map = new Map<number, PlaylistRow>();
+    for (const p of playlists) map.set(p.id, p);
+    return map;
+  }, [playlists]);
 
-  const targetTracks = useMemo(() => {
-    if (!lib) return [] as TrackRow[];
-    if (selectedPlaylistId === 'all') return rows;
-    const ids = lib.playlistTrackIdsRecursive([selectedPlaylistId]);
-    const byId = new Map<number, TrackRow>();
-    for (const r of rows) byId.set(r.id, r);
-    return ids.map((id) => byId.get(id)).filter((t): t is TrackRow => Boolean(t));
-  }, [lib, rows, selectedPlaylistId]);
+  const getDescendantPlaylistIds = (rootId: number): number[] => {
+    const out = [rootId];
+    const stack = [rootId];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      for (const child of playlistsByParent.get(cur) || []) {
+        out.push(child.id);
+        stack.push(child.id);
+      }
+    }
+    return out;
+  };
 
   const rowsById = useMemo(() => {
     const map = new Map<number, TrackRow>();
     for (const r of rows) map.set(r.id, r);
     return map;
   }, [rows]);
+
+  const targetTracks = useMemo(() => {
+    if (!lib) return [] as TrackRow[];
+    if (selectAllLibrary) return rows;
+    if (selectedPlaylistIds.size === 0) return [] as TrackRow[];
+    const ids = lib.playlistTrackIdsRecursive(Array.from(selectedPlaylistIds));
+    const seen = new Set<number>();
+    const out: TrackRow[] = [];
+    for (const id of ids) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const tr = rowsById.get(id);
+      if (tr) out.push(tr);
+    }
+    return out;
+  }, [lib, rows, rowsById, selectAllLibrary, selectedPlaylistIds]);
+
+  const selectedPlaylistTitles = useMemo(() => {
+    if (selectAllLibrary) return [];
+    const titles: string[] = [];
+    for (const p of playlists) {
+      if (selectedPlaylistIds.has(p.id)) titles.push(p.title);
+    }
+    return titles;
+  }, [playlists, selectAllLibrary, selectedPlaylistIds]);
+
+  const selectedPlaylistName = useMemo(() => {
+    if (selectAllLibrary) return `All Collection Tracks (${rows.length})`;
+    if (selectedPlaylistIds.size === 0) return 'No Playlists Selected (0)';
+    if (selectedPlaylistIds.size === 1) {
+      const onlyId = Array.from(selectedPlaylistIds)[0];
+      const pl = playlistById.get(onlyId);
+      return pl ? `${pl.title} (${targetTracks.length})` : `1 Playlist (${targetTracks.length})`;
+    }
+    const firstTitle = selectedPlaylistTitles[0] || 'Playlists';
+    return `${firstTitle} + ${selectedPlaylistIds.size - 1} more (${targetTracks.length} unique)`;
+  }, [
+    selectAllLibrary,
+    rows.length,
+    selectedPlaylistIds,
+    playlistById,
+    targetTracks.length,
+    selectedPlaylistTitles,
+  ]);
 
   // Track-level DB info + audio readiness (reactive to audioRevision)
   const trackReadyMap = useMemo(() => {
@@ -758,9 +823,43 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
     return kids.some(matchesPlaylistFilter);
   };
 
-  const selectPlaylistScope = (nextId: number | 'all') => {
-    if (scanning || applying) return;
-    setSelectedPlaylistId(nextId);
+  // Flattened visible tree order for Shift+Click range bulk-select & Tick All/Filtered
+  const visibleOrderedPlaylistIds = useMemo(() => {
+    const out: number[] = [];
+    const walk = (parentId: number | null) => {
+      const list = (playlistsByParent.get(parentId) || []).filter(matchesPlaylistFilter);
+      for (const pl of list) {
+        out.push(pl.id);
+        const kids = (playlistsByParent.get(pl.id) || []).filter(matchesPlaylistFilter);
+        const isExp = expandedFolders.has(pl.id) || playlistFilter.trim().length > 0;
+        if (kids.length > 0 && isExp) walk(pl.id);
+      }
+    };
+    walk(null);
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playlistsByParent, expandedFolders, playlistFilter]);
+
+  const allMatchingPlaylistIds = useMemo(() => {
+    const out: number[] = [];
+    const walk = (parentId: number | null) => {
+      const list = (playlistsByParent.get(parentId) || []).filter(matchesPlaylistFilter);
+      for (const pl of list) {
+        out.push(pl.id);
+        walk(pl.id);
+      }
+    };
+    walk(null);
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playlistsByParent, playlistFilter]);
+
+  const allMatchingSelected =
+    !selectAllLibrary &&
+    allMatchingPlaylistIds.length > 0 &&
+    allMatchingPlaylistIds.every((id) => selectedPlaylistIds.has(id));
+
+  const resetScopeResults = () => {
     setResults([]);
     setCheckedIds(new Set());
     setPreScanTrackId(null);
@@ -769,21 +868,127 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
     lastCheckAnchorRef.current = null;
   };
 
+  const selectEntireLibrary = () => {
+    if (scanning || applying) return;
+    setSelectAllLibrary(true);
+    setSelectedPlaylistIds(new Set());
+    lastPlaylistAnchorRef.current = null;
+    resetScopeResults();
+  };
+
+  const selectSinglePlaylist = (plId: number) => {
+    if (scanning || applying) return;
+    setSelectAllLibrary(false);
+    setSelectedPlaylistIds(new Set([plId]));
+    lastPlaylistAnchorRef.current = plId;
+    resetScopeResults();
+  };
+
+  const togglePlaylistBulk = (plId: number, shiftKey = false) => {
+    if (scanning || applying) return;
+    const anchor = lastPlaylistAnchorRef.current;
+    if (shiftKey && anchor !== null && visibleOrderedPlaylistIds.includes(anchor)) {
+      const i0 = visibleOrderedPlaylistIds.indexOf(anchor);
+      const i1 = visibleOrderedPlaylistIds.indexOf(plId);
+      if (i0 >= 0 && i1 >= 0) {
+        const lo = Math.min(i0, i1);
+        const hi = Math.max(i0, i1);
+        const rangeIds = visibleOrderedPlaylistIds.slice(lo, hi + 1);
+        setSelectAllLibrary(false);
+        setSelectedPlaylistIds((prev) => {
+          const next = selectAllLibrary ? new Set<number>() : new Set(prev);
+          const willCheck = !next.has(plId);
+          for (const rid of rangeIds) {
+            const branch = getDescendantPlaylistIds(rid);
+            for (const bid of branch) {
+              if (willCheck) next.add(bid);
+              else next.delete(bid);
+            }
+          }
+          return next;
+        });
+        lastPlaylistAnchorRef.current = plId;
+        resetScopeResults();
+        return;
+      }
+    }
+
+    const branch = getDescendantPlaylistIds(plId);
+    setSelectAllLibrary(false);
+    setSelectedPlaylistIds((prev) => {
+      const next = selectAllLibrary ? new Set<number>() : new Set(prev);
+      const allBranchChecked = branch.every((id) => next.has(id));
+      for (const id of branch) {
+        if (allBranchChecked) next.delete(id);
+        else next.add(id);
+      }
+      return next;
+    });
+    lastPlaylistAnchorRef.current = plId;
+    resetScopeResults();
+  };
+
+  const toggleSelectAllMatchingPlaylists = () => {
+    if (scanning || applying || allMatchingPlaylistIds.length === 0) return;
+    setSelectAllLibrary(false);
+    if (allMatchingSelected) {
+      setSelectedPlaylistIds((prev) => {
+        const next = new Set(prev);
+        for (const id of allMatchingPlaylistIds) next.delete(id);
+        return next;
+      });
+    } else {
+      setSelectedPlaylistIds((prev) => {
+        const next = selectAllLibrary ? new Set<number>() : new Set(prev);
+        for (const id of allMatchingPlaylistIds) next.add(id);
+        return next;
+      });
+    }
+    resetScopeResults();
+  };
+
+  const clearPlaylistSelection = () => {
+    if (scanning || applying) return;
+    setSelectAllLibrary(false);
+    setSelectedPlaylistIds(new Set());
+    lastPlaylistAnchorRef.current = null;
+    resetScopeResults();
+  };
+
   const renderTree = (parentId: number | null, depth: number): React.ReactNode => {
     const list = (playlistsByParent.get(parentId) || []).filter(matchesPlaylistFilter);
     return list.map((pl) => {
       const kids = (playlistsByParent.get(pl.id) || []).filter(matchesPlaylistFilter);
-      const hasKids = kids.length > 0;
+      const allKids = playlistsByParent.get(pl.id) || [];
+      const hasKids = allKids.length > 0;
       const isExp = expandedFolders.has(pl.id) || playlistFilter.trim().length > 0;
-      const isSel = selectedPlaylistId === pl.id;
+      const branch = hasKids ? getDescendantPlaylistIds(pl.id) : [pl.id];
+      const checkedCountInBranch = selectAllLibrary
+        ? 0
+        : branch.filter((id) => selectedPlaylistIds.has(id)).length;
+      const isFullyChecked = !selectAllLibrary && checkedCountInBranch === branch.length;
+      const isPartiallyChecked =
+        !selectAllLibrary && checkedCountInBranch > 0 && checkedCountInBranch < branch.length;
+      const isSel = !selectAllLibrary && selectedPlaylistIds.has(pl.id);
+
       return (
         <React.Fragment key={pl.id}>
           <div
-            onClick={() => selectPlaylistScope(pl.id)}
+            onClick={(e) => {
+              if (e.shiftKey) {
+                togglePlaylistBulk(pl.id, true);
+              } else if (e.ctrlKey || e.metaKey) {
+                togglePlaylistBulk(pl.id, false);
+              } else {
+                selectSinglePlaylist(pl.id);
+              }
+            }}
             style={{ paddingLeft: `${8 + depth * 14}px` }}
-            className={`flex items-center justify-between pr-2.5 py-1 text-[12.5px] cursor-pointer transition-colors ${
+            className={`flex items-center justify-between pr-2.5 py-1 text-[12.5px] cursor-pointer select-none transition-colors ${
               isSel
                 ? 'bg-[#e0f2fe] dark:bg-cyan-950/60 text-[#0c2432] dark:text-cyan-100 font-semibold'
+                : isPartiallyChecked
+                ? 'bg-[#f0f9ff]/70 dark:bg-cyan-950/25 text-[#0c2432] dark:text-cyan-200'
                 : 'hover:bg-[#f1f5f9] dark:hover:bg-slate-800/60 text-[#141b26] dark:text-slate-200'
             }`}
           >
@@ -807,6 +1012,30 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
               ) : (
                 <span className="w-3 shrink-0" />
               )}
+              <button
+                type="button"
+                disabled={scanning || applying}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  togglePlaylistBulk(pl.id, e.shiftKey);
+                }}
+                {...infoTip(
+                  isFullyChecked ? 'Unselect Playlist' : 'Bulk Select Playlist',
+                  hasKids
+                    ? 'Tick or untick this folder and all its sub-playlists for batch audit. Shift+Click to select a range.'
+                    : 'Tick or untick this playlist to include it in a multi-playlist batch audit. Shift+Click to select a range.'
+                )}
+                className="shrink-0 cursor-pointer disabled:opacity-45 flex items-center text-[#0891b2] dark:text-cyan-400"
+                aria-label={`${isFullyChecked ? 'Deselect' : 'Select'} playlist ${pl.title}`}
+              >
+                {isFullyChecked ? (
+                  <CheckSquare size={14} />
+                ) : isPartiallyChecked ? (
+                  <MinusSquare size={14} />
+                ) : (
+                  <Square size={14} className="text-[#94a3b8] dark:text-slate-500" />
+                )}
+              </button>
               {hasKids ? (
                 <Folder size={13} className="text-[#0284c7] dark:text-cyan-400 shrink-0" />
               ) : (
@@ -818,7 +1047,7 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
               {pl.count}
             </span>
           </div>
-          {hasKids && isExp && renderTree(pl.id, depth + 1)}
+          {kids.length > 0 && isExp && renderTree(pl.id, depth + 1)}
         </React.Fragment>
       );
     });
@@ -858,7 +1087,7 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
         <div className="bg-[#ffffff] dark:bg-[#161f2e] border border-[#d6deea] dark:border-slate-700 rounded-md flex flex-col flex-1 min-h-[110px] overflow-hidden shadow-2xs">
           <div className="px-3 py-2 border-b border-[#e2e8f0] dark:border-slate-700 bg-[#f8fafc] dark:bg-[#1e293b] flex items-center justify-between gap-2">
             <span className="text-[11px] font-bold tracking-wider uppercase text-[#0891b2] dark:text-cyan-400">
-              1. Pick Playlist to Audit
+              1. Pick Playlists to Audit
             </span>
             <span className="text-[11px] font-mono-num text-[#64748b] dark:text-slate-400">
               {checkedInPlaylistIds.length > 0
@@ -867,7 +1096,7 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
             </span>
           </div>
 
-          <div className="p-2 border-b border-[#e2e8f0] dark:border-slate-700">
+          <div className="p-2 border-b border-[#e2e8f0] dark:border-slate-700 space-y-1.5">
             <div className="relative">
               <Search
                 size={12}
@@ -879,12 +1108,64 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                 onChange={(e) => setPlaylistFilter(e.target.value)}
                 {...infoTip(
                   'Filter Playlists',
-                  'Type a playlist or folder name to narrow the list below.'
+                  'Type a playlist or folder name to narrow the list below, then use Tick Filtered to bulk-select matches.'
                 )}
                 placeholder="Filter playlists..."
                 className="w-full pl-7 pr-2.5 py-1 text-[12px] bg-[#f8fafc] dark:bg-[#0d1522] border border-[#cbd5e1] dark:border-slate-600 rounded text-[#141b26] dark:text-slate-100 focus:outline-none focus:border-[#0891b2]"
               />
             </div>
+
+            {lib && playlists.length > 0 && (
+              <div className="flex items-center justify-between gap-1.5 text-[11px]">
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={scanning || applying || allMatchingPlaylistIds.length === 0}
+                    onClick={toggleSelectAllMatchingPlaylists}
+                    {...infoTip(
+                      playlistFilter.trim()
+                        ? allMatchingSelected
+                          ? 'Untick Filtered Playlists'
+                          : 'Tick All Filtered Playlists'
+                        : allMatchingSelected
+                        ? 'Untick All Playlists'
+                        : 'Tick All Playlists',
+                      'Bulk-selects or deselects every playlist currently matching the filter above. Tip: Shift+Click or Ctrl+Click playlists to pick a custom batch.'
+                    )}
+                    className="px-2 py-0.5 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 disabled:opacity-40 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 font-medium cursor-pointer whitespace-nowrap"
+                  >
+                    {allMatchingSelected
+                      ? playlistFilter.trim()
+                        ? 'Untick Filtered'
+                        : 'Untick All'
+                      : playlistFilter.trim()
+                      ? `Tick Filtered (${allMatchingPlaylistIds.length})`
+                      : `Tick All (${allMatchingPlaylistIds.length})`}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      scanning ||
+                      applying ||
+                      (!selectAllLibrary && selectedPlaylistIds.size === 0)
+                    }
+                    onClick={clearPlaylistSelection}
+                    {...infoTip(
+                      'Clear Playlist Selection',
+                      'Clears all selected playlists so you can tick a fresh batch.'
+                    )}
+                    className="px-2 py-0.5 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 disabled:opacity-40 border border-[#cbd5e1] dark:border-slate-600 text-[#4b586e] dark:text-slate-300 cursor-pointer whitespace-nowrap"
+                  >
+                    Clear
+                  </button>
+                </div>
+                <span className="font-mono-num text-[#0891b2] dark:text-cyan-400 font-semibold truncate">
+                  {selectAllLibrary
+                    ? 'All Library'
+                    : `${selectedPlaylistIds.size} picked`}
+                </span>
+              </div>
+            )}
           </div>
 
           <div className="flex-1 overflow-y-auto py-1">
@@ -895,9 +1176,9 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
             ) : (
               <>
                 <div
-                  onClick={() => selectPlaylistScope('all')}
-                  className={`flex items-center justify-between px-3 py-1.5 text-[12.5px] cursor-pointer border-b border-[#f1f5f9] dark:border-slate-800 ${
-                    selectedPlaylistId === 'all'
+                  onClick={selectEntireLibrary}
+                  className={`flex items-center justify-between px-3 py-1.5 text-[12.5px] cursor-pointer select-none border-b border-[#f1f5f9] dark:border-slate-800 ${
+                    selectAllLibrary
                       ? 'bg-[#e0f2fe] dark:bg-cyan-950/60 text-[#0c2432] dark:text-cyan-100 font-semibold'
                       : 'hover:bg-[#f1f5f9] dark:hover:bg-slate-800/60 text-[#141b26] dark:text-slate-200'
                   }`}
@@ -1034,17 +1315,27 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                 {...infoTip(
                   checkedInPlaylistIds.length > 0
                     ? 'Check Checked Tracks'
+                    : selectAllLibrary
+                    ? 'Check Entire Library'
+                    : selectedPlaylistIds.size > 1
+                    ? `Check ${selectedPlaylistIds.size} Selected Playlists`
                     : 'Check Selected Playlist',
                   checkedInPlaylistIds.length > 0
                     ? 'Scans only the tracks you ticked with checkboxes in the table and lists any beatgrid or waveform issues for your authorization.'
-                    : 'Scans every track in the selected playlist read-only and lists beatgrid/waveform issues for your review before any changes are made.'
+                    : 'Scans every unique track across your selected playlist(s) read-only and lists beatgrid/waveform issues for your review before any changes are made.'
                 )}
                 className="w-full py-2 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:opacity-45 text-white text-[13px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer shadow-xs transition-colors"
               >
                 <Activity size={14} />
                 {checkedInPlaylistIds.length > 0
                   ? `Check Checked Tracks (${checkedInPlaylistIds.length})`
-                  : `Check Selected Playlist (${targetTracks.length})`}
+                  : selectAllLibrary
+                  ? `Check Entire Library (${targetTracks.length})`
+                  : selectedPlaylistIds.size > 1
+                  ? `Check ${selectedPlaylistIds.size} Playlists (${targetTracks.length})`
+                  : selectedPlaylistIds.size === 1
+                  ? `Check Selected Playlist (${targetTracks.length})`
+                  : 'Select Playlist(s) to Check'}
               </button>
               {results.length > 0 && checkedInPlaylistIds.length > 0 && (
                 <button
@@ -1055,12 +1346,12 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                     void handleStartScan(targetTracks.map((t) => t.id));
                   }}
                   {...infoTip(
-                    'Re-Scan Entire Playlist',
-                    'Clears the checked-track subset and re-runs a full audit across every track in the active playlist.'
+                    'Re-Scan All Selected Playlist Tracks',
+                    'Clears the checked-track subset and re-runs a full audit across every track in your selected playlist(s).'
                   )}
                   className="w-full py-1 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[11.5px] text-[#334155] dark:text-slate-200 cursor-pointer"
                 >
-                  Re-Scan All Playlist Tracks ({targetTracks.length})
+                  Re-Scan All Selected Tracks ({targetTracks.length})
                 </button>
               )}
             </div>
@@ -1074,7 +1365,14 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
         <div className="bg-[#ffffff] dark:bg-[#161f2e] border border-[#d6deea] dark:border-slate-700 rounded-md px-3 py-2 flex flex-col gap-2 shrink-0 shadow-2xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2 text-[12px]">
-              <span className="font-semibold text-[#141b26] dark:text-slate-100 truncate max-w-[240px]">
+              <span
+                title={
+                  selectedPlaylistTitles.length > 1
+                    ? selectedPlaylistTitles.join(', ')
+                    : selectedPlaylistName
+                }
+                className="font-semibold text-[#141b26] dark:text-slate-100 truncate max-w-[260px]"
+              >
                 {selectedPlaylistName}
               </span>
               {checkedInPlaylistIds.length > 0 && (
