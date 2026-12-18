@@ -1,9 +1,10 @@
 {
   "version": "3.3.3",
-  "buildTime": "2026-12-18T15:48:00.000Z",
+  "buildTime": "12/18/2026 15:54:56",
   "url": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/download/v3.3.3/Rollin.Cue.Generator.Setup.3.3.3.exe",
-  "sha256": "",
-  "size": 0,
+  "sha256": "f94112158ebd223f694700a67ff8abb57a9b35992f4eece8f533381ce3346154",
+  "size": 88890104,
   "releasePage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v3.3.3",
-  "notes": "Rollin Cue Generator v3.3.3 — Rebuilt beatgrid detection and Engine DJ database verification with full-rate zero-lag transient analysis, robust peak regression, off-beat (+0.5 beat) and harmonic tempo repair, adaptive Fluid Beatgrid tracking for live tempo drift, dual-grid Engine DJ write-back with 3-decimal BPM precision, and zoomed individual beat ticks."
+  "notes": "Rollin Cue Generator v3.3.3 — Engine DJ Database Write Fix for Mix Blueprint (atomic playlist + track linked-list inserts, automatic duplicate title disambiguation, databaseUuid fallback, Windows Defender rename retry, and 1-click saving of ordered playlists + Mix-In/Mix-Out cues & Smart Outro Loops), plus inline Mix Blueprint Track Editing (metadata editing, drag-and-drop reordering, undo history, and compatibility-ranked Add/Insert/Replace Track Picker) and Beatmatched Mix Blueprint Preview."
 }
+
