@@ -11,7 +11,7 @@ import {buildInstallerKitZip} from './scripts/installerZip';
 export default defineConfig(() => {
   const rootPkgPath = path.resolve(__dirname, 'package.json');
   const rootPkg = JSON.parse(fs.readFileSync(rootPkgPath, 'utf8'));
-  const appVersion = String(rootPkg.version || '3.3.0');
+  const appVersion = String(rootPkg.version || '3.3.1');
   const buildTimeIso = new Date().toISOString();
 
   const syncInstallerVersion = () => {

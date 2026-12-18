@@ -255,8 +255,8 @@ export async function auditPlaylistTracks(
       usableBeat && decodedBeat ? fluidBeatToSample(decodedBeat, 0) / sr : 0;
     const currentOriginMs = Math.round(currentOriginSec * 1000);
     const currentBpm =
-      currentBeatInfo.avgBpm > 0
-        ? currentBeatInfo.avgBpm
+      currentBeatInfo.exactAvgBpm > 0
+        ? currentBeatInfo.exactAvgBpm
         : t.bpmAnalyzed > 0
         ? t.bpmAnalyzed
         : 0;
@@ -446,23 +446,24 @@ export async function auditPlaylistTracks(
           }
 
           const candInfo = beatRes.info;
+          const candBpm = candInfo.exactAvgBpm || candInfo.avgBpm;
           const candOriginSec = fluidBeatToSample(beatRes.beatData, 0) / targetSr;
           const candOriginMs = Math.round(candOriginSec * 1000);
           const rawOriginDiffMs = candOriginMs - currentOriginMs;
 
           // Modulo-beat phase error relative to active beatgrid
-          const spbMs = candInfo.avgBpm > 0 ? (60 / candInfo.avgBpm) * 1000 : 468.75;
+          const spbMs = candBpm > 0 ? (60 / candBpm) * 1000 : 468.75;
           let modDiff = ((rawOriginDiffMs % spbMs) + spbMs) % spbMs;
           if (modDiff > spbMs / 2) modDiff -= spbMs;
           const absModDiff = Math.abs(modDiff);
-          const absOriginDiff = Math.abs(rawOriginDiffMs);
-          const bpmDiff = currentBpm > 0 ? Math.abs(candInfo.avgBpm - currentBpm) : 99;
+          const bpmDiff = currentBpm > 0 ? Math.abs(candBpm - currentBpm) : 99;
 
           const isNewFluid = candInfo.isFluid && !currentBeatInfo.isFluid;
-          const phaseBad = usableBeat && (absModDiff >= 18 || absOriginDiff >= 25);
-          const bpmBad = usableBeat && bpmDiff >= 0.3;
+          // 32ms tolerance avoids false-positive flags from Chromium vs Engine DJ MP3 priming delay (~26ms)
+          const phaseBad = usableBeat && beatRes.changed && absModDiff >= 32;
+          const bpmBad = usableBeat && beatRes.changed && bpmDiff >= 0.25;
 
-          if (!usableBeat || isNewFluid || phaseBad || bpmBad || beatRes.changed) {
+          if (!usableBeat || isNewFluid || phaseBad || bpmBad) {
             if (bpmBad && currentBpm > 0) {
               issues.push({
                 kind: 'bpm_mismatch',
@@ -473,7 +474,7 @@ export async function auditPlaylistTracks(
               });
             }
             if (phaseBad) {
-              const signed = Math.round(absModDiff >= 18 ? modDiff : rawOriginDiffMs);
+              const signed = Math.round(modDiff);
               issues.push({
                 kind: 'phase_offset',
                 severity: 'error',
@@ -492,20 +493,12 @@ export async function auditPlaylistTracks(
               });
             }
 
-            if (
-              !usableBeat ||
-              bpmBad ||
-              phaseBad ||
-              isNewFluid ||
-              (currentBeatInfo.avgBpm > 0 && Math.abs(candInfo.avgBpm - currentBeatInfo.avgBpm) >= 0.25)
-            ) {
-              proposedBeat = beatRes.beatData;
-              proposedBeatBlob = encodeBeatData(beatRes.beatData);
-              proposedBpm = candInfo.avgBpm;
-              proposedOriginMs = candOriginMs;
-              phaseDeltaMs = Math.round(absModDiff >= 18 ? modDiff : rawOriginDiffMs);
-              proposedTrackBpm = candInfo.avgBpm;
-            }
+            proposedBeat = beatRes.beatData;
+            proposedBeatBlob = encodeBeatData(beatRes.beatData);
+            proposedBpm = candInfo.avgBpm;
+            proposedOriginMs = candOriginMs;
+            phaseDeltaMs = Math.round(modDiff);
+            proposedTrackBpm = candInfo.avgBpm;
           }
         } else if (!usableBeat && currentBpm > 0 && targetTotalSamples > 0) {
           // Fallback DB-only missing beatgrid repair from BPM + duration
@@ -548,13 +541,16 @@ export async function auditPlaylistTracks(
           if (!gridLockProtected && !proposedBeatBlob && usableBeat && decodedBeat) {
             const srRatio = targetSr / (decodedBeat.sample_rate || sr);
             const scaled: BeatData = {
+              ...decodedBeat,
               sample_rate: targetSr,
               length: targetTotalSamples,
               defaultGrid: decodedBeat.defaultGrid?.map((m) => ({
+                ...m,
                 beat: m.beat,
                 pos: Math.round(m.pos * srRatio * 100) / 100,
               })),
               grid: decodedBeat.grid.map((m) => ({
+                ...m,
                 beat: m.beat,
                 pos: Math.round(m.pos * srRatio * 100) / 100,
               })),

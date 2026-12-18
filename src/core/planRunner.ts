@@ -395,19 +395,22 @@ export async function buildPlan(
       fluidNote = ' · Grid Locked (kept)';
     } else if (cfg.fluid_beatgrid && bands?.tempoEnv && bands.tempoFps) {
       const existingInfo = inspectBeatgrid(beat);
+      const hasValidExisting = beat.grid.length >= 2 && existingInfo.exactAvgBpm > 20;
       if (!existingInfo.isFluid) {
         const res = analyzeFluidBeatgridFromEnvelope(
           bands.tempoFps,
           bands.tempoEnv,
           beat,
-          t.bpmAnalyzed || existingInfo.avgBpm || 128,
+          t.bpmAnalyzed || existingInfo.exactAvgBpm || 128,
           bands.tempoLowEnv
         );
-        if (res.changed) {
+        // Never silently overwrite a valid steady Engine DJ beatgrid during cue generation;
+        // only update if the track had no grid OR genuine Fluid tempo drift was verified.
+        if (res.changed && (!hasValidExisting || res.info.isFluid)) {
           activeBeat = res.beatData;
           beatUpdates.set(tid, {
             beatData: encodeBeatData(res.beatData),
-            bpm: res.info.avgBpm,
+            bpm: res.info.exactAvgBpm || res.info.avgBpm,
           });
           fluidNote = res.info.isFluid
             ? ` · Fluid ${res.info.minBpm.toFixed(1)}–${res.info.maxBpm.toFixed(1)} BPM`

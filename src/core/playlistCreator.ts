@@ -863,19 +863,21 @@ export async function analyzeTracksForMixPlaylist(
     const gridLocked = Boolean(cfg.respect_beatgrid_lock !== false && t.isBeatGridLocked);
     if (!gridLocked && activeBeat && cfg.fluid_beatgrid && bands?.tempoEnv && bands.tempoFps) {
       const existingInfo = inspectBeatgrid(activeBeat);
+      const hasValidExisting = activeBeat.grid.length >= 2 && existingInfo.exactAvgBpm > 20;
       if (!existingInfo.isFluid) {
         const res = analyzeFluidBeatgridFromEnvelope(
           bands.tempoFps,
           bands.tempoEnv,
           activeBeat,
-          t.bpmAnalyzed || existingInfo.avgBpm || 128,
+          t.bpmAnalyzed || existingInfo.exactAvgBpm || 128,
           bands.tempoLowEnv
         );
-        if (res.changed) {
+        // Preserve Engine DJ's exact beatgrid unless missing or genuine Fluid drift is confirmed
+        if (res.changed && (!hasValidExisting || res.info.isFluid)) {
           activeBeat = res.beatData;
           beatUpdates.set(t.id, {
             beatData: encodeBeatData(res.beatData),
-            bpm: res.info.avgBpm,
+            bpm: res.info.exactAvgBpm || res.info.avgBpm,
           });
         }
       }

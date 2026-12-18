@@ -82,13 +82,11 @@ export function buildDeckBeatModel(
       ? track.bpmAnalyzed
       : 0;
 
+  const gridBpm = gridInfo.exactAvgBpm || gridInfo.avgBpm;
   const bpm =
-    hasGrid &&
-    gridInfo.avgBpm > 40 &&
-    gridInfo.avgBpm < 260 &&
-    (!validTrackBpm || Math.abs(gridInfo.avgBpm - validTrackBpm) >= 0.2)
-      ? gridInfo.avgBpm
-      : validTrackBpm || validOverrideBpm || (gridInfo.avgBpm > 40 ? gridInfo.avgBpm : 128);
+    hasGrid && gridBpm > 40 && gridBpm < 260
+      ? gridBpm
+      : validTrackBpm || validOverrideBpm || (gridBpm > 40 ? gridBpm : 128);
 
   const beatDurSec = 60 / bpm;
   // When a track has no stored Engine DJ beatgrid, anchor beat 0 to the Mix Blueprint cue

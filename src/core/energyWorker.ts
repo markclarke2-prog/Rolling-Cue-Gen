@@ -80,6 +80,32 @@ function applyBiquad(
   return out;
 }
 
+/**
+ * Zero-phase 4th-order Butterworth filter (forward + backward pass = 0.0 ms group delay)
+ * so kick drum transients and low/mid/high waveform peaks align exactly with audio samples
+ * and Engine DJ beatgrid markers.
+ */
+function applyZeroPhaseBiquad(
+  input: Float32Array,
+  sampleRate: number,
+  type: 'lowpass' | 'highpass',
+  freq: number,
+  q = Math.SQRT1_2
+): Float32Array<ArrayBuffer> {
+  const n = input.length;
+  const fwd = applyBiquad(input, sampleRate, type, freq, q);
+  const rev = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    rev[i] = fwd[n - 1 - i];
+  }
+  const bwd = applyBiquad(rev, sampleRate, type, freq, q);
+  const out = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    out[i] = bwd[n - 1 - i];
+  }
+  return out;
+}
+
 function rmsWindows(pcm: Float32Array, n: number): number[] {
   const rms: number[] = [];
   for (let i = 0; i < pcm.length; i += n) {
@@ -96,13 +122,21 @@ function rmsWindows(pcm: Float32Array, n: number): number[] {
   return rms;
 }
 
-function rmsFrames(pcm: Float32Array, sr: number, fps: number): Float32Array<ArrayBuffer> {
-  const step = Math.max(1, Math.floor(sr / fps));
-  const count = Math.floor(pcm.length / step);
+function rmsFrames(
+  pcm: Float32Array,
+  sr: number,
+  fps: number,
+  durationSec?: number
+): Float32Array<ArrayBuffer> {
+  const len = pcm.length;
+  const dur = durationSec && durationSec > 0 ? durationSec : len / Math.max(1, sr);
+  const count = Math.max(1, Math.floor(dur * fps));
   const out = new Float32Array(count);
   for (let f = 0; f < count; f++) {
-    const start = f * step;
-    const end = Math.min(pcm.length, start + step);
+    // Exact fractional sample boundaries (prevents cumulative floor(sr/fps) timing drift)
+    const start = Math.floor((f / fps) * sr);
+    const end = Math.min(len, Math.max(start + 1, Math.floor(((f + 1) / fps) * sr)));
+    if (start >= len) break;
     let sq = 0;
     for (let i = start; i < end; i++) {
       const v = pcm[i];
@@ -203,28 +237,27 @@ export function computeBandsSync(req: EnergyWorkerRequest): {
     };
   }
 
-  const lp1 = applyBiquad(mono, sr, 'lowpass', 150);
-  const lowPcm = applyBiquad(lp1, sr, 'lowpass', 150);
-  const midHp = applyBiquad(mono, sr, 'highpass', 150);
-  const midPcm = applyBiquad(midHp, sr, 'lowpass', 3000);
-  const highPcm = applyBiquad(mono, sr, 'highpass', 3000);
+  const lowPcm = applyZeroPhaseBiquad(mono, sr, 'lowpass', 150);
+  const midHp = applyZeroPhaseBiquad(mono, sr, 'highpass', 150);
+  const midPcm = applyZeroPhaseBiquad(midHp, sr, 'lowpass', 3000);
+  const highPcm = applyZeroPhaseBiquad(mono, sr, 'highpass', 3000);
 
   const low = rmsWindows(lowPcm, n);
   const mid = rmsWindows(midPcm, n);
   const high = rmsWindows(highPcm, n);
   const [w0, w1] = soundEdges(mono, n, full.length, req.silenceThreshold);
 
-  const tempoFps = 100;
-  const tempoEnv = rmsFrames(mono, sr, tempoFps);
-  const tempoLowEnv = rmsFrames(lowPcm, sr, tempoFps);
+  const tempoFps = 200;
+  const tempoEnv = rmsFrames(mono, sr, tempoFps, req.durationSec);
+  const tempoLowEnv = rmsFrames(lowPcm, sr, tempoFps, req.durationSec);
 
   const waveFps = 60;
   const wavePeak = req.wavePeak
     ? new Float32Array(req.wavePeak)
     : peakFramesMono(mono, sr, req.durationSec, waveFps);
-  const waveLow = rmsFrames(lowPcm, sr, waveFps);
-  const waveMid = rmsFrames(midPcm, sr, waveFps);
-  const waveHigh = rmsFrames(highPcm, sr, waveFps);
+  const waveLow = rmsFrames(lowPcm, sr, waveFps, req.durationSec);
+  const waveMid = rmsFrames(midPcm, sr, waveFps, req.durationSec);
+  const waveHigh = rmsFrames(highPcm, sr, waveFps, req.durationSec);
 
   const transferables: ArrayBuffer[] = [
     tempoEnv.buffer,

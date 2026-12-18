@@ -1,10 +1,9 @@
 {
-  "version": "3.3.0",
-  "buildTime": "12/17/2026 18:40:58",
-  "url": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/download/v3.3.0/Rollin.Cue.Generator.Setup.3.3.0.exe",
-  "sha256": "aedd10f443792e6d073d63ceb7edc08e167c5f5e0478dbd1148a09bf69491eb4",
-  "size": 88885068,
-  "releasePage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v3.3.0",
-  "notes": "Rollin Cue Generator v3.3.0 — Engine DJ Database Write Fix for Mix Blueprint (atomic playlist + track linked-list inserts, automatic duplicate title disambiguation, databaseUuid fallback, Windows Defender rename retry, and 1-click saving of ordered playlists + Mix-In/Mix-Out cues & Smart Outro Loops), plus inline Mix Blueprint Track Editing (metadata editing, drag-and-drop reordering, undo history, and compatibility-ranked Add/Insert/Replace Track Picker) and Beatmatched Mix Blueprint Preview."
+  "version": "3.3.1",
+  "buildTime": "2026-12-18T10:47:00.000Z",
+  "url": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/download/v3.3.1/Rollin.Cue.Generator.Setup.3.3.1.exe",
+  "sha256": "",
+  "size": 0,
+  "releasePage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v3.3.1",
+  "notes": "Rollin Cue Generator v3.3.1 — Exact Engine DJ beatgrid accuracy (zero-phase filtering, drift-free 60Hz waveforms, sub-0.002 BPM precision, preserved Engine DJ beatgrids & exact beatData binary invariants, fixed x2/÷2 BPM & Beat 1 Here, and exact multi-anchor Mix Blueprint & Auto-Beatmatch sync) plus reliable Mix Blueprint Engine DJ database saving."
 }
-

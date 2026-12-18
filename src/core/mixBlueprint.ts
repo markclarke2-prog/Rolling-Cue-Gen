@@ -13,7 +13,7 @@ import {
   encodeLoops,
   encodeQuickCues,
 } from './engineLib';
-import { fluidBeatToSample, inspectBeatgrid } from './djayPro';
+import { fluidBeatToSample, fluidSampleToBeat, inspectBeatgrid } from './djayPro';
 import * as energy from './energy';
 import { camelotRelation, fmtTime, keyName } from './planRunner';
 import {
@@ -411,7 +411,14 @@ function buildTrackGridHelper(
   const beat = pd?.beatData ? decodeBeatData(pd.beatData) : null;
   const gridInfo = inspectBeatgrid(beat);
   const sr = beat?.sample_rate || item.track.sample_rate || 44100;
-  const bpm = item.bpm > 0 ? item.bpm : gridInfo.avgBpm || item.track.bpmAnalyzed || 124;
+  const hasUsableGrid = Boolean(beat && beat.grid && beat.grid.length >= 2);
+  const gridBpm = gridInfo.exactAvgBpm || gridInfo.avgBpm;
+  const bpm =
+    hasUsableGrid && gridBpm > 40 && gridBpm < 260
+      ? gridBpm
+      : item.bpm > 0
+      ? item.bpm
+      : item.track.bpmAnalyzed || 124;
   const barSec = barSecForBpm(bpm);
   const durSec = Math.max(10, item.durationSec || item.track.length || 240);
   const overview = pd?.overviewWaveFormData
@@ -421,8 +428,10 @@ function buildTrackGridHelper(
   const bands = energy.bandsForTrack(cacheKey);
   const existingCues = pd?.quickCues ? decodeQuickCues(pd.quickCues).cues : [];
 
-  const totalBars = Math.max(8, Math.round(durSec / barSec));
-  const hasUsableGrid = Boolean(beat && beat.grid && beat.grid.length >= 2);
+  const totalBars =
+    hasUsableGrid && beat
+      ? Math.max(8, Math.round(fluidSampleToBeat(beat, durSec * sr) / 4))
+      : Math.max(8, Math.round(durSec / barSec));
 
   const sampleAtBar = (bar1: number): number => {
     const clampedBar = clamp(Math.round(bar1), 1, Math.max(1, totalBars));
@@ -444,8 +453,7 @@ function buildTrackGridHelper(
     const safeSec = clamp(sec, 0, durSec);
     let rawBar = safeSec / barSec + 1;
     if (hasUsableGrid && beat) {
-      const originSec = fluidBeatToSample(beat, 0) / sr;
-      rawBar = (safeSec - originSec) / barSec + 1;
+      rawBar = fluidSampleToBeat(beat, safeSec * sr) / 4 + 1;
     }
     const step = Math.max(1, snapStep);
     const snapped = Math.round((rawBar - 1) / step) * step + 1;

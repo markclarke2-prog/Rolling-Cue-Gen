@@ -16,7 +16,7 @@ const DB_VERSION = 1;
 const MAX_IDB_ENTRIES = 350;
 
 export interface SerializedBandCurves {
-  version: 1;
+  version: 2;
   key: string;
   updatedAt: number;
   hop: number;
@@ -50,7 +50,7 @@ function roundArr(arr: ArrayLike<number> | undefined, digits = 4): number[] | un
 
 export function serializeBandCurves(key: string, bands: BandCurves): SerializedBandCurves {
   return {
-    version: 1,
+    version: 2,
     key,
     updatedAt: Date.now(),
     hop: bands.hop,
@@ -75,7 +75,7 @@ export function serializeBandCurves(key: string, bands: BandCurves): SerializedB
 export function deserializeBandCurves(raw: unknown): BandCurves | null {
   if (!raw || typeof raw !== 'object') return null;
   const r = raw as Partial<SerializedBandCurves>;
-  if (!Array.isArray(r.full) || !r.full.length || typeof r.hop !== 'number') {
+  if (r.version !== 2 || !Array.isArray(r.full) || !r.full.length || typeof r.hop !== 'number') {
     return null;
   }
   return {

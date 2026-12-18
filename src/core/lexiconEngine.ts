@@ -887,7 +887,7 @@ function buildBeatDataFromXmlTempos(
 
   return encodeBeatData({
     sample_rate: sr,
-    length: endSamples,
+    length: lengthSamples > 0 ? lengthSamples : endSamples,
     grid: markers,
   });
 }

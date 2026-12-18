@@ -49,6 +49,10 @@ export interface LoopSlot {
 export interface BeatMarker {
   pos: number;
   beat: number;
+  /** Engine DJ uint32 beats-until-next-marker (0 on final marker). */
+  numberOfBeats?: number;
+  /** Engine DJ uint32 reserved/telemetry field preserved on round-trip. */
+  unknown?: number;
 }
 
 export interface BeatData {
@@ -57,6 +61,10 @@ export interface BeatData {
   grid: BeatMarker[];
   /** Engine DJ's auto-analyzed default grid when an adjusted grid is also present. */
   defaultGrid?: BeatMarker[];
+  /** Engine DJ byte 16 validity flag (1 = beat grid set). */
+  isBeatGridSet?: boolean;
+  /** Raw trailing bytes after adjustedBeatGrid (9 zero bytes in Engine DJ 2.x–4.x). */
+  rawFooter?: Uint8Array;
 }
 
 export interface TrackRow {
@@ -481,17 +489,28 @@ function readBeatGridSection(
     return { grid: [], nextOffset: o0 };
   }
   const n = Math.min(rawCount, Math.floor((d.length - o0) / 24));
-  const grid: BeatMarker[] = [];
+  const rawGrid: BeatMarker[] = [];
   let o = o0;
   for (let i = 0; i < n && o + 24 <= d.length; i++) {
     const pos = dv.getFloat64(o, true); // little-endian
     const beat = Number(dv.getBigInt64(o + 8, true)); // little-endian
+    const numberOfBeats = dv.getUint32(o + 16, true); // little-endian
+    const unknown = dv.getUint32(o + 20, true); // little-endian
     o += 24;
     if (Number.isFinite(pos) && Number.isFinite(beat)) {
-      grid.push({ pos, beat });
+      rawGrid.push({ pos, beat, numberOfBeats, unknown });
     }
   }
-  grid.sort((a, b) => a.beat - b.beat || a.pos - b.pos);
+  rawGrid.sort((a, b) => a.beat - b.beat || a.pos - b.pos);
+  // Deduplicate identical beat indices while keeping strictly increasing beat & sample positions
+  const grid: BeatMarker[] = [];
+  for (const m of rawGrid) {
+    if (grid.length > 0 && grid[grid.length - 1].beat === m.beat) {
+      grid[grid.length - 1] = m;
+    } else if (grid.length === 0 || m.pos > grid[grid.length - 1].pos) {
+      grid.push(m);
+    }
+  }
   return { grid, nextOffset: o0 + n * 24 };
 }
 
@@ -508,31 +527,42 @@ function isUsableGrid(grid: BeatMarker[]): boolean {
 export function decodeBeatData(blob: Uint8Array | null | undefined): BeatData {
   const d = qUncompress(blob);
   if (!d || d.length < 25) {
-    return { sample_rate: 44100.0, length: 0.0, grid: [] };
+    return { sample_rate: 44100.0, length: 0.0, grid: [], isBeatGridSet: false };
   }
   const dv = new DataView(d.buffer, d.byteOffset, d.byteLength);
   const rawSr = dv.getFloat64(0, false);
   const sr = Number.isFinite(rawSr) && rawSr > 0 ? rawSr : 44100.0;
   const rawLen = dv.getFloat64(8, false);
   const length = Number.isFinite(rawLen) && rawLen >= 0 ? rawLen : 0.0;
+  const isBeatGridSet = d[16] !== 0;
 
-  // Engine DJ stores two consecutive grids: [defaultBeatGrid][adjustedBeatGrid].
+  // Engine DJ stores two consecutive grids: [defaultBeatGrid][adjustedBeatGrid][footer].
   // Always prefer adjustedBeatGrid when valid so manual/Engine edits stay exact.
   const def = readBeatGridSection(d, dv, 17);
   let adjGrid: BeatMarker[] = [];
+  let endOffset = def.nextOffset;
   if (def.nextOffset + 8 <= d.length) {
     const adj = readBeatGridSection(d, dv, def.nextOffset);
+    endOffset = adj.nextOffset;
     if (isUsableGrid(adj.grid)) {
       adjGrid = adj.grid;
     }
   }
 
-  const activeGrid = isUsableGrid(adjGrid) ? adjGrid : def.grid;
+  const rawFooter = endOffset < d.length ? d.slice(endOffset) : undefined;
+  const activeGrid = isUsableGrid(adjGrid)
+    ? adjGrid
+    : isBeatGridSet || isUsableGrid(def.grid)
+    ? def.grid
+    : [];
+
   return {
     sample_rate: sr,
     length,
     grid: activeGrid,
-    defaultGrid: def.grid.length >= 2 ? def.grid : undefined,
+    defaultGrid: isUsableGrid(def.grid) ? def.grid : undefined,
+    isBeatGridSet: isBeatGridSet || isUsableGrid(activeGrid),
+    rawFooter,
   };
 }
 
@@ -644,6 +674,72 @@ export function buildTrackData(sampleRate: number, lengthSamples: number): Uint8
   return qCompress(d);
 }
 
+function normalizeEngineBeatMarkers(
+  list: BeatMarker[] | undefined,
+  lengthSamples: number
+): BeatMarker[] {
+  const sorted = (list || [])
+    .filter((m) => Number.isFinite(m.pos) && Number.isFinite(m.beat))
+    .map((m) => ({
+      pos: m.pos,
+      beat: Math.round(m.beat),
+      unknown: m.unknown ?? 0,
+    }))
+    .sort((a, b) => a.beat - b.beat || a.pos - b.pos);
+
+  // Enforce strictly increasing beat indices and strictly increasing sample positions
+  const cleaned: BeatMarker[] = [];
+  for (const m of sorted) {
+    if (cleaned.length > 0 && cleaned[cleaned.length - 1].beat === m.beat) {
+      cleaned[cleaned.length - 1] = m;
+    } else if (cleaned.length === 0 || m.pos > cleaned[cleaned.length - 1].pos) {
+      cleaned.push(m);
+    }
+  }
+  if (cleaned.length < 2) return cleaned;
+
+  // Engine DJ invariant #1: first marker sits at or before sample 0 (standardly beat -4)
+  // while keeping beat % 4 invariant so Bar 1 Beat 1 (beat 0) never shifts.
+  const firstSpb =
+    (cleaned[1].pos - cleaned[0].pos) / (cleaned[1].beat - cleaned[0].beat);
+  if (firstSpb > 0) {
+    if (cleaned[0].pos > 0) {
+      const barsBack = Math.max(1, Math.ceil(cleaned[0].pos / (4 * firstSpb)));
+      const beatsBack = barsBack * 4;
+      cleaned[0] = {
+        ...cleaned[0],
+        beat: cleaned[0].beat - beatsBack,
+        pos: cleaned[0].pos - beatsBack * firstSpb,
+      };
+    } else if (cleaned[0].beat === 0 && cleaned[0].pos === 0) {
+      cleaned[0] = {
+        ...cleaned[0],
+        beat: -4,
+        pos: -4 * firstSpb,
+      };
+    }
+  }
+
+  // Engine DJ invariant #2 (per libdjinterop): final marker extends past the last beat
+  // of the track (beat N + 1, pos >= lengthSamples) with numberOfBeats = 0.
+  const lastIdx = cleaned.length - 1;
+  const lastSpb =
+    (cleaned[lastIdx].pos - cleaned[lastIdx - 1].pos) /
+    (cleaned[lastIdx].beat - cleaned[lastIdx - 1].beat);
+  if (lengthSamples > 0 && lastSpb > 0 && cleaned[lastIdx].pos < lengthSamples) {
+    const extraBeats = Math.ceil((lengthSamples - cleaned[lastIdx].pos) / lastSpb);
+    if (extraBeats > 0) {
+      cleaned[lastIdx] = {
+        ...cleaned[lastIdx],
+        beat: cleaned[lastIdx].beat + extraBeats,
+        pos: cleaned[lastIdx].pos + extraBeats * lastSpb,
+      };
+    }
+  }
+
+  return cleaned;
+}
+
 export function buildBeatData(
   sampleRate: number,
   lengthSamples: number,
@@ -654,8 +750,16 @@ export function buildBeatData(
   const safeBpm = Number(bpm) > 20 ? Number(bpm) : 128.0;
   const spb = (safeSr * 60.0) / safeBpm;
   const origin = Number.isFinite(originSamples) ? originSamples : 0.0;
-  const nBeats = Math.max(1, Math.floor((lengthSamples - origin) / spb));
-  const firstPos = origin - 4.0 * spb;
+  // Engine DJ places the first anchor at beat -4 (or -4*k if origin > 4 beats) so firstPos <= 0
+  // while keeping Beat 1 (beat 0) at exact `origin`.
+  const preRollBars = origin > 4.0 * spb ? Math.ceil(origin / (4.0 * spb)) : 1;
+  const firstBeat = -4 * preRollBars;
+  const firstPos = origin + firstBeat * spb;
+  // Engine DJ's final marker always sits at beat N + 1 (at or past lengthSamples)
+  const nBeats =
+    lengthSamples > origin
+      ? Math.max(1, Math.floor((lengthSamples - origin) / spb) + 1)
+      : 1;
   const lastPos = origin + nBeats * spb;
 
   const makeMarker = (pos: number, beat: number, until: number): Uint8Array => {
@@ -663,7 +767,7 @@ export function buildBeatData(
     const mdv = new DataView(m.buffer);
     mdv.setFloat64(0, pos, true);
     mdv.setBigInt64(8, BigInt(beat), true);
-    mdv.setUint32(16, until, true);
+    mdv.setUint32(16, Math.max(0, until), true);
     mdv.setUint32(20, 0, true);
     return m;
   };
@@ -671,7 +775,7 @@ export function buildBeatData(
   const makeGrid = (): Uint8Array => {
     const g = new Uint8Array(8 + 24 + 24);
     new DataView(g.buffer).setBigUint64(0, BigInt(2), false);
-    g.set(makeMarker(firstPos, -4, nBeats + 4), 8);
+    g.set(makeMarker(firstPos, firstBeat, nBeats - firstBeat), 8);
     g.set(makeMarker(lastPos, nBeats, 0), 32);
     return g;
   };
@@ -689,23 +793,19 @@ export function buildBeatData(
 }
 
 /**
- * Encodes an Engine DJ beatData blob supporting arbitrary multi-anchor Fluid Beatgrid markers.
+ * Encodes an Engine DJ beatData blob supporting arbitrary multi-anchor Fluid Beatgrid markers,
+ * matching Engine DJ's exact pre-roll, terminal marker, numberOfBeats, and footer conventions.
  */
 export function encodeBeatData(beat: BeatData): Uint8Array {
   const sr = Number(beat.sample_rate) > 0 ? Number(beat.sample_rate) : 44100.0;
   const lengthSamples = Math.max(0, Number(beat.length) || 0);
-  const cleanMarkers = (list: BeatMarker[] | undefined) =>
-    (list || [])
-      .filter((m) => Number.isFinite(m.pos) && Number.isFinite(m.beat))
-      .slice()
-      .sort((a, b) => a.beat - b.beat || a.pos - b.pos);
 
-  const markers = cleanMarkers(beat.grid);
+  const markers = normalizeEngineBeatMarkers(beat.grid, lengthSamples);
   if (markers.length < 2) {
     return buildBeatData(sr, lengthSamples, 128.0);
   }
 
-  const defMarkers = cleanMarkers(beat.defaultGrid);
+  const defMarkers = normalizeEngineBeatMarkers(beat.defaultGrid, lengthSamples);
   const g1Markers = isUsableGrid(defMarkers) ? defMarkers : markers;
 
   const encodeGrid = (gridList: BeatMarker[]): Uint8Array => {
@@ -715,26 +815,29 @@ export function encodeBeatData(beat: BeatData): Uint8Array {
     for (let i = 0; i < gridList.length; i++) {
       const m = gridList[i];
       const next = i + 1 < gridList.length ? gridList[i + 1] : null;
-      const until = next ? Math.max(0, Math.round(next.beat - m.beat)) : 0;
+      const until = next ? Math.max(1, Math.round(next.beat - m.beat)) : 0;
       const off = 8 + i * 24;
       gdv.setFloat64(off, m.pos, true);
       gdv.setBigInt64(off + 8, BigInt(Math.round(m.beat)), true);
       gdv.setUint32(off + 16, until, true);
-      gdv.setUint32(off + 20, 0, true);
+      gdv.setUint32(off + 20, m.unknown ?? 0, true);
     }
     return g;
   };
 
-  // [header 17] + [defaultBeatGrid] + [adjustedBeatGrid] + [9-byte Engine DJ footer]
+  // [header 17] + [defaultBeatGrid] + [adjustedBeatGrid] + [Engine DJ footer (default 9 zero bytes)]
   const g1 = encodeGrid(g1Markers);
   const g2 = encodeGrid(markers);
-  const d = new Uint8Array(17 + g1.length + g2.length + 9);
+  const footer =
+    beat.rawFooter && beat.rawFooter.length > 0 ? beat.rawFooter : new Uint8Array(9);
+  const d = new Uint8Array(17 + g1.length + g2.length + footer.length);
   const dv = new DataView(d.buffer);
   dv.setFloat64(0, sr, false);
   dv.setFloat64(8, lengthSamples, false);
   d[16] = 1;
   d.set(g1, 17);
   d.set(g2, 17 + g1.length);
+  d.set(footer, 17 + g1.length + g2.length);
   return qCompress(d);
 }
 
@@ -1928,10 +2031,10 @@ export class EngineLibrary {
           trackId,
         ]);
         if (payload.bpm && payload.bpm > 30 && payload.bpm < 300) {
-          const rounded = Math.round(payload.bpm * 100) / 100;
+          const precise = Math.round(payload.bpm * 1000) / 1000;
           this.db.run(`UPDATE Track SET bpmAnalyzed=?, bpm=? WHERE id=?`, [
-            rounded,
-            Math.round(rounded),
+            precise,
+            Math.round(precise),
             trackId,
           ]);
         }
@@ -2348,18 +2451,14 @@ export class EngineLibrary {
           if (beat.grid.length >= 2) {
             const deltaSamples = offsetSec * (beat.sample_rate || 44100);
             const nextBeat: BeatData = {
+              ...beat,
               sample_rate: beat.sample_rate,
               length: beat.length,
               grid: beat.grid.map((m) => ({
+                ...m,
                 beat: m.beat,
                 pos: m.pos + deltaSamples,
               })),
-              defaultGrid: beat.defaultGrid
-                ? beat.defaultGrid.map((m) => ({
-                    beat: m.beat,
-                    pos: m.pos + deltaSamples,
-                  }))
-                : undefined,
             };
             const bBlob = encodeBeatData(nextBeat);
             this.db.run(`UPDATE PerformanceData SET beatData=? WHERE trackId=?`, [bBlob, tid]);

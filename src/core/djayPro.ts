@@ -68,6 +68,8 @@ export interface FluidBeatgridInfo {
   isFluid: boolean;
   anchorCount: number;
   avgBpm: number;
+  /** Full unrounded floating-point BPM derived directly from Engine DJ markers. */
+  exactAvgBpm: number;
   minBpm: number;
   maxBpm: number;
   driftPct: number;
@@ -81,6 +83,7 @@ export function inspectBeatgrid(beat: BeatData | null | undefined): FluidBeatgri
       isFluid: false,
       anchorCount: 0,
       avgBpm: 0,
+      exactAvgBpm: 0,
       minBpm: 0,
       maxBpm: 0,
       driftPct: 0,
@@ -91,6 +94,8 @@ export function inspectBeatgrid(beat: BeatData | null | undefined): FluidBeatgri
   const sr = beat.sample_rate || 44100;
   const markers = [...beat.grid].sort((a, b) => a.beat - b.beat || a.pos - b.pos);
   const segments: FluidSegment[] = [];
+  let totalBeats = 0;
+  let totalSamplesSpan = 0;
 
   for (let i = 0; i < markers.length - 1; i++) {
     const m0 = markers[i];
@@ -99,7 +104,10 @@ export function inspectBeatgrid(beat: BeatData | null | undefined): FluidBeatgri
     const dp = m1.pos - m0.pos;
     if (db <= 0 || dp <= 0) continue;
     const step = dp / db;
-    const bpm = Math.round(((sr * 60) / step) * 100) / 100;
+    const exactSegBpm = (sr * 60) / step;
+    const bpm = Math.round(exactSegBpm * 100) / 100;
+    totalBeats += db;
+    totalSamplesSpan += dp;
     segments.push({
       startBeat: m0.beat,
       endBeat: m1.beat,
@@ -114,6 +122,7 @@ export function inspectBeatgrid(beat: BeatData | null | undefined): FluidBeatgri
       isFluid: false,
       anchorCount: markers.length,
       avgBpm: 0,
+      exactAvgBpm: 0,
       minBpm: 0,
       maxBpm: 0,
       driftPct: 0,
@@ -122,26 +131,25 @@ export function inspectBeatgrid(beat: BeatData | null | undefined): FluidBeatgri
     };
   }
 
-  let totalBeats = 0;
-  let weightedBpm = 0;
   let minBpm = segments[0].bpm;
   let maxBpm = segments[0].bpm;
   for (const s of segments) {
-    const span = Math.max(1, s.endBeat - s.startBeat);
-    weightedBpm += s.bpm * span;
-    totalBeats += span;
     if (s.bpm < minBpm) minBpm = s.bpm;
     if (s.bpm > maxBpm) maxBpm = s.bpm;
   }
-  const avgBpm = Math.round((weightedBpm / Math.max(1, totalBeats)) * 100) / 100;
+  // Exact total-span BPM matches Engine DJ's own formula: sr * 60 * totalBeats / totalSamplesSpan
+  const exactAvgBpm =
+    totalSamplesSpan > 0 && totalBeats > 0 ? (sr * 60 * totalBeats) / totalSamplesSpan : segments[0].bpm;
+  const avgBpm = Math.round(exactAvgBpm * 100) / 100;
   const driftPct =
-    avgBpm > 0 ? Math.round(((maxBpm - minBpm) / avgBpm) * 1000) / 10 : 0;
+    exactAvgBpm > 0 ? Math.round(((maxBpm - minBpm) / exactAvgBpm) * 1000) / 10 : 0;
   const isFluid = segments.length > 1 && maxBpm - minBpm >= 0.35;
 
   return {
     isFluid,
     anchorCount: markers.length,
     avgBpm,
+    exactAvgBpm,
     minBpm,
     maxBpm,
     driftPct,
@@ -259,13 +267,16 @@ function buildOnsetCurve(
 ): Float32Array {
   const n = energyEnv.length;
   const raw = new Float32Array(n);
+  // Frame f represents RMS over [f/fps, (f+1)/fps]. A kick transient starting at t causes
+  // a sharp upward jump from frame f-1 to frame f, so indexing the flux at f-1 aligns the
+  // onset peak directly to the leading transient attack (0ms systematic lag).
   for (let f = 1; f < n; f++) {
     const fullDiff = Math.max(0, energyEnv[f] - energyEnv[f - 1] * 0.88);
     if (lowEnv && f < lowEnv.length) {
       const lowDiff = Math.max(0, lowEnv[f] - lowEnv[f - 1] * 0.85);
-      raw[f] = lowDiff * 2.5 + fullDiff * 0.5;
+      raw[f - 1] = lowDiff * 2.5 + fullDiff * 0.5;
     } else {
-      raw[f] = fullDiff;
+      raw[f - 1] = fullDiff;
     }
   }
   // Subtract local running baseline (+/- 150 ms) so punchy kick transients stand out
@@ -280,6 +291,26 @@ function buildOnsetCurve(
     onset[i] = Math.max(0, raw[i] - localMean * 0.65);
   }
   return onset;
+}
+
+function sampleOnsetAtSec(onset: Float32Array, fps: number, tSec: number): number {
+  const fExact = tSec * fps;
+  const idx = Math.round(fExact);
+  const n = onset.length;
+  if (idx < 0 || idx >= n) return 0;
+  // Tight ~10ms symmetric triangular kernel independent of fps (100Hz or 200Hz)
+  const rad = Math.max(1, Math.round(fps * 0.01));
+  let acc = 0;
+  let wSum = 0;
+  for (let d = -rad; d <= rad; d++) {
+    const j = idx + d;
+    if (j < 0 || j >= n) continue;
+    const dist = Math.abs(j - fExact);
+    const w = Math.max(0, 1 - dist / (rad + 0.5));
+    acc += onset[j] * w;
+    wSum += w;
+  }
+  return wSum > 0 ? acc / wSum : onset[idx];
 }
 
 function scoreBpmPhase(
@@ -298,15 +329,144 @@ function scoreBpmPhase(
   for (let k = kStart; ; k++) {
     const t = phaseSec + k * spb;
     if (t >= endSec) break;
-    const idx = Math.round(t * fps);
-    if (idx < 0) continue;
-    if (idx >= n) break;
-    const prev = idx > 0 ? onset[idx - 1] * 0.45 : 0;
-    const next = idx + 1 < n ? onset[idx + 1] * 0.45 : 0;
-    sum += onset[idx] + prev + next;
+    if (t < 0) continue;
+    if (t * fps >= n) break;
+    sum += sampleOnsetAtSec(onset, fps, t);
     taps++;
   }
   return taps >= 4 ? sum / taps : 0;
+}
+
+function scoreBeatDataOnOnset(
+  onset: Float32Array,
+  fps: number,
+  beat: BeatData
+): number {
+  if (!beat.grid || beat.grid.length < 2) return 0;
+  const sr = beat.sample_rate || 44100;
+  const durSec = onset.length / Math.max(1, fps);
+  const bt = fluidBeatTimes({ ...beat, length: Math.max(beat.length || 0, Math.round(durSec * sr)) });
+  if (bt.length < 4) return 0;
+  let sum = 0;
+  let taps = 0;
+  for (let i = 0; i < bt.length; i++) {
+    const t = bt[i][0] / sr;
+    if (t < 0 || t >= durSec) continue;
+    sum += sampleOnsetAtSec(onset, fps, t);
+    taps++;
+  }
+  return taps >= 4 ? sum / taps : 0;
+}
+
+export interface BeatgridAlignmentMetrics {
+  score: number;
+  medianPhaseErrorSec: number;
+  earlyPhaseErrorSec: number;
+  latePhaseErrorSec: number;
+  driftSec: number;
+  taps: number;
+}
+
+/**
+ * Measures how tightly an existing Engine DJ BeatData aligns against decoded audio transients.
+ */
+export function evaluateBeatgridAlignment(
+  fps: number,
+  energyEnv: Float32Array,
+  beat: BeatData,
+  lowEnv?: Float32Array
+): BeatgridAlignmentMetrics {
+  if (!beat.grid || beat.grid.length < 2 || energyEnv.length < fps * 4) {
+    return {
+      score: 0,
+      medianPhaseErrorSec: 0,
+      earlyPhaseErrorSec: 0,
+      latePhaseErrorSec: 0,
+      driftSec: 0,
+      taps: 0,
+    };
+  }
+  const onset = buildOnsetCurve(fps, energyEnv, lowEnv);
+  const sr = beat.sample_rate || 44100;
+  const durSec = onset.length / Math.max(1, fps);
+  const bt = fluidBeatTimes({ ...beat, length: Math.max(beat.length || 0, Math.round(durSec * sr)) });
+  if (bt.length < 8) {
+    return {
+      score: 0,
+      medianPhaseErrorSec: 0,
+      earlyPhaseErrorSec: 0,
+      latePhaseErrorSec: 0,
+      driftSec: 0,
+      taps: 0,
+    };
+  }
+
+  let scoreSum = 0;
+  let taps = 0;
+  const searchRadiusFrames = Math.max(2, Math.round(fps * 0.085));
+  const errs: { sec: number; err: number }[] = [];
+
+  // Determine strong-beat threshold (ignore quiet breakdowns)
+  let maxOnset = 0;
+  for (let i = 0; i < onset.length; i++) {
+    if (onset[i] > maxOnset) maxOnset = onset[i];
+  }
+  const minPeak = maxOnset * 0.12;
+
+  for (let i = 0; i < bt.length; i++) {
+    const t = bt[i][0] / sr;
+    if (t < 0 || t >= durSec) continue;
+    scoreSum += sampleOnsetAtSec(onset, fps, t);
+    taps++;
+
+    const centerIdx = Math.round(t * fps);
+    const lo = Math.max(0, centerIdx - searchRadiusFrames);
+    const hi = Math.min(onset.length - 1, centerIdx + searchRadiusFrames);
+    let bestIdx = centerIdx;
+    let bestVal = 0;
+    for (let j = lo; j <= hi; j++) {
+      if (onset[j] > bestVal) {
+        bestVal = onset[j];
+        bestIdx = j;
+      }
+    }
+    if (bestVal >= minPeak) {
+      // Parabolic sub-frame peak interpolation for ~1ms precision
+      let frac = 0;
+      if (bestIdx > 0 && bestIdx + 1 < onset.length) {
+        const y0 = onset[bestIdx - 1];
+        const y1 = onset[bestIdx];
+        const y2 = onset[bestIdx + 1];
+        const denom = y0 - 2 * y1 + y2;
+        if (Math.abs(denom) > 1e-9) {
+          frac = Math.max(-0.5, Math.min(0.5, (0.5 * (y0 - y2)) / denom));
+        }
+      }
+      const peakSec = (bestIdx + frac) / fps;
+      errs.push({ sec: t, err: peakSec - t });
+    }
+  }
+
+  const medianOf = (arr: number[]): number => {
+    if (!arr.length) return 0;
+    const s = [...arr].sort((a, b) => a - b);
+    const m = Math.floor(s.length / 2);
+    return s.length % 2 ? s[m] : (s[m - 1] + s[m]) * 0.5;
+  };
+
+  const allErrs = errs.map((e) => e.err);
+  const third = Math.max(1, Math.floor(errs.length / 3));
+  const earlyErr = medianOf(errs.slice(0, third).map((e) => e.err));
+  const lateErr = medianOf(errs.slice(-third).map((e) => e.err));
+
+  return {
+    score: taps > 0 ? scoreSum / taps : 0,
+    medianPhaseErrorSec: medianOf(allErrs),
+    earlyPhaseErrorSec: earlyErr,
+    latePhaseErrorSec: lateErr,
+    driftSec: lateErr - earlyErr,
+    taps,
+  };
 }
 
 function circularMeanPhase(phases: number[], period: number): number {
@@ -466,9 +626,103 @@ export function estimateBpmAndDownbeatFromAudio(
 }
 
 /**
- * Tracks tempo drift & absolute downbeat phase across a 100 Hz envelope and builds
- * piecewise Fluid Beatgrid (or phase-locked steady Beatgrid) markers compatible with
- * Engine DJ multi-anchor beatData.
+ * High-precision full-track global BPM + sub-millisecond phase refinement.
+ * Refines down to 0.002 BPM (eliminating the 100ms+ end-of-track drift caused by 0.05 BPM steps)
+ * and prefers exact integer/half-integer DAW tempos when equally well-aligned.
+ */
+function refineGlobalSteadyBpmAndPhase(
+  onset: Float32Array,
+  fps: number,
+  seedBpm: number,
+  durationSec: number
+): { bpm: number; phaseSec: number; score: number } {
+  const lo = Math.max(55, seedBpm - 0.8);
+  const hi = Math.min(200, seedBpm + 0.8);
+  let bestBpm = seedBpm;
+  let bestPhase = 0;
+  let bestScore = -1;
+
+  // Stage 1: 0.04 BPM sweep across full track
+  for (let bpm = lo; bpm <= hi; bpm += 0.04) {
+    const spb = 60 / bpm;
+    const steps = Math.max(24, Math.min(120, Math.round(spb * Math.min(fps, 120))));
+    for (let p = 0; p < steps; p++) {
+      const ph = (p / steps) * spb;
+      const sc = scoreBpmPhase(onset, fps, bpm, ph, 0, durationSec);
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestBpm = bpm;
+        bestPhase = ph;
+      }
+    }
+  }
+
+  // Stage 2: 0.005 BPM sweep around bestBpm with fine phase grid around bestPhase
+  const fineLo = Math.max(55, bestBpm - 0.06);
+  const fineHi = Math.min(200, bestBpm + 0.06);
+  const centerPhase = bestPhase;
+  for (let bpm = fineLo; bpm <= fineHi; bpm += 0.005) {
+    const spb = 60 / bpm;
+    for (let dp = -0.025; dp <= 0.025; dp += 0.0025) {
+      const ph = (((centerPhase + dp) % spb) + spb) % spb;
+      const sc = scoreBpmPhase(onset, fps, bpm, ph, 0, durationSec);
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestBpm = bpm;
+        bestPhase = ph;
+      }
+    }
+  }
+
+  // Stage 3: 0.0015 BPM micro-polish + 1ms phase polish
+  const microLo = Math.max(55, bestBpm - 0.012);
+  const microHi = Math.min(200, bestBpm + 0.012);
+  const midPhase = bestPhase;
+  for (let bpm = microLo; bpm <= microHi; bpm += 0.0015) {
+    const spb = 60 / bpm;
+    for (let dp = -0.008; dp <= 0.008; dp += 0.001) {
+      const ph = (((midPhase + dp) % spb) + spb) % spb;
+      const sc = scoreBpmPhase(onset, fps, bpm, ph, 0, durationSec);
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestBpm = bpm;
+        bestPhase = ph;
+      }
+    }
+  }
+
+  // Prefer exact 0.5-BPM / integer DAW tempo if within 0.025 BPM and scoring >= 99.3% of peak
+  const snappedHalf = Math.round(bestBpm * 2) / 2;
+  if (Math.abs(snappedHalf - bestBpm) <= 0.025) {
+    const spb = 60 / snappedHalf;
+    let snapBestSc = -1;
+    let snapBestPh = bestPhase % spb;
+    for (let dp = -0.015; dp <= 0.015; dp += 0.001) {
+      const ph = (((bestPhase + dp) % spb) + spb) % spb;
+      const sc = scoreBpmPhase(onset, fps, snappedHalf, ph, 0, durationSec);
+      if (sc > snapBestSc) {
+        snapBestSc = sc;
+        snapBestPh = ph;
+      }
+    }
+    if (snapBestSc >= bestScore * 0.993) {
+      bestBpm = snappedHalf;
+      bestPhase = snapBestPh;
+      bestScore = snapBestSc;
+    }
+  }
+
+  return {
+    bpm: Math.round(bestBpm * 1000) / 1000,
+    phaseSec: bestPhase,
+    score: bestScore,
+  };
+}
+
+/**
+ * Tracks tempo drift & absolute downbeat phase across a zero-phase onset envelope and builds
+ * piecewise Fluid Beatgrid (or high-precision steady Beatgrid) markers compatible with
+ * Engine DJ multi-anchor beatData. Preserves already-accurate Engine DJ beatgrids intact.
  */
 export function analyzeFluidBeatgridFromEnvelope(
   fps: number,
@@ -485,9 +739,12 @@ export function analyzeFluidBeatgridFromEnvelope(
   const totalSamples = baseBeat.length || Math.round((energyEnv.length / fps) * targetSr);
   const duration = totalSamples / targetSr;
   const existingInfo = inspectBeatgrid(baseBeat);
+  const hasExistingGrid = Boolean(
+    baseBeat.grid && baseBeat.grid.length >= 2 && existingInfo.exactAvgBpm > 20
+  );
   const baseBpm = Math.max(
     55,
-    Math.min(200, Number(nominalBpm) || existingInfo.avgBpm || 128)
+    Math.min(200, Number(nominalBpm) || existingInfo.exactAvgBpm || 128)
   );
   const frameCount = energyEnv.length;
   if (frameCount < fps * 4) {
@@ -525,8 +782,8 @@ export function analyzeFluidBeatgridFromEnvelope(
     // Coarse 0.5 BPM scan with absolute t = 0 phase indexing
     for (let testBpm = loBpm; testBpm <= hiBpm; testBpm += 0.5) {
       const spb = 60 / testBpm;
-      const phaseSteps = Math.max(10, Math.round(spb * fps));
-      for (let p = 0; p < phaseSteps; p += 2) {
+      const phaseSteps = Math.max(10, Math.min(48, Math.round(spb * 50)));
+      for (let p = 0; p < phaseSteps; p++) {
         const phaseSec = (p / phaseSteps) * spb;
         const score = scoreBpmPhase(onset, fps, testBpm, phaseSec, startSec, endSec);
         if (score > bestScore) {
@@ -537,10 +794,14 @@ export function analyzeFluidBeatgridFromEnvelope(
       }
     }
 
-    // Fine 0.05 BPM refinement
-    for (let testBpm = Math.max(loBpm, bestBpm - 0.55); testBpm <= Math.min(hiBpm, bestBpm + 0.55); testBpm += 0.05) {
+    // Fine 0.05 BPM refinement inside window
+    for (
+      let testBpm = Math.max(loBpm, bestBpm - 0.55);
+      testBpm <= Math.min(hiBpm, bestBpm + 0.55);
+      testBpm += 0.05
+    ) {
       const spb = 60 / testBpm;
-      const phaseSteps = Math.max(16, Math.round(spb * fps));
+      const phaseSteps = Math.max(16, Math.min(80, Math.round(spb * 80)));
       for (let p = 0; p < phaseSteps; p++) {
         const phaseSec = (p / phaseSteps) * spb;
         const score = scoreBpmPhase(onset, fps, testBpm, phaseSec, startSec, endSec);
@@ -564,9 +825,9 @@ export function analyzeFluidBeatgridFromEnvelope(
     return { beatData: baseBeat, info: existingInfo, changed: false };
   }
 
-  // Weight & smooth local BPM while suppressing quiet breakdown noise windows
+  // Weight & smooth local BPM while suppressing quiet breakdown windows
   const maxConf = Math.max(1e-6, ...estimates.map((e) => e.confidence));
-  const confident = estimates.map((e) => e.confidence >= maxConf * 0.22);
+  const confident = estimates.map((e) => e.confidence >= maxConf * 0.3);
   const smoothed = estimates.map((e, i) => {
     const vals: number[] = [];
     const weights: number[] = [];
@@ -583,137 +844,211 @@ export function analyzeFluidBeatgridFromEnvelope(
     };
   });
 
-  // Check if BPM stays steady across confident windows
   const activeConfBpms = smoothed.filter((_, i) => confident[i]).map((e) => e.bpm);
+  const sortedConf = [...activeConfBpms].sort((a, b) => a - b);
+  const medianWindowBpm = sortedConf.length
+    ? sortedConf[Math.floor(sortedConf.length / 2)]
+    : baseBpm;
+  // Use interquartile/trimmed spread so one noisy breakdown window never triggers false fluid splits
+  const trimIdx = sortedConf.length >= 6 ? 1 : 0;
   const spreadBpm =
-    activeConfBpms.length > 1
-      ? Math.max(...activeConfBpms) - Math.min(...activeConfBpms)
+    sortedConf.length > 2 * trimIdx + 1
+      ? sortedConf[sortedConf.length - 1 - trimIdx] - sortedConf[trimIdx]
       : 0;
 
-  const firstBpm = activeConfBpms.length ? smoothed[0].bpm : baseBpm;
-  const firstSpbSec = 60 / firstBpm;
-  const firstPeriodSamples = firstSpbSec * targetSr;
+  // Always compute full-track high-precision global steady candidate (0.0015 BPM precision)
+  const globalSteady = refineGlobalSteadyBpmAndPhase(
+    onset,
+    fps,
+    medianWindowBpm,
+    duration
+  );
+  const steadySpbSec = 60 / globalSteady.bpm;
+  const steadySpbSamples = steadySpbSec * targetSr;
 
-  // Compute circular consensus beat phase over confident windows sharing firstBpm
-  const earlyPhases = smoothed
-    .filter((e, i) => confident[i] && Math.abs(e.bpm - firstBpm) < 0.75)
-    .slice(0, 5)
-    .map((e) => e.phaseOffsetSec);
-  const beatPhaseSec = earlyPhases.length
-    ? circularMeanPhase(earlyPhases, firstSpbSec)
-    : smoothed[0].phaseOffsetSec;
-
-  // Determine Bar 1 Beat 1 downbeat origin from actual audio transients (or preserve close existing grid origin)
-  let detectedOriginSec = detectFirstDownbeatSec(
+  // Determine Bar 1 Beat 1 downbeat origin while preserving Engine DJ's existing downbeat bar index
+  let steadyOriginSec = detectFirstDownbeatSec(
     fps,
     energyEnv,
     onset,
-    firstBpm,
-    beatPhaseSec,
+    globalSteady.bpm,
+    globalSteady.phaseSec,
     lowEnv
   );
-  if (baseBeat.grid && baseBeat.grid.length >= 2) {
+  if (hasExistingGrid) {
     const baseBeat0Sec = fluidBeatToSample(baseBeat, 0) / targetSr;
-    if (Number.isFinite(baseBeat0Sec) && baseBeat0Sec >= 0) {
-      const kNearest = Math.round((baseBeat0Sec - beatPhaseSec) / firstSpbSec);
-      const snappedToExisting = beatPhaseSec + kNearest * firstSpbSec;
-      const phaseDiffSec = Math.abs(snappedToExisting - baseBeat0Sec);
-      // Only preserve base downbeat beat index when an existing grid beat sits within +/- 30ms of audio kick
-      if (phaseDiffSec <= 0.03 && snappedToExisting >= 0) {
-        detectedOriginSec = snappedToExisting;
+    if (Number.isFinite(baseBeat0Sec)) {
+      // Snap Engine DJ's existing Beat 1 to the nearest beat on the new phase-locked grid
+      // (within +/- 0.5 beat) so we NEVER jump Bar 1 onto Beat 2/3/4!
+      const kNearest = Math.round((baseBeat0Sec - globalSteady.phaseSec) / steadySpbSec);
+      const snappedToExisting = globalSteady.phaseSec + kNearest * steadySpbSec;
+      if (snappedToExisting >= -0.05) {
+        steadyOriginSec = Math.max(0, snappedToExisting);
       }
     }
   }
-  const originPos = Math.round(detectedOriginSec * targetSr * 100) / 100;
-
-  // Steady-tempo track: avoid false-positive Fluid splits, emit clean phase-locked grid if off by >18ms or >0.25 BPM
-  if (spreadBpm < 0.7) {
-    const sortedConf = [...activeConfBpms].sort((a, b) => a - b);
-    const steadyBpm = sortedConf.length
-      ? Math.round(sortedConf[Math.floor(sortedConf.length / 2)] * 100) / 100
-      : Math.round(firstBpm * 100) / 100;
-    const steadySpb = (targetSr * 60) / steadyBpm;
-    const steadyBeats = Math.max(4, Math.ceil((totalSamples - originPos) / steadySpb));
-    const steadyGrid: BeatData = {
-      sample_rate: targetSr,
-      length: totalSamples,
-      defaultGrid: baseBeat.defaultGrid,
-      grid: [
-        { pos: Math.round((originPos - 4 * steadySpb) * 100) / 100, beat: -4 },
-        { pos: Math.round((originPos + steadyBeats * steadySpb) * 100) / 100, beat: steadyBeats },
-      ],
-    };
-    const origOriginPos =
-      baseBeat.grid && baseBeat.grid.length >= 2 ? fluidBeatToSample(baseBeat, 0) : 0;
-    const originDeltaSec = Math.abs(originPos - origOriginPos) / targetSr;
-    const bpmDelta = Math.abs(steadyBpm - (existingInfo.avgBpm || baseBpm));
-    const changed = !existingInfo.avgBpm || originDeltaSec >= 0.018 || bpmDelta >= 0.25;
-    return {
-      beatData: changed ? steadyGrid : baseBeat,
-      info: inspectBeatgrid(changed ? steadyGrid : baseBeat),
-      changed,
-    };
-  }
-
-  // Elastic multi-anchor Fluid Beatgrid with bar-locked, phase-snapped segment transitions
-  const markers: BeatMarker[] = [];
-  markers.push({
-    pos: Math.round((originPos - 4 * firstPeriodSamples) * 100) / 100,
-    beat: -4,
-  });
-
-  let curBeat = 0;
-  let curPos = originPos;
-  let activeBpm = smoothed[0].bpm;
-  markers.push({ pos: curPos, beat: curBeat });
-
-  for (let i = 1; i < smoothed.length; i++) {
-    if (!confident[i]) continue;
-    const est = smoothed[i];
-    if (Math.abs(est.bpm - activeBpm) >= 0.65) {
-      const segTargetSec = Math.max(curPos / targetSr + 4, est.centerSec - stepSec * 0.5);
-      const spbSamples = (targetSr * 60) / activeBpm;
-      const rawBeats = (segTargetSec * targetSr - curPos) / spbSamples;
-      const beatsDelta = Math.max(4, Math.round(rawBeats / 4) * 4);
-      const nominalPos = curPos + beatsDelta * spbSamples;
-
-      // Re-anchor transition boundary onto nearest detected beat peak in est window
-      const newSpbSec = 60 / est.bpm;
-      const nomSec = nominalPos / targetSr;
-      const kTrans = Math.round((nomSec - est.phaseOffsetSec) / newSpbSec);
-      const phaseMatchedPos = (est.phaseOffsetSec + kTrans * newSpbSec) * targetSr;
-      const maxPull = spbSamples * 0.35;
-      const nextPos =
-        Math.abs(phaseMatchedPos - nominalPos) <= maxPull && phaseMatchedPos > curPos + spbSamples
-          ? phaseMatchedPos
-          : nominalPos;
-
-      curPos = Math.round(nextPos * 100) / 100;
-      curBeat = curBeat + beatsDelta;
-      markers.push({ pos: curPos, beat: curBeat });
-      activeBpm = est.bpm;
-    }
-  }
-
-  const tailSpb = (targetSr * 60) / activeBpm;
-  const remainingBeats = Math.max(4, Math.ceil((totalSamples - curPos) / tailSpb));
-  markers.push({
-    pos: Math.round((curPos + remainingBeats * tailSpb) * 100) / 100,
-    beat: curBeat + remainingBeats,
-  });
-
-  const fluidBeat: BeatData = {
+  const steadyOriginPos = Math.round(steadyOriginSec * targetSr * 100) / 100;
+  const preRollBars =
+    steadyOriginPos > 4 * steadySpbSamples
+      ? Math.ceil(steadyOriginPos / (4 * steadySpbSamples))
+      : 1;
+  const firstSteadyBeat = -4 * preRollBars;
+  const steadyBeats = Math.max(
+    4,
+    Math.floor((totalSamples - steadyOriginPos) / steadySpbSamples) + 1
+  );
+  const steadyGrid: BeatData = {
     sample_rate: targetSr,
     length: totalSamples,
     defaultGrid: baseBeat.defaultGrid,
-    grid: markers,
+    rawFooter: baseBeat.rawFooter,
+    isBeatGridSet: true,
+    grid: [
+      {
+        pos: Math.round((steadyOriginPos + firstSteadyBeat * steadySpbSamples) * 100) / 100,
+        beat: firstSteadyBeat,
+      },
+      {
+        pos: Math.round((steadyOriginPos + steadyBeats * steadySpbSamples) * 100) / 100,
+        beat: steadyBeats,
+      },
+    ],
   };
-  const info = inspectBeatgrid(fluidBeat);
-  const changed = info.isFluid || markers.length > 3;
+
+  // Evaluate existing Engine DJ grid directly on the zero-phase onset curve
+  const existingScore = hasExistingGrid ? scoreBeatDataOnOnset(onset, fps, baseBeat) : 0;
+
+  // Check if genuine elastic / live-drummer Fluid tempo drift exists
+  if (spreadBpm >= 1.2) {
+    const firstBpm = activeConfBpms.length ? activeConfBpms[0] : globalSteady.bpm;
+    const firstSpbSec = 60 / firstBpm;
+    const firstPeriodSamples = firstSpbSec * targetSr;
+    const earlyPhases = smoothed
+      .filter((e, i) => confident[i] && Math.abs(e.bpm - firstBpm) < 0.75)
+      .slice(0, 5)
+      .map((e) => e.phaseOffsetSec);
+    const beatPhaseSec = earlyPhases.length
+      ? circularMeanPhase(earlyPhases, firstSpbSec)
+      : globalSteady.phaseSec;
+
+    let fluidOriginSec = detectFirstDownbeatSec(
+      fps,
+      energyEnv,
+      onset,
+      firstBpm,
+      beatPhaseSec,
+      lowEnv
+    );
+    if (hasExistingGrid) {
+      const baseBeat0Sec = fluidBeatToSample(baseBeat, 0) / targetSr;
+      if (Number.isFinite(baseBeat0Sec)) {
+        const kNearest = Math.round((baseBeat0Sec - beatPhaseSec) / firstSpbSec);
+        const snapped = beatPhaseSec + kNearest * firstSpbSec;
+        if (snapped >= -0.05) fluidOriginSec = Math.max(0, snapped);
+      }
+    }
+    const fluidOriginPos = Math.round(fluidOriginSec * targetSr * 100) / 100;
+    const fluidPreBars =
+      fluidOriginPos > 4 * firstPeriodSamples
+        ? Math.ceil(fluidOriginPos / (4 * firstPeriodSamples))
+        : 1;
+
+    const markers: BeatMarker[] = [];
+    markers.push({
+      pos: Math.round((fluidOriginPos - 4 * fluidPreBars * firstPeriodSamples) * 100) / 100,
+      beat: -4 * fluidPreBars,
+    });
+
+    let curBeat = 0;
+    let curPos = fluidOriginPos;
+    let activeBpm = firstBpm;
+    markers.push({ pos: curPos, beat: curBeat });
+
+    for (let i = 1; i < smoothed.length; i++) {
+      if (!confident[i]) continue;
+      const est = smoothed[i];
+      if (Math.abs(est.bpm - activeBpm) >= 0.9) {
+        const segTargetSec = Math.max(curPos / targetSr + 4, est.centerSec - stepSec * 0.5);
+        const spbSamples = (targetSr * 60) / activeBpm;
+        const rawBeats = (segTargetSec * targetSr - curPos) / spbSamples;
+        const beatsDelta = Math.max(4, Math.round(rawBeats / 4) * 4);
+        const nominalPos = curPos + beatsDelta * spbSamples;
+
+        const newSpbSec = 60 / est.bpm;
+        const nomSec = nominalPos / targetSr;
+        const kTrans = Math.round((nomSec - est.phaseOffsetSec) / newSpbSec);
+        const phaseMatchedPos = (est.phaseOffsetSec + kTrans * newSpbSec) * targetSr;
+        const maxPull = spbSamples * 0.35;
+        const nextPos =
+          Math.abs(phaseMatchedPos - nominalPos) <= maxPull && phaseMatchedPos > curPos + spbSamples
+            ? phaseMatchedPos
+            : nominalPos;
+
+        curPos = Math.round(nextPos * 100) / 100;
+        curBeat = curBeat + beatsDelta;
+        markers.push({ pos: curPos, beat: curBeat });
+        activeBpm = est.bpm;
+      }
+    }
+
+    const tailSpb = (targetSr * 60) / activeBpm;
+    const remainingBeats = Math.max(4, Math.floor((totalSamples - curPos) / tailSpb) + 1);
+    markers.push({
+      pos: Math.round((curPos + remainingBeats * tailSpb) * 100) / 100,
+      beat: curBeat + remainingBeats,
+    });
+
+    const fluidBeat: BeatData = {
+      sample_rate: targetSr,
+      length: totalSamples,
+      defaultGrid: baseBeat.defaultGrid,
+      rawFooter: baseBeat.rawFooter,
+      isBeatGridSet: true,
+      grid: markers,
+    };
+    const fluidInfo = inspectBeatgrid(fluidBeat);
+    const fluidScore = scoreBeatDataOnOnset(onset, fps, fluidBeat);
+
+    // Only accept multi-anchor Fluid Beatgrid if it genuinely beats both the constant-BPM
+    // global grid and any existing Engine DJ grid by >= 12%
+    if (
+      fluidInfo.isFluid &&
+      fluidScore > globalSteady.score * 1.12 &&
+      (!hasExistingGrid || fluidScore > existingScore * 1.12)
+    ) {
+      return {
+        beatData: fluidBeat,
+        info: fluidInfo,
+        changed: true,
+      };
+    }
+  }
+
+  // Steady-tempo decision: preserve Engine DJ's existing beatgrid unless BPM is genuinely off
+  // (>= 0.20 BPM) OR phase is off beyond MP3 decoder priming tolerance (>= 32ms) AND the new
+  // grid actually improves transient alignment score cleanly.
+  if (!hasExistingGrid) {
+    return {
+      beatData: steadyGrid,
+      info: inspectBeatgrid(steadyGrid),
+      changed: true,
+    };
+  }
+
+  const origOriginSec = fluidBeatToSample(baseBeat, 0) / targetSr;
+  let modPhaseDiffSec = ((steadyOriginSec - origOriginSec) % steadySpbSec + steadySpbSec) % steadySpbSec;
+  if (modPhaseDiffSec > steadySpbSec * 0.5) modPhaseDiffSec -= steadySpbSec;
+  const absModPhaseSec = Math.abs(modPhaseDiffSec);
+  const bpmDelta = Math.abs(globalSteady.bpm - existingInfo.exactAvgBpm);
+  const clearlyImprovesScore =
+    existingScore <= 1e-6 || globalSteady.score > existingScore * 1.08;
+
+  const changed =
+    (bpmDelta >= 0.2 || absModPhaseSec >= 0.032) && clearlyImprovesScore;
 
   return {
-    beatData: changed ? fluidBeat : baseBeat,
-    info: changed ? info : existingInfo,
+    beatData: changed ? steadyGrid : baseBeat,
+    info: inspectBeatgrid(changed ? steadyGrid : baseBeat),
     changed,
   };
 }

@@ -45,6 +45,7 @@ import {
   computePhraseSync,
   detectSongStructureSpans,
   FluidBeatgridInfo,
+  fluidBeatToSample,
   inspectBeatgrid,
   PhraseSyncMatch,
   SongSectionSpan,
@@ -2998,7 +2999,7 @@ export default function App() {
         if (res.changed) {
           beatUpdates.set(t.id, {
             beatData: encodeBeatData(res.beatData),
-            bpm: res.info.avgBpm,
+            bpm: res.info.exactAvgBpm || res.info.avgBpm,
           });
           details.push(
             res.info.isFluid
@@ -3139,8 +3140,14 @@ export default function App() {
       return;
     }
     const sr = beat.sample_rate > 0 ? beat.sample_rate : selectedTrackCuePreview.sampleRate || 44100;
-    let nextGrid = beat.grid.map((m) => ({ ...m }));
-    let nextBpm = selectedTrackCuePreview.fluidInfo?.avgBpm || primarySelectedTrack.bpmAnalyzed || 0;
+    let nextGrid = beat.grid
+      .map((m) => ({ ...m }))
+      .sort((a, b) => a.beat - b.beat || a.pos - b.pos);
+    let nextBpm =
+      selectedTrackCuePreview.fluidInfo?.exactAvgBpm ||
+      selectedTrackCuePreview.fluidInfo?.avgBpm ||
+      primarySelectedTrack.bpmAnalyzed ||
+      0;
 
     if (action.type === 'shift') {
       const deltaSamples = (action.deltaMs / 1000) * sr;
@@ -3149,20 +3156,55 @@ export default function App() {
       const curSec =
         playingTrackId === primarySelectedTrack.id ? playPosMs / 1000 : 0;
       const targetSample = curSec * sr;
-      const first = nextGrid[0];
-      const last = nextGrid[nextGrid.length - 1];
-      const spb =
-        last.beat > first.beat ? (last.pos - first.pos) / (last.beat - first.beat) : (sr * 60) / Math.max(60, nextBpm || 128);
-      const curBeat0Pos = first.pos - first.beat * spb;
+      // Use exact piecewise fluidBeatToSample(beat, 0) so Beat 1 snaps accurately
+      // on both steady and multi-anchor Engine DJ beatgrids.
+      const curBeat0Pos = fluidBeatToSample(beat, 0);
       const shift = targetSample - curBeat0Pos;
       nextGrid = nextGrid.map((m) => ({ ...m, pos: m.pos + shift }));
     } else if (action.type === 'double_bpm' || action.type === 'halve_bpm') {
       const factor = action.type === 'double_bpm' ? 2 : 0.5;
-      const originBeat = nextGrid[0].beat;
-      nextGrid = nextGrid.map((m) => ({
-        pos: m.pos,
-        beat: Math.round(originBeat + (m.beat - originBeat) * factor),
-      }));
+      // Scale beat numbers around beat 0 (Bar 1 Beat 1) rather than markers[0].beat (-4),
+      // compensating sample positions whenever factor=0.5 rounds an odd marker beat so
+      // both Beat 1 position and exact BPM are preserved with zero tempo distortion.
+      const segSpbs: number[] = [];
+      for (let i = 0; i < nextGrid.length - 1; i++) {
+        const db = nextGrid[i + 1].beat - nextGrid[i].beat;
+        const dp = nextGrid[i + 1].pos - nextGrid[i].pos;
+        segSpbs.push(db > 0 && dp > 0 ? dp / db : 0);
+      }
+      const fallbackSpb =
+        segSpbs.find((s) => s > 0) || (sr * 60) / Math.max(40, nextBpm || 128);
+      nextGrid = nextGrid.map((m, i) => {
+        const exactBeat = m.beat * factor;
+        const targetBeat = Math.round(exactBeat);
+        const origSpb =
+          (i > 0 && segSpbs[i - 1] > 0 ? segSpbs[i - 1] : 0) ||
+          (i < segSpbs.length && segSpbs[i] > 0 ? segSpbs[i] : 0) ||
+          fallbackSpb;
+        // Shift pos along original segment step if rounding moved the beat index
+        const deltaOrigBeats = targetBeat / factor - m.beat;
+        return {
+          ...m,
+          pos: m.pos + deltaOrigBeats * origSpb,
+          beat: targetBeat,
+        };
+      });
+      // Keep Engine DJ pre-roll anchor on a negative multiple of 4 (beat <= -4, beat % 4 === 0)
+      if (nextGrid.length >= 2) {
+        const newFirstSpb =
+          (nextGrid[1].pos - nextGrid[0].pos) /
+          Math.max(1, nextGrid[1].beat - nextGrid[0].beat);
+        if (newFirstSpb > 0) {
+          const rem = ((nextGrid[0].beat % 4) + 4) % 4;
+          if (rem !== 0) {
+            nextGrid[0] = {
+              ...nextGrid[0],
+              beat: nextGrid[0].beat - rem,
+              pos: nextGrid[0].pos - rem * newFirstSpb,
+            };
+          }
+        }
+      }
       if (nextBpm > 0) nextBpm = nextBpm * factor;
     }
 
