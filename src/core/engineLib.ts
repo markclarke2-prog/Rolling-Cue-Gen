@@ -2255,16 +2255,16 @@ export class EngineLibrary {
         const tSets: string[] = [];
         const tParams: (number | null)[] = [];
         if (payload.bpm && payload.bpm > 30 && payload.bpm < 300) {
-          const rounded = Math.round(payload.bpm * 100) / 100;
+          const precise = Math.round(payload.bpm * 1000) / 1000;
           const bpmAnCol = tCols.get('bpmanalyzed');
           const bpmCol = tCols.get('bpm');
           if (bpmAnCol) {
             tSets.push(`${bpmAnCol}=?`);
-            tParams.push(rounded);
+            tParams.push(precise);
           }
           if (bpmCol) {
             tSets.push(`${bpmCol}=?`);
-            tParams.push(Math.round(rounded));
+            tParams.push(Math.round(precise));
           }
         }
         if (payload.lengthSec && payload.lengthSec > 0) {

@@ -8,8 +8,8 @@
 import * as autocue from './autocue';
 import * as energy from './energy';
 import {
+  analyzeFluidBeatgridFromAudio,
   analyzeFluidBeatgridFromEnvelope,
-  estimateBpmAndDownbeatFromAudio,
   FluidBeatgridInfo,
   fluidBeatToSample,
   fluidSampleToBeat,
@@ -271,7 +271,7 @@ export async function auditPlaylistTracks(
     let audioBands: energy.BandCurves | null = null;
     const cacheKey = `track_${t.id}_${t.path}`;
 
-    const needsPcm = Boolean(opts.checkKey || opts.checkLoudness);
+    const needsPcm = Boolean(opts.checkBeatgrid || opts.checkKey || opts.checkLoudness);
 
     if (src) {
       const existingCached = energy.bandsForTrack(cacheKey);
@@ -376,29 +376,25 @@ export async function auditPlaylistTracks(
           });
         }
 
+        const exactGridBpm = currentBeatInfo.exactAvgBpm || currentBeatInfo.avgBpm;
         if (
           usableBeat &&
           t.bpmAnalyzed > 0 &&
-          currentBeatInfo.avgBpm > 0 &&
-          Math.abs(t.bpmAnalyzed - currentBeatInfo.avgBpm) >= 0.25
+          exactGridBpm > 0 &&
+          Math.abs(t.bpmAnalyzed - exactGridBpm) >= 0.05
         ) {
           issues.push({
             kind: 'bpm_mismatch',
             severity: 'warn',
             label: 'DB BPM Disagrees with Grid',
-            detail: `Track BPM ${t.bpmAnalyzed.toFixed(2)} vs Beatgrid ${currentBeatInfo.avgBpm.toFixed(2)} BPM`,
+            detail: `Track BPM ${t.bpmAnalyzed.toFixed(2)} vs Beatgrid ${exactGridBpm.toFixed(2)} BPM`,
             fixable: true,
           });
-          proposedTrackBpm = currentBeatInfo.avgBpm;
+          proposedTrackBpm = exactGridBpm;
         }
 
-        if (checkedWithAudio && audioBands?.tempoEnv && audioBands.tempoFps) {
-          let hintBpm = currentBpm > 20 ? currentBpm : 0;
-          // If DB has no BPM or suspiciously large mismatch, run wide-range BPM estimation first
-          if (!hintBpm && audioBuffer) {
-            const wide = estimateBpmAndDownbeatFromAudio(audioBuffer, null);
-            hintBpm = wide.bpm;
-          }
+        if (checkedWithAudio && (audioBuffer || (audioBands?.tempoEnv && audioBands.tempoFps))) {
+          const hintBpm = currentBpm > 20 ? currentBpm : 0;
           const workingBaseBeat: BeatData =
             usableBeat && decodedBeat
               ? {
@@ -414,91 +410,103 @@ export async function auditPlaylistTracks(
                     pos: Math.round((m.pos / sr) * targetSr * 100) / 100,
                   })),
                 }
-              : decodeBeatData(buildBeatData(targetSr, targetTotalSamples, hintBpm || 128, 0));
+              : {
+                  sample_rate: targetSr,
+                  length: targetTotalSamples,
+                  grid: [],
+                };
 
-          let beatRes = analyzeFluidBeatgridFromEnvelope(
-            audioBands.tempoFps,
-            audioBands.tempoEnv,
-            workingBaseBeat,
-            hintBpm || 128,
-            audioBands.tempoLowEnv
-          );
-
-          // Also check wide-band audio BPM if DB BPM might be completely off (>1.5 BPM)
-          if (audioBuffer && hintBpm > 20) {
-            const wideCheck = estimateBpmAndDownbeatFromAudio(audioBuffer, null);
-            const ratio = wideCheck.bpm / hintBpm;
-            const isOctave =
-              Math.abs(ratio - 2) < 0.04 || Math.abs(ratio - 0.5) < 0.03;
-            if (!isOctave && Math.abs(wideCheck.bpm - beatRes.info.avgBpm) >= 1.5) {
-              const wideRes = analyzeFluidBeatgridFromEnvelope(
-                audioBands.tempoFps,
-                audioBands.tempoEnv,
+          // Full-rate 44.1/48kHz zero-lag step-flux analysis (exact transient timing + multi-harmonic BPM + Tukey IRLS regression)
+          const beatRes = audioBuffer
+            ? analyzeFluidBeatgridFromAudio(audioBuffer, workingBaseBeat, hintBpm, true)
+            : analyzeFluidBeatgridFromEnvelope(
+                audioBands!.tempoFps!,
+                audioBands!.tempoEnv!,
                 workingBaseBeat,
-                wideCheck.bpm,
-                audioBands.tempoLowEnv
+                hintBpm,
+                audioBands!.tempoLowEnv,
+                true
               );
-              // Replace if existing beatgrid was missing or noticeably mismatched
-              if (!usableBeat || Math.abs(wideRes.info.avgBpm - wideCheck.bpm) < 0.8) {
-                beatRes = wideRes;
-              }
-            }
-          }
 
           const candInfo = beatRes.info;
           const candBpm = candInfo.exactAvgBpm || candInfo.avgBpm;
           const candOriginSec = fluidBeatToSample(beatRes.beatData, 0) / targetSr;
           const candOriginMs = Math.round(candOriginSec * 1000);
-          const rawOriginDiffMs = candOriginMs - currentOriginMs;
+          const reasons = beatRes.reasons;
+          const exM = beatRes.existingMetrics;
+          const prM = beatRes.proposedMetrics;
 
-          // Modulo-beat phase error relative to active beatgrid
+          // Signed modulo-beat phase difference between existing DB grid and real audio kicks
           const spbMs = candBpm > 0 ? (60 / candBpm) * 1000 : 468.75;
+          const rawOriginDiffMs = candOriginMs - currentOriginMs;
           let modDiff = ((rawOriginDiffMs % spbMs) + spbMs) % spbMs;
           if (modDiff > spbMs / 2) modDiff -= spbMs;
-          const absModDiff = Math.abs(modDiff);
-          const bpmDiff = currentBpm > 0 ? Math.abs(candBpm - currentBpm) : 99;
+          const measuredPhaseMs = exM ? Math.round(exM.medianPhaseErrorSec * 1000) : Math.round(modDiff);
+          const displayPhaseMs = Math.abs(measuredPhaseMs) >= Math.abs(modDiff) ? measuredPhaseMs : Math.round(modDiff);
+          const driftMs = exM ? Math.round(exM.driftSec * 1000) : 0;
+          const beforeMadMs = exM ? Math.round(exM.madSec * 1000) : 0;
+          const afterMadMs = prM ? Math.round(prM.madSec * 1000) : 0;
 
-          const isNewFluid = candInfo.isFluid && !currentBeatInfo.isFluid;
-          // 32ms tolerance avoids false-positive flags from Chromium vs Engine DJ MP3 priming delay (~26ms)
-          const phaseBad = usableBeat && beatRes.changed && absModDiff >= 32;
-          const bpmBad = usableBeat && beatRes.changed && bpmDiff >= 0.25;
-
-          if (!usableBeat || isNewFluid || phaseBad || bpmBad) {
-            if (bpmBad && currentBpm > 0) {
+          if (!usableBeat || beatRes.changed) {
+            if (usableBeat && (reasons?.bpmError || reasons?.driftError)) {
+              const driftNote =
+                Math.abs(driftMs) >= 18
+                  ? ` (${driftMs >= 0 ? '+' : ''}${driftMs}ms end-to-end drift)`
+                  : '';
               issues.push({
                 kind: 'bpm_mismatch',
                 severity: 'error',
-                label: 'Audio BPM Mismatch',
-                detail: `Grid ${currentBpm.toFixed(2)} BPM vs audio ${candInfo.avgBpm.toFixed(2)} BPM`,
+                label: `BPM ${currentBpm.toFixed(2)} → ${candBpm.toFixed(2)}`,
+                detail: `DB grid ${currentBpm.toFixed(3)} BPM vs audio ${candBpm.toFixed(3)} BPM${driftNote}; beat jitter ${beforeMadMs}ms → ${afterMadMs}ms`,
                 fixable: true,
               });
             }
-            if (phaseBad) {
-              const signed = Math.round(modDiff);
+            if (usableBeat && reasons?.halfBeatOff) {
               issues.push({
                 kind: 'phase_offset',
                 severity: 'error',
-                label: `Downbeat Off by ${signed >= 0 ? '+' : ''}${signed} ms`,
-                detail: `Kick transient onset at ${candOriginMs}ms vs Beat 1 at ${currentOriginMs}ms`,
+                label: 'Off-Beat Grid (+0.5 beat)',
+                detail: `Existing DB beatgrid is locked to off-beats instead of real kicks (jitter ${beforeMadMs}ms → ${afterMadMs}ms)`,
+                fixable: true,
+              });
+            } else if (usableBeat && reasons?.phaseError) {
+              const signed = displayPhaseMs;
+              issues.push({
+                kind: 'phase_offset',
+                severity: 'error',
+                label: `Beatgrid Off by ${signed >= 0 ? '+' : ''}${signed} ms`,
+                detail: `Kick transient at ${candOriginMs}ms vs DB Beat 1 at ${currentOriginMs}ms (jitter ${beforeMadMs}ms → ${afterMadMs}ms)`,
+                fixable: true,
+              });
+            } else if (usableBeat && reasons?.downbeatBarError) {
+              issues.push({
+                kind: 'phase_offset',
+                severity: 'warn',
+                label: 'Downbeat Bar 1 Shift',
+                detail: `Shifted Bar 1 Beat 1 from ${currentOriginMs}ms to musical phrase downbeat at ${candOriginMs}ms`,
                 fixable: true,
               });
             }
-            if (isNewFluid) {
+            if (reasons?.fluidDrift) {
               issues.push({
                 kind: 'fluid_tempo_drift',
                 severity: 'warn',
                 label: 'Tempo Drift Detected',
-                detail: `Variable tempo ${candInfo.minBpm.toFixed(1)}–${candInfo.maxBpm.toFixed(1)} BPM across ${candInfo.segments.length} segments`,
+                detail: `Live tempo ${candInfo.minBpm.toFixed(1)}–${candInfo.maxBpm.toFixed(1)} BPM across ${candInfo.segments.length} segments (jitter ${beforeMadMs}ms → ${afterMadMs}ms)`,
                 fixable: true,
               });
             }
 
             proposedBeat = beatRes.beatData;
             proposedBeatBlob = encodeBeatData(beatRes.beatData);
-            proposedBpm = candInfo.avgBpm;
+            proposedBpm = candBpm;
             proposedOriginMs = candOriginMs;
-            phaseDeltaMs = Math.round(modDiff);
-            proposedTrackBpm = candInfo.avgBpm;
+            phaseDeltaMs = reasons?.halfBeatOff
+              ? Math.round(spbMs / 2)
+              : displayPhaseMs;
+            proposedTrackBpm = candBpm;
+          } else if (usableBeat && exM) {
+            phaseDeltaMs = measuredPhaseMs;
           }
         } else if (!usableBeat && currentBpm > 0 && targetTotalSamples > 0) {
           // Fallback DB-only missing beatgrid repair from BPM + duration

@@ -2077,17 +2077,17 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
 
                       {/* BPM Now -> Fix */}
                       <div className="text-right pr-2 font-mono-num text-[11.5px]">
-                        {Math.abs(r.proposedBpm - r.currentBpm) >= 0.25 && r.canApplyFix ? (
+                        {Math.abs(r.proposedBpm - r.currentBpm) >= 0.04 && r.canApplyFix ? (
                           <span>
                             <span className="text-[#dc2626] dark:text-red-400 line-through mr-1">
-                              {r.currentBpm > 0 ? r.currentBpm.toFixed(1) : '?'}
+                              {r.currentBpm > 0 ? r.currentBpm.toFixed(2) : '?'}
                             </span>
                             <span className="text-[#059669] dark:text-emerald-400 font-semibold">
-                              {r.proposedBpm.toFixed(1)}
+                              {r.proposedBpm.toFixed(2)}
                             </span>
                           </span>
                         ) : r.currentBpm > 0 ? (
-                          <span>{r.currentBpm.toFixed(1)}</span>
+                          <span>{r.currentBpm.toFixed(2)}</span>
                         ) : (
                           <span className="text-[#94a3b8] dark:text-slate-500">—</span>
                         )}
@@ -2095,12 +2095,14 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
 
                       {/* Phase delta */}
                       <div className="text-right pr-2 font-mono-num text-[11.5px]">
-                        {Math.abs(r.phaseDeltaMs) >= 18 ? (
+                        {Math.abs(r.phaseDeltaMs) >= 12 ? (
                           <span className="text-[#dc2626] dark:text-red-400 font-semibold">
                             {r.phaseDeltaMs >= 0 ? `+${r.phaseDeltaMs}` : r.phaseDeltaMs}ms
                           </span>
                         ) : (
-                          <span className="text-[#64748b] dark:text-slate-400">0ms</span>
+                          <span className="text-[#64748b] dark:text-slate-400">
+                            {r.phaseDeltaMs === 0 ? '0ms' : `${r.phaseDeltaMs > 0 ? '+' : ''}${r.phaseDeltaMs}ms`}
+                          </span>
                         )}
                       </div>
 

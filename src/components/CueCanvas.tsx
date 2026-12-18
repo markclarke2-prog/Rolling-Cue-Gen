@@ -389,7 +389,7 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
     return out;
   }, [bands, total, zoomLevel, clampedStartRatio, waveformTheme]);
 
-  // Exact beatgrid bar & 4-bar phrase marker lines mapped into visible zoomed range
+  // Exact beatgrid beat, downbeat bar & 4-bar phrase marker lines mapped into visible zoomed range
   const beatBarLines = useMemo(() => {
     if (!beat || !beat.grid || beat.grid.length < 2 || viewDurSec <= 0) return [];
     const sr = beat.sample_rate > 0 ? beat.sample_rate : 44100;
@@ -397,8 +397,27 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
     if (bt.length < 4) return [];
     const totalBars = Math.floor(bt.length / 4);
     const visibleBarsApprox = (totalBars * viewDurSec) / Math.max(1, total);
+    const showIndividualBeats = visibleBarsApprox <= 24;
+    const lines: { pct: number; isPhrase: boolean; isDownbeat: boolean; key: string }[] = [];
+
+    if (showIndividualBeats) {
+      for (let beatIdx = 0; beatIdx < bt.length; beatIdx++) {
+        const sec = bt[beatIdx][0] / sr;
+        if (sec < viewStartSec || sec > viewEndSec) continue;
+        const beatNum = bt[beatIdx][1];
+        const isDownbeat = ((beatNum % 4) + 4) % 4 === 0;
+        const isPhrase = ((beatNum % 16) + 16) % 16 === 0;
+        lines.push({
+          pct: ((sec - viewStartSec) / viewDurSec) * 100,
+          isPhrase,
+          isDownbeat,
+          key: `bt-${beatIdx}`,
+        });
+      }
+      return lines;
+    }
+
     const barStep = visibleBarsApprox > 160 ? 2 : 1;
-    const lines: { pct: number; isPhrase: boolean; bar: number }[] = [];
     for (let barIdx = 0; barIdx < totalBars; barIdx += barStep) {
       const beatIdx = barIdx * 4;
       if (beatIdx >= bt.length) break;
@@ -407,7 +426,8 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
       lines.push({
         pct: ((sec - viewStartSec) / viewDurSec) * 100,
         isPhrase: barIdx % 4 === 0,
-        bar: barIdx + 1,
+        isDownbeat: true,
+        key: `bar-${barIdx}`,
       });
     }
     return lines;
@@ -820,14 +840,16 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
                 })
               )}
 
-              {/* Engine DJ Beatgrid Downbeat / Phrase Ticks */}
+              {/* Engine DJ Beatgrid Downbeat / Beat / Phrase Ticks */}
               {beatBarLines.map((bl) => (
                 <div
-                  key={`b-${bl.bar}`}
-                  className={`absolute top-0 bottom-0 w-px pointer-events-none ${
+                  key={bl.key}
+                  className={`absolute top-0 bottom-0 pointer-events-none ${
                     bl.isPhrase
-                      ? 'bg-[#334155]/30 dark:bg-[#94a3b8]/35'
-                      : 'bg-[#64748b]/14 dark:bg-[#64748b]/20'
+                      ? 'w-[1.5px] bg-[#ef4444]/75 dark:bg-[#f87171]/80'
+                      : bl.isDownbeat
+                      ? 'w-px bg-[#ef4444]/45 dark:bg-[#f87171]/50'
+                      : 'w-px bg-[#64748b]/30 dark:bg-[#cbd5e1]/30'
                   }`}
                   style={{ left: `${bl.pct}%` }}
                 />

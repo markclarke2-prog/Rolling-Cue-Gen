@@ -6,7 +6,7 @@
 
 export const APP_NAME = 'Rollin Cue Generator';
 export const APP_VERSION =
-  typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '3.3.2';
+  typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '3.3.3';
 export const APP_BUILD_TIME =
   typeof __APP_BUILD_TIME__ !== 'undefined' ? __APP_BUILD_TIME__ : '';
 export const SETTINGS_KEY = 'AutoCueEngineDJ_settings_v1';

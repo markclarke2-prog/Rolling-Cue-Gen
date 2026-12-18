@@ -2973,26 +2973,33 @@ export default function App() {
         const cacheKey = `track_${t.id}_${t.path}`;
         let bands = energy.bandsForTrack(cacheKey);
         const src = await resolveAudioForTrack(t);
-        if (!bands && src) {
-          if (src.buffer) {
-            await energy.curveFromAudioBuffer(cacheKey, src.buffer);
-            bands = energy.bandsForTrack(cacheKey);
-          } else if (src.blob) {
-            await energy.readBandsFromBlob(cacheKey, src.blob);
-            bands = energy.bandsForTrack(cacheKey);
+        let audioBuf = src?.buffer;
+        if (!audioBuf && src?.blob) {
+          try {
+            audioBuf = await energy.decodeAudioBlob(src.blob);
+          } catch {
+            // fallback to envelope bands
           }
         }
+        if (!bands && audioBuf) {
+          await energy.curveFromAudioBuffer(cacheKey, audioBuf);
+          bands = energy.bandsForTrack(cacheKey);
+        } else if (!bands && src?.blob) {
+          await energy.readBandsFromBlob(cacheKey, src.blob);
+          bands = energy.bandsForTrack(cacheKey);
+        }
         let res: ReturnType<typeof analyzeFluidBeatgridFromEnvelope> | null = null;
-        if (bands?.tempoEnv && bands.tempoFps) {
+        if (audioBuf) {
+          res = analyzeFluidBeatgridFromAudio(audioBuf, beat, t.bpmAnalyzed || 0, true);
+        } else if (bands?.tempoEnv && bands.tempoFps) {
           res = analyzeFluidBeatgridFromEnvelope(
             bands.tempoFps,
             bands.tempoEnv,
             beat,
-            t.bpmAnalyzed || 128,
-            bands.tempoLowEnv
+            t.bpmAnalyzed || 0,
+            bands.tempoLowEnv,
+            true
           );
-        } else if (src?.buffer) {
-          res = analyzeFluidBeatgridFromAudio(src.buffer, beat, t.bpmAnalyzed || 128);
         }
         if (!res) continue;
         analyzedCount++;
