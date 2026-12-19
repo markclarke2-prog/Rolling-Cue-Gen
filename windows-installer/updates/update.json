@@ -1,8 +1,10 @@
 {
   "version": "3.3.5",
-  "buildTime": "2026-12-19T11:56:03.381Z",
-  "url": "Rollin Cue Generator Setup 3.3.5.exe",
-  "sha256": "10d3be798a59201a3d1660f9d793cc28a7d4689c3e091c5ada247cd9ec08bf03",
-  "size": 975978,
-  "notes": "Rollin Cue Generator v3.3.4 — Engine DJ Database Write Fix for Mix Blueprint (atomic playlist + track linked-list inserts, automatic duplicate title disambiguation, databaseUuid fallback, Windows Defender rename retry, and 1-click saving of ordered playlists + Mix-In/Mix-Out cues & Smart Outro Loops), plus inline Mix Blueprint Track Editing (metadata editing, drag-and-drop reordering, undo history, and compatibility-ranked Add/Insert/Replace Track Picker) and Beatmatched Mix Blueprint Preview."
+  "buildTime": "12/19/2026 12:03:43",
+  "url": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/download/v3.3.5/Rollin.Cue.Generator.Setup.3.3.5.exe",
+  "sha256": "ff4647ccb5c3e950667ff8d8ff1eaa3154389b650b652f19d929765813ef8a78",
+  "size": 88853029,
+  "releasePage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v3.3.5",
+  "notes": "Rollin Cue Generator v3.3.5 — Web Original BPM Search during BPM checks & Beatgrid Audit (grounded online lookup from DJ & music databases to verify and restore halved/doubled or wrong Engine DJ BPMs with cited source links, works even without local audio attached), plus full Track & Playlist Bulk Select in Dexicon and Beatgrid & Waveform Audit."
 }
+
