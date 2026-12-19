@@ -113,7 +113,9 @@ import {
   previewThirdPartyImport,
 } from '../core/traktorVdjImport';
 import { infoTip } from './InfoTooltip';
+import { MarqueeSelectionBox } from './MarqueeSelectionBox';
 import { WorkspaceProgressBar } from './WorkspaceProgressBar';
+import { useDragSweepList, useVirtualizedMarqueeSelect } from '../core/useMouseBulkSelect';
 
 type SortColumn =
   | 'order'
@@ -938,6 +940,20 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
     lastClickedRef.current = tid;
   };
 
+  const trackMarquee = useVirtualizedMarqueeSelect({
+    containerRef: tableScrollRef,
+    orderedIds: displayedTrackIds,
+    rowHeight: 34,
+    selectedIds,
+    onChange: setSelectedIds,
+  });
+
+  const playlistSweep = useDragSweepList({
+    orderedIds: visiblePlaylistIds,
+    selectedIds: plTicks,
+    onChange: onSetPlTicks,
+  });
+
   const confirmAndSaveToDb = async (
     reasonSummary?: string,
     backupName?: string | null,
@@ -1640,6 +1656,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
         <React.Fragment key={p.id}>
           <div
             draggable
+            onMouseEnter={() => playlistSweep.enterSweep(p.id)}
             onDragStart={(e) =>
               startRcgDrag(e, { kind: 'playlist', playlistId: p.id, source: 'dexicon' }, p.title)
             }
@@ -1673,6 +1690,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               void handleDropOnPlaylist(e, p.id, mode);
             }}
             onClick={(e) => {
+              if (playlistSweep.consumeJustSwept()) return;
               if (e.shiftKey) {
                 handlePlaylistTickToggle(p.id, true);
               } else if (e.ctrlKey || e.metaKey) {
@@ -1764,13 +1782,18 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 type="checkbox"
                 checked={isTicked}
                 onChange={() => {}}
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  playlistSweep.startSweep(p.id, isTicked, e);
+                }}
                 onClick={(e) => {
                   e.stopPropagation();
+                  if (playlistSweep.consumeJustSwept()) return;
                   handlePlaylistTickToggle(p.id, e.shiftKey);
                 }}
                 {...infoTip(
                   'Bulk Select Playlist',
-                  'Click to include/exclude this playlist for batch cueing, combined viewing, coloring, or removal. Shift+Click to select a range.'
+                  'Click or drag mouse down checkboxes to include/exclude playlists for batch cueing, combined viewing, coloring, or removal.'
                 )}
                 className="accent-[#0891b2] cursor-pointer w-3.5 h-3.5 shrink-0"
               />
@@ -2842,7 +2865,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
             </button>
           </div>
           <span className="text-[10.5px] text-[#64748b] dark:text-slate-400 hidden xl:inline">
-            Shift+Click range · Ctrl+Click toggle · Ctrl+A all · Esc clear
+            Drag mouse to box-select · Shift+Click range · Ctrl+Click toggle · Ctrl+A all · Esc clear
           </span>
         </div>
 
@@ -2992,6 +3015,11 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               {/* Rows */}
               <div
                 ref={tableScrollRef}
+                onMouseDown={(e) => {
+                  const rowEl = (e.target as HTMLElement).closest('[data-dex-selected="true"]');
+                  if (rowEl && !e.ctrlKey && !e.metaKey && !e.shiftKey) return;
+                  trackMarquee.startMarquee(e, 'marquee');
+                }}
                 onDragOver={(e) => {
                   if (hasExternalFiles(e) && onImportDroppedFiles) {
                     e.preventDefault();
@@ -3011,7 +3039,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                     onImportDroppedFiles(e.dataTransfer.files);
                   }
                 }}
-                className={`flex-1 overflow-y-auto transition-colors ${
+                className={`flex-1 overflow-y-auto select-none transition-colors ${
                   dndOver?.kind === 'track-box' ? 'bg-[#e0f2fe]/40 dark:bg-cyan-950/35 ring-2 ring-inset ring-[#0891b2]' : ''
                 }`}
               >
@@ -3050,7 +3078,8 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                       return (
                         <div
                           key={t.id}
-                          draggable
+                          data-dex-selected={isSel ? 'true' : undefined}
+                          draggable={isSel}
                           onDragStart={(e) => {
                             const dragIds =
                               selectedIds.has(t.id) && selectedIds.size > 1
@@ -3111,7 +3140,10 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                               'Reordered tracks in playlist in session (click Save changes to m.db to update Engine DJ).'
                             );
                           }}
-                          onClick={(e) => handleRowSelect(t.id, idx, e)}
+                          onClick={(e) => {
+                            if (trackMarquee.consumeJustDragged()) return;
+                            handleRowSelect(t.id, idx, e);
+                          }}
                           onDoubleClick={() => onPlayTrack(t)}
                           style={{
                             position: 'absolute',
@@ -3133,8 +3165,13 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                         >
                           <div
                             className="flex justify-center"
+                            onMouseDown={(e) => {
+                              e.stopPropagation();
+                              trackMarquee.startMarquee(e, 'paint', t.id);
+                            }}
                             onClick={(e) => {
                               e.stopPropagation();
+                              if (trackMarquee.consumeJustDragged()) return;
                               toggleTrackCheckbox(t.id, idx, e.shiftKey);
                             }}
                           >
@@ -5090,6 +5127,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
           );
         }}
       />
+      <MarqueeSelectionBox rect={trackMarquee.marqueeRect} tone="cyan" />
     </div>
   );
 };

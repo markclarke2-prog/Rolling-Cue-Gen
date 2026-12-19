@@ -51,7 +51,9 @@ import { fmtTime, keyName, type AudioSourceMap, type CuePreviewTuple } from '../
 import type { AppSettings } from '../core/settingsStore';
 import { CueCanvas } from './CueCanvas';
 import { infoTip } from './InfoTooltip';
+import { MarqueeSelectionBox } from './MarqueeSelectionBox';
 import { WorkspaceProgressBar } from './WorkspaceProgressBar';
+import { useDragSweepList, useVirtualizedMarqueeSelect } from '../core/useMouseBulkSelect';
 
 interface BeatgridWaveformAuditWorkspaceProps {
   isActive?: boolean;
@@ -1383,6 +1385,53 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
     resetScopeResults();
   };
 
+  const fixableRowIdSet = useMemo(
+    () => new Set(filteredResults.filter((r) => r.canApplyFix).map((r) => r.trackId)),
+    [filteredResults]
+  );
+
+  const authorizedFixIdSet = useMemo(
+    () => new Set(results.filter((r) => r.canApplyFix && r.authorize).map((r) => r.trackId)),
+    [results]
+  );
+
+  const trackMarquee = useVirtualizedMarqueeSelect({
+    containerRef: auditListRef,
+    orderedIds: visibleRowIds,
+    rowHeight: 48,
+    selectedIds: checkedIds,
+    onChange: setCheckedIds,
+    disabled: scanning || applying,
+  });
+
+  const fixMarquee = useVirtualizedMarqueeSelect({
+    containerRef: auditListRef,
+    orderedIds: visibleRowIds,
+    rowHeight: 48,
+    selectedIds: authorizedFixIdSet,
+    onChange: (nextAuthIds) => {
+      setResults((prev) =>
+        prev.map((r) =>
+          r.canApplyFix ? { ...r, authorize: nextAuthIds.has(r.trackId) } : r
+        )
+      );
+    },
+    disabled: scanning || applying || results.length === 0,
+    canSelectId: (id) => fixableRowIdSet.has(id),
+  });
+
+  const playlistSweep = useDragSweepList({
+    orderedIds: visibleOrderedPlaylistIds,
+    selectedIds: selectAllLibrary ? new Set<number>() : selectedPlaylistIds,
+    expandIds: getDescendantPlaylistIds,
+    disabled: scanning || applying,
+    onChange: (next) => {
+      setSelectAllLibrary(false);
+      setSelectedPlaylistIds(next);
+      resetScopeResults();
+    },
+  });
+
   const renderTree = (parentId: number | null, depth: number): React.ReactNode => {
     const list = (playlistsByParent.get(parentId) || []).filter(matchesPlaylistFilter);
     return list.map((pl) => {
@@ -1402,7 +1451,14 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
       return (
         <React.Fragment key={pl.id}>
           <div
+            onMouseDown={(e) => {
+              if (e.button === 0 && !(e.target as HTMLElement).closest('button[data-expand]')) {
+                playlistSweep.startSweep(pl.id, isFullyChecked, e);
+              }
+            }}
+            onMouseEnter={() => playlistSweep.enterSweep(pl.id)}
             onClick={(e) => {
+              if (playlistSweep.consumeJustSwept()) return;
               if (e.shiftKey) {
                 togglePlaylistBulk(pl.id, true);
               } else if (e.ctrlKey || e.metaKey) {
@@ -1424,6 +1480,7 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
               {hasKids ? (
                 <button
                   type="button"
+                  data-expand="true"
                   onClick={(e) => {
                     e.stopPropagation();
                     setExpandedFolders((prev) => {
@@ -1443,8 +1500,13 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
               <button
                 type="button"
                 disabled={scanning || applying}
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  playlistSweep.startSweep(pl.id, isFullyChecked, e);
+                }}
                 onClick={(e) => {
                   e.stopPropagation();
+                  if (playlistSweep.consumeJustSwept()) return;
                   togglePlaylistBulk(pl.id, e.shiftKey);
                 }}
                 {...infoTip(
@@ -2183,7 +2245,7 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                 Bulk Selected: {checkedInPlaylistIds.length} track{checkedInPlaylistIds.length === 1 ? '' : 's'}
               </span>
               <span className="text-[10.5px] text-[#475569] dark:text-slate-400 hidden sm:inline">
-                Shift+Click range · Ctrl+Click toggle · Ctrl+A all · Esc clear
+                Drag mouse to box-select · Shift+Click range · Ctrl+Click toggle · Ctrl+A all · Esc clear
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
@@ -2337,7 +2399,11 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
             </div>
           )}
 
-          <div ref={auditListRef} className="flex-1 overflow-y-auto">
+          <div
+            ref={auditListRef}
+            onMouseDown={(e) => trackMarquee.startMarquee(e, 'marquee')}
+            className="flex-1 overflow-y-auto select-none"
+          >
             {!lib ? (
               <div className="h-full flex flex-col items-center justify-center p-6 text-center text-[#5c687d] dark:text-slate-400 gap-2">
                 <Wrench size={24} className="text-[#0891b2] dark:text-cyan-400" />
@@ -2388,6 +2454,7 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                       <div
                         key={t.id}
                         onClick={(e) => {
+                          if (trackMarquee.consumeJustDragged()) return;
                           if (e.shiftKey) {
                             e.preventDefault();
                             toggleCheckedTrack(t.id, true);
@@ -2418,8 +2485,13 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                       >
                         <div
                           className="flex justify-center"
+                          onMouseDown={(e) => {
+                            e.stopPropagation();
+                            trackMarquee.startMarquee(e, 'paint', t.id);
+                          }}
                           onClick={(e) => {
                             e.stopPropagation();
+                            if (trackMarquee.consumeJustDragged()) return;
                             toggleCheckedTrack(t.id, e.shiftKey);
                           }}
                         >
@@ -2568,6 +2640,7 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                     <div
                       key={r.trackId}
                       onClick={(e) => {
+                        if (trackMarquee.consumeJustDragged() || fixMarquee.consumeJustDragged()) return;
                         if (e.shiftKey) {
                           e.preventDefault();
                           toggleCheckedTrack(r.trackId, true);
@@ -2602,8 +2675,13 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                       {/* Pick track checkbox (for files, re-checks, unlocking, batch toggling) */}
                       <div
                         className="flex justify-center"
+                        onMouseDown={(e) => {
+                          e.stopPropagation();
+                          trackMarquee.startMarquee(e, 'paint', r.trackId);
+                        }}
                         onClick={(e) => {
                           e.stopPropagation();
+                          if (trackMarquee.consumeJustDragged()) return;
                           toggleCheckedTrack(r.trackId, e.shiftKey);
                         }}
                       >
@@ -2613,7 +2691,7 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                           onChange={() => {}}
                           {...infoTip(
                             'Pick Track',
-                            'Select this track to attach audio files, re-check, unlock beatgrid, or toggle fix authorization (Shift+Click selects a range).'
+                            'Select this track to attach audio files, re-check, unlock beatgrid, or toggle fix authorization (drag mouse or Shift+Click to bulk select).'
                           )}
                           className="accent-[#0891b2] cursor-pointer"
                         />
@@ -2622,8 +2700,14 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                       {/* Fix Auth checkbox */}
                       <div
                         className="flex justify-center"
+                        onMouseDown={(e) => {
+                          if (!r.canApplyFix) return;
+                          e.stopPropagation();
+                          fixMarquee.startMarquee(e, 'paint', r.trackId);
+                        }}
                         onClick={(e) => {
                           e.stopPropagation();
+                          if (fixMarquee.consumeJustDragged()) return;
                           toggleAuthorizeRow(r.trackId, e.shiftKey);
                         }}
                       >
@@ -3288,6 +3372,8 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
           )
         )}
       </div>
+      <MarqueeSelectionBox rect={trackMarquee.marqueeRect} tone="cyan" />
+      <MarqueeSelectionBox rect={fixMarquee.marqueeRect} tone="emerald" />
     </div>
   );
 };

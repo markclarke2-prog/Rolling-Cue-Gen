@@ -80,6 +80,8 @@ import {
   getTransportShortcutFromKeyEvent,
   isEditableKeyboardTarget,
 } from './core/keyboard';
+import { useDragSweepList, useVirtualizedMarqueeSelect } from './core/useMouseBulkSelect';
+import { MarqueeSelectionBox } from './components/MarqueeSelectionBox';
 import { SUPPORTED_EXTS, addFilesToLibrary } from './core/libraryImport';
 import {
   DirHandleWithPerm,
@@ -1615,6 +1617,15 @@ export default function App() {
     overscan: 15,
   });
 
+  const visibleCueTrackIds = useMemo(() => visibleTracks.map((t) => t.id), [visibleTracks]);
+  const cueTrackMarquee = useVirtualizedMarqueeSelect({
+    containerRef: cueTableScrollRef,
+    orderedIds: visibleCueTrackIds,
+    rowHeight: 30,
+    selectedIds: selectedTracks,
+    onChange: setSelectedTracks,
+  });
+
   const selectedTrackCuePreview = useMemo(() => {
     const empty = {
       cues: [] as ReturnType<typeof trackCuePreview>['cues'],
@@ -1991,6 +2002,25 @@ export default function App() {
     return map;
   }, [playlists]);
 
+  const visibleCuePlaylistIds = useMemo(() => {
+    const out: number[] = [];
+    const walk = (parentId: number | null) => {
+      const children = playlistsByParent.get(parentId) || [];
+      for (const p of children) {
+        out.push(p.id);
+        if (expandedPl.has(p.id)) walk(p.id);
+      }
+    };
+    walk(null);
+    return out;
+  }, [playlistsByParent, expandedPl]);
+
+  const cuePlaylistSweep = useDragSweepList({
+    orderedIds: visibleCuePlaylistIds,
+    selectedIds: plTicks,
+    onChange: setPlTicks,
+  });
+
   const selectPlaylistNode = (iid: string) => {
     if (!lib) return;
     setSelectedPlNode(iid);
@@ -2102,6 +2132,7 @@ export default function App() {
         <React.Fragment key={p.id}>
           <div
             draggable
+            onMouseEnter={() => cuePlaylistSweep.enterSweep(p.id)}
             onDragStart={(e) =>
               startRcgDrag(e, { kind: 'playlist', playlistId: p.id, source: 'cue_gen' }, p.title)
             }
@@ -2137,6 +2168,7 @@ export default function App() {
               void handleCueGenDropOnPlaylist(e, p.id, mode);
             }}
             onClick={(e) => {
+              if (cuePlaylistSweep.consumeJustSwept()) return;
               if (e.ctrlKey || e.metaKey) {
                 togglePlTick(p.id);
               } else {
@@ -2232,11 +2264,16 @@ export default function App() {
               </button>
               <button
                 type="button"
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  cuePlaylistSweep.startSweep(p.id, isTicked, e);
+                }}
                 onClick={(e) => {
                   e.stopPropagation();
+                  if (cuePlaylistSweep.consumeJustSwept()) return;
                   togglePlTick(p.id);
                 }}
-                {...infoTip('Tick Playlist', 'Include or exclude this playlist for batch hot-cue generation or cleanup.')}
+                {...infoTip('Tick Playlist', 'Click or drag mouse down checkboxes to include/exclude playlists for batch hot-cue generation or cleanup.')}
                 className={`w-6 text-center font-mono-num text-[11px] shrink-0 cursor-pointer ${
                   isTicked
                     ? 'text-[#0891b2] dark:text-cyan-400 font-bold'
@@ -6104,6 +6141,11 @@ export default function App() {
             {/* Virtualized Rows */}
             <div
               ref={cueTableScrollRef}
+              onMouseDown={(e) => {
+                const rowEl = (e.target as HTMLElement).closest('[data-cue-selected="true"]');
+                if (rowEl && !e.ctrlKey && !e.metaKey && !e.shiftKey) return;
+                cueTrackMarquee.startMarquee(e, 'marquee');
+              }}
               onDragOver={(e) => {
                 if (hasExternalFiles(e)) {
                   e.preventDefault();
@@ -6125,7 +6167,7 @@ export default function App() {
                   void handleImportFiles(e.dataTransfer.files);
                 }
               }}
-              className={`flex-1 overflow-y-auto transition-colors ${
+              className={`flex-1 overflow-y-auto select-none transition-colors ${
                 dndCueOver?.kind === 'track-box'
                   ? 'bg-[#e0f2fe]/40 dark:bg-cyan-950/40 ring-2 ring-inset ring-[#0891b2] dark:ring-cyan-400'
                   : ''
@@ -6181,7 +6223,8 @@ export default function App() {
                     return (
                       <div
                         key={t.id}
-                        draggable
+                        data-cue-selected={isSelected ? 'true' : undefined}
+                        draggable={isSelected}
                         onDragStart={(e) => {
                           const dragIds =
                             selectedTracks.has(t.id) && selectedTracks.size > 1
@@ -6245,7 +6288,10 @@ export default function App() {
                           });
                           setStatus('Reordered track position in Engine DJ playlist.');
                         }}
-                        onClick={(e) => handleRowClick(t.id, idx, e)}
+                        onClick={(e) => {
+                          if (cueTrackMarquee.consumeJustDragged()) return;
+                          handleRowClick(t.id, idx, e);
+                        }}
                         onDoubleClick={() => playTrackAt(t)}
                         className={`absolute top-0 left-0 w-full grid grid-cols-[46px_1.4fr_1fr_64px_52px_50px_180px] items-center px-2 text-[13px] border-b border-[#e2e8f0] dark:border-slate-800 cursor-pointer transition-colors ${
                           isTrackDrop ? 'border-t-2 border-t-[#0891b2] dark:border-t-cyan-400' : ''
@@ -7298,6 +7344,7 @@ export default function App() {
 
       <ConfirmModal dialog={dialog} onClose={() => setDialog(null)} />
       <InfoTooltipLayer />
+      <MarqueeSelectionBox rect={cueTrackMarquee.marqueeRect} tone="cyan" />
     </div>
   );
 }

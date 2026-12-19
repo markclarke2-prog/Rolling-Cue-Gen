@@ -177,7 +177,7 @@ export default defineConfig(() => {
             // Only update update.json to point at the .zip if a Windows .exe installer isn't already present here
             const hasExe = fs.existsSync(path.join(targetDir, exeName));
             const manifestPath = path.join(targetDir, 'update.json');
-            const defaultNotes = `Rollin Cue Generator v${appVersion} — Web Original BPM Search during BPM checks & Beatgrid Audit (grounded online lookup from DJ & music databases to verify and restore halved/doubled or wrong Engine DJ BPMs with cited source links, works even without local audio attached), plus full Track & Playlist Bulk Select in Dexicon and Beatgrid & Waveform Audit.`;
+            const defaultNotes = `Rollin Cue Generator v${appVersion} — Mouse click-and-drag marquee & sweep Bulk Select across Track Lists, Dexicon, and Beatgrid & Waveform Audit (with smooth auto-scroll & drag-paint checkboxes), Web Original BPM Search during BPM checks, and fixed Vite dev server WebSocket connection handling.`;
             const releasePageUrl = `https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v${appVersion}`;
 
             if (!hasExe) {
