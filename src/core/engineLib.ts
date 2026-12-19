@@ -2022,21 +2022,81 @@ export class EngineLibrary {
     updates: Map<number, { beatData: Uint8Array; bpm?: number }>
   ): number {
     if (updates.size === 0) return 0;
+    const pdCols = this.tableColumns('PerformanceData');
+    const tCols = this.tableColumns('Track');
+    const nowSec = Math.floor(Date.now() / 1000);
     let done = 0;
     this.db.run('BEGIN');
     try {
       for (const [trackId, payload] of updates.entries()) {
-        this.db.run(`UPDATE PerformanceData SET beatData=? WHERE trackId=?`, [
-          payload.beatData,
-          trackId,
-        ]);
-        if (payload.bpm && payload.bpm > 30 && payload.bpm < 300) {
-          const precise = Math.round(payload.bpm * 1000) / 1000;
-          this.db.run(`UPDATE Track SET bpmAnalyzed=?, bpm=? WHERE id=?`, [
-            precise,
-            Math.round(precise),
+        const existingPd = this.queryOne(
+          `SELECT trackId FROM PerformanceData WHERE trackId=?`,
+          [trackId]
+        );
+        if (!existingPd && pdCols.size > 0) {
+          const insertMap: [string, string | number | Uint8Array | null][] = [
+            ['trackId', trackId],
+          ];
+          if (pdCols.has('trackdata')) {
+            insertMap.push(['trackData', buildTrackData(44100, 0)]);
+          }
+          if (pdCols.has('beatdata')) {
+            insertMap.push(['beatData', payload.beatData]);
+          }
+          if (pdCols.has('quickcues')) {
+            insertMap.push(['quickCues', encodeQuickCues(emptyCues(), -1.0, 0)]);
+          }
+          if (pdCols.has('overviewwaveformdata')) {
+            insertMap.push(['overviewWaveFormData', null]);
+          }
+          if (pdCols.has('loops')) {
+            insertMap.push(['loops', new Uint8Array(0)]);
+          }
+          if (pdCols.has('activeonloadloops')) {
+            insertMap.push(['activeOnLoadLoops', 0]);
+          }
+          this.db.run(
+            `INSERT INTO PerformanceData (${insertMap.map(([k]) => k).join(',')}) VALUES (${insertMap.map(() => '?').join(',')})`,
+            insertMap.map(([, v]) => v)
+          );
+        } else if (pdCols.has('beatdata')) {
+          this.db.run(`UPDATE PerformanceData SET beatData=? WHERE trackId=?`, [
+            payload.beatData,
             trackId,
           ]);
+        }
+
+        const tSets: string[] = [];
+        const tParams: (number | null)[] = [];
+        if (payload.bpm && payload.bpm > 30 && payload.bpm < 300) {
+          const precise = Math.round(payload.bpm * 1000) / 1000;
+          const bpmAnCol = tCols.get('bpmanalyzed');
+          const bpmCol = tCols.get('bpm');
+          if (bpmAnCol) {
+            tSets.push(`${bpmAnCol}=?`);
+            tParams.push(precise);
+          }
+          if (bpmCol) {
+            tSets.push(`${bpmCol}=?`);
+            tParams.push(Math.round(precise));
+          }
+        }
+        const isAnaCol = tCols.get('isanalyzed');
+        if (isAnaCol) {
+          tSets.push(`${isAnaCol}=1`);
+        }
+        const editCol = tCols.get('lastedittime');
+        if (editCol) {
+          tSets.push(`${editCol}=?`);
+          tParams.push(nowSec);
+        }
+        const perfFlagCol = tCols.get('isperfomancedataofpackedtrackchanged');
+        if (perfFlagCol) {
+          tSets.push(`${perfFlagCol}=1`);
+        }
+        if (tSets.length > 0) {
+          tParams.push(trackId);
+          this.db.run(`UPDATE Track SET ${tSets.join(', ')} WHERE id=?`, tParams);
         }
         done += 1;
       }
@@ -2245,11 +2305,6 @@ export class EngineLibrary {
             `UPDATE PerformanceData SET ${pdSets.join(', ')} WHERE trackId=?`,
             pdParams
           );
-        } else if (!existingPd) {
-          if (payload.beatData) beatGridsFixed += 1;
-          if (payload.overviewWaveFormData && hasOverviewCol) waveformsFixed += 1;
-          if (payload.trackData) lengthsSynced += 1;
-          if (payload.quickCues) cuesRealigned += 1;
         }
 
         const tSets: string[] = [];

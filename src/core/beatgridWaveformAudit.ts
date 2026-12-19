@@ -14,6 +14,7 @@ import {
   fluidBeatToSample,
   fluidSampleToBeat,
   inspectBeatgrid,
+  rescaleBeatDataOctave,
 } from './djayPro';
 import {
   BeatData,
@@ -41,6 +42,8 @@ import { keyName, type AudioSourceMap, type CuePreviewTuple } from './planRunner
 export type AuditIssueKind =
   | 'missing_beatgrid'
   | 'bpm_mismatch'
+  | 'half_bpm_error'
+  | 'double_bpm_error'
   | 'phase_offset'
   | 'fluid_tempo_drift'
   | 'length_sr_mismatch'
@@ -117,6 +120,8 @@ export interface AuditOptions {
   checkLoudness?: boolean;
   defaultSnapCues: boolean;
   respectBeatgridLock?: boolean;
+  /** Focused BPM Restore scan: detects & restores halved (x2), doubled (/2), or wrong BPMs back to original tempo */
+  bpmRestoreOnly?: boolean;
 }
 
 function trackDbLengthSec(track: TrackRow): number {
@@ -174,18 +179,27 @@ function buildRealignedQuickCuesBlob(
     const active = cues.filter((c) => c.pos !== undefined && c.pos >= 0);
     if (!active.length) return null;
 
+    const oldBpm = oldBeat && oldBeat.grid.length >= 2 ? inspectBeatgrid(oldBeat).exactAvgBpm : 0;
+    const newBpm = inspectBeatgrid(newBeat).exactAvgBpm;
+    const bpmRatio = oldBpm > 20 && newBpm > 20 ? newBpm / oldBpm : 1;
+    // Only map by beat index when BPM is essentially unchanged (pure phase shift);
+    // when BPM changes (e.g. 64->128 octave restore or harmonic repair), keep cues at their
+    // real audio timestamp and snap to the nearest beat of the corrected grid!
+    const useBeatIndexMap =
+      Boolean(oldBeat && oldBeat.grid.length >= 2) && Math.abs(bpmRatio - 1) <= 0.04;
+
     const oldOriginSec =
       oldBeat && oldBeat.grid.length >= 2
         ? fluidBeatToSample(oldBeat, 0) / oldSr
         : 0;
     const newOriginSec = fluidBeatToSample(newBeat, 0) / newSr;
-    const phaseShiftSec = newOriginSec - oldOriginSec;
+    const phaseShiftSec = useBeatIndexMap ? newOriginSec - oldOriginSec : 0;
 
     let anyChanged = false;
     const updated = cues.map((c) => {
       if (c.pos === undefined || c.pos === null || c.pos < 0) return c;
       let targetPos = c.pos;
-      if (oldBeat && oldBeat.grid.length >= 2) {
+      if (useBeatIndexMap && oldBeat) {
         const beatPos = fluidSampleToBeat(oldBeat, c.pos);
         targetPos = Math.max(0, Math.round(fluidBeatToSample(newBeat, beatPos)));
       } else {
@@ -199,11 +213,15 @@ function buildRealignedQuickCuesBlob(
     if (!anyChanged) return null;
     let nextMain = main;
     if (main >= 0) {
-      if (oldBeat && oldBeat.grid.length >= 2) {
+      if (useBeatIndexMap && oldBeat) {
         const mBeat = fluidSampleToBeat(oldBeat, main);
         nextMain = autocue.snapPosFluid(newBeat, fluidBeatToSample(newBeat, mBeat), 'beat');
       } else {
-        nextMain = Math.max(0, Math.round((main / oldSr + phaseShiftSec) * newSr));
+        nextMain = autocue.snapPosFluid(
+          newBeat,
+          Math.max(0, Math.round((main / oldSr + phaseShiftSec) * newSr)),
+          'beat'
+        );
       }
     }
     return encodeQuickCues(updated, nextMain, overridden);
@@ -448,7 +466,23 @@ export async function auditPlaylistTracks(
           const afterMadMs = prM ? Math.round(prM.madSec * 1000) : 0;
 
           if (!usableBeat || beatRes.changed) {
-            if (usableBeat && (reasons?.bpmError || reasons?.driftError)) {
+            if (usableBeat && reasons?.octaveHalfError) {
+              issues.push({
+                kind: 'half_bpm_error',
+                severity: 'error',
+                label: `Half-BPM (×2): ${currentBpm.toFixed(2)} → ${candBpm.toFixed(2)}`,
+                detail: `Stored DB BPM (${currentBpm.toFixed(2)}) is half of the true audio tempo (${candBpm.toFixed(2)} BPM) — real drum hits detected on every midpoint beat; jitter ${beforeMadMs}ms → ${afterMadMs}ms`,
+                fixable: true,
+              });
+            } else if (usableBeat && reasons?.octaveDoubleError) {
+              issues.push({
+                kind: 'double_bpm_error',
+                severity: 'error',
+                label: `Double-BPM (÷2): ${currentBpm.toFixed(2)} → ${candBpm.toFixed(2)}`,
+                detail: `Stored DB BPM (${currentBpm.toFixed(2)}) is double the true audio tempo (${candBpm.toFixed(2)} BPM) — odd beats have no drum energy; jitter ${beforeMadMs}ms → ${afterMadMs}ms`,
+                fixable: true,
+              });
+            } else if (usableBeat && (reasons?.bpmError || reasons?.driftError)) {
               const driftNote =
                 Math.abs(driftMs) >= 18
                   ? ` (${driftMs >= 0 ? '+' : ''}${driftMs}ms end-to-end drift)`
@@ -461,53 +495,83 @@ export async function auditPlaylistTracks(
                 fixable: true,
               });
             }
-            if (usableBeat && reasons?.halfBeatOff) {
-              issues.push({
-                kind: 'phase_offset',
-                severity: 'error',
-                label: 'Off-Beat Grid (+0.5 beat)',
-                detail: `Existing DB beatgrid is locked to off-beats instead of real kicks (jitter ${beforeMadMs}ms → ${afterMadMs}ms)`,
-                fixable: true,
-              });
-            } else if (usableBeat && reasons?.phaseError) {
-              const signed = displayPhaseMs;
-              issues.push({
-                kind: 'phase_offset',
-                severity: 'error',
-                label: `Beatgrid Off by ${signed >= 0 ? '+' : ''}${signed} ms`,
-                detail: `Kick transient at ${candOriginMs}ms vs DB Beat 1 at ${currentOriginMs}ms (jitter ${beforeMadMs}ms → ${afterMadMs}ms)`,
-                fixable: true,
-              });
-            } else if (usableBeat && reasons?.downbeatBarError) {
-              issues.push({
-                kind: 'phase_offset',
-                severity: 'warn',
-                label: 'Downbeat Bar 1 Shift',
-                detail: `Shifted Bar 1 Beat 1 from ${currentOriginMs}ms to musical phrase downbeat at ${candOriginMs}ms`,
-                fixable: true,
-              });
-            }
-            if (reasons?.fluidDrift) {
-              issues.push({
-                kind: 'fluid_tempo_drift',
-                severity: 'warn',
-                label: 'Tempo Drift Detected',
-                detail: `Live tempo ${candInfo.minBpm.toFixed(1)}–${candInfo.maxBpm.toFixed(1)} BPM across ${candInfo.segments.length} segments (jitter ${beforeMadMs}ms → ${afterMadMs}ms)`,
-                fixable: true,
-              });
+            if (!opts.bpmRestoreOnly) {
+              if (usableBeat && reasons?.halfBeatOff) {
+                issues.push({
+                  kind: 'phase_offset',
+                  severity: 'error',
+                  label: 'Off-Beat Grid (+0.5 beat)',
+                  detail: `Existing DB beatgrid is locked to off-beats instead of real kicks (jitter ${beforeMadMs}ms → ${afterMadMs}ms)`,
+                  fixable: true,
+                });
+              } else if (usableBeat && reasons?.phaseError) {
+                const signed = displayPhaseMs;
+                issues.push({
+                  kind: 'phase_offset',
+                  severity: 'error',
+                  label: `Beatgrid Off by ${signed >= 0 ? '+' : ''}${signed} ms`,
+                  detail: `Kick transient at ${candOriginMs}ms vs DB Beat 1 at ${currentOriginMs}ms (jitter ${beforeMadMs}ms → ${afterMadMs}ms)`,
+                  fixable: true,
+                });
+              } else if (usableBeat && reasons?.downbeatBarError) {
+                issues.push({
+                  kind: 'phase_offset',
+                  severity: 'warn',
+                  label: 'Downbeat Bar 1 Shift',
+                  detail: `Shifted Bar 1 Beat 1 from ${currentOriginMs}ms to musical phrase downbeat at ${candOriginMs}ms`,
+                  fixable: true,
+                });
+              }
+              if (reasons?.fluidDrift) {
+                issues.push({
+                  kind: 'fluid_tempo_drift',
+                  severity: 'warn',
+                  label: 'Tempo Drift Detected',
+                  detail: `Live tempo ${candInfo.minBpm.toFixed(1)}–${candInfo.maxBpm.toFixed(1)} BPM across ${candInfo.segments.length} segments (jitter ${beforeMadMs}ms → ${afterMadMs}ms)`,
+                  fixable: true,
+                });
+              }
             }
 
-            proposedBeat = beatRes.beatData;
-            proposedBeatBlob = encodeBeatData(beatRes.beatData);
-            proposedBpm = candBpm;
-            proposedOriginMs = candOriginMs;
-            phaseDeltaMs = reasons?.halfBeatOff
-              ? Math.round(spbMs / 2)
-              : displayPhaseMs;
-            proposedTrackBpm = candBpm;
+            const shouldApplyInMode =
+              !opts.bpmRestoreOnly ||
+              !usableBeat ||
+              Boolean(
+                reasons?.octaveHalfError ||
+                  reasons?.octaveDoubleError ||
+                  reasons?.bpmError ||
+                  reasons?.driftError
+              );
+
+            if (shouldApplyInMode) {
+              proposedBeat = beatRes.beatData;
+              proposedBeatBlob = encodeBeatData(beatRes.beatData);
+              proposedBpm = candBpm;
+              proposedOriginMs = candOriginMs;
+              phaseDeltaMs = reasons?.halfBeatOff
+                ? Math.round(spbMs / 2)
+                : displayPhaseMs;
+              proposedTrackBpm = candBpm;
+            }
           } else if (usableBeat && exM) {
             phaseDeltaMs = measuredPhaseMs;
           }
+        } else if (!checkedWithAudio && opts.bpmRestoreOnly && usableBeat && decodedBeat && currentBpm >= 42 && currentBpm < 88) {
+          // DB-only half-BPM candidate (<88 BPM without audio attached): prepare sample-locked x2 restore
+          // for user review (left unchecked in Authorize until confirmed or audio is attached)
+          const doubledBeat = rescaleBeatDataOctave(decodedBeat, 2);
+          const doubledBpm = Math.round(currentBpm * 2 * 1000) / 1000;
+          issues.push({
+            kind: 'half_bpm_error',
+            severity: 'warn',
+            label: `Suspected Half-BPM (×2): ${currentBpm.toFixed(2)} → ${doubledBpm.toFixed(2)}`,
+            detail: `Stored BPM (${currentBpm.toFixed(2)}) is below 88 BPM (DB-only check without audio). Attach audio to verify kicks automatically, or tick Fix to restore ×2 (${doubledBpm.toFixed(2)} BPM) keeping Beat 1 sample-locked.`,
+            fixable: true,
+          });
+          proposedBeat = doubledBeat;
+          proposedBeatBlob = encodeBeatData(doubledBeat);
+          proposedBpm = doubledBpm;
+          proposedTrackBpm = doubledBpm;
         } else if (!usableBeat && currentBpm > 0 && targetTotalSamples > 0) {
           // Fallback DB-only missing beatgrid repair from BPM + duration
           const fallbackBlob = buildBeatData(targetSr, targetTotalSamples, currentBpm, 0);
@@ -819,7 +883,13 @@ export async function auditPlaylistTracks(
       detectedKey,
       proposedKey,
       loudness,
-      authorize: canApplyFix,
+      authorize:
+        canApplyFix &&
+        !(
+          !checkedWithAudio &&
+          opts.bpmRestoreOnly &&
+          issues.every((i) => i.kind === 'half_bpm_error' && i.severity === 'warn')
+        ),
       authorizeSnapCues: opts.defaultSnapCues && Boolean(proposedQuickCuesBlob),
     });
 
@@ -982,4 +1052,187 @@ export async function applyAuthorizedAuditFixesAsync(
     backup,
   };
 }
+
+/**
+ * Builds or updates an AuditTrackResult with an exact sample-locked ×2 or ÷2 BPM octave
+ * restoration (keeping Beat 1 at the identical audio sample while doubling/halving BPM).
+ */
+export function buildOctaveBpmOverrideResult(
+  lib: EngineLibrary,
+  track: TrackRow,
+  factor: 2 | 0.5,
+  existing?: AuditTrackResult | null,
+  playlistOrder = 1,
+  options?: {
+    respectBeatgridLock?: boolean;
+    hasAudio?: boolean;
+    defaultSnapCues?: boolean;
+  }
+): AuditTrackResult | null {
+  if (track.isBeatGridLocked && options?.respectBeatgridLock !== false) {
+    return null;
+  }
+
+  const pd = lib.performanceData(track.id);
+  const decodedBeat =
+    existing?.beforeBeat ||
+    (pd?.beatData && pd.beatData.length > 0 ? decodeBeatData(pd.beatData) : null);
+  const decodedTrackData = pd?.trackData ? decodeTrackData(pd.trackData) : null;
+
+  const sr =
+    (decodedBeat?.sample_rate && decodedBeat.sample_rate > 0
+      ? decodedBeat.sample_rate
+      : decodedTrackData?.sample_rate) ||
+    track.sample_rate ||
+    44100;
+
+  const baseBeat = existing?.proposedBeat || decodedBeat;
+  const usableBeat = Boolean(baseBeat && baseBeat.grid && baseBeat.grid.length >= 2);
+  const baseInfo = inspectBeatgrid(baseBeat);
+  const currentBeatInfo = existing?.beforeInfo || inspectBeatgrid(decodedBeat);
+  const currentBpm =
+    existing?.currentBpm ||
+    (currentBeatInfo.exactAvgBpm > 0
+      ? currentBeatInfo.exactAvgBpm
+      : track.bpmAnalyzed > 0
+      ? track.bpmAnalyzed
+      : 0);
+
+  const activeBpm = baseInfo.exactAvgBpm > 0 ? baseInfo.exactAvgBpm : currentBpm;
+  if (activeBpm <= 20) return null;
+
+  const nextBpm = Math.round(activeBpm * factor * 1000) / 1000;
+  if (nextBpm < 40 || nextBpm > 250) return null;
+
+  const dbTrackLenSec = trackDbLengthSec(track);
+  const bdLenSec = baseBeat && baseBeat.length > 0 ? baseBeat.length / sr : 0;
+  const tdLenSec =
+    decodedTrackData && decodedTrackData.length > 0
+      ? decodedTrackData.length / (decodedTrackData.sample_rate || sr)
+      : 0;
+  const durationSec = existing?.proposedDurationSec || bdLenSec || tdLenSec || dbTrackLenSec || 0;
+  const totalSamples =
+    baseBeat && baseBeat.length > 0 ? baseBeat.length : Math.round(durationSec * sr);
+
+  const nextBeat: BeatData =
+    usableBeat && baseBeat
+      ? rescaleBeatDataOctave(baseBeat, factor)
+      : decodeBeatData(buildBeatData(sr, totalSamples, nextBpm, 0));
+  const nextInfo = inspectBeatgrid(nextBeat);
+  const nextBpmExact = nextInfo.exactAvgBpm || nextBpm;
+  const nextBeatBlob = encodeBeatData(nextBeat);
+
+  const currentOriginMs =
+    existing?.currentOriginMs ??
+    (decodedBeat && decodedBeat.grid && decodedBeat.grid.length >= 2
+      ? Math.round((fluidBeatToSample(decodedBeat, 0) / sr) * 1000)
+      : 0);
+  const nextOriginMs = Math.round((fluidBeatToSample(nextBeat, 0) / sr) * 1000);
+
+  const isRevertToCurrent = currentBpm > 0 && Math.abs(nextBpmExact - currentBpm) < 0.05;
+  const filteredIssues = (existing?.issues || []).filter(
+    (iss) =>
+      iss.kind !== 'half_bpm_error' &&
+      iss.kind !== 'double_bpm_error' &&
+      iss.kind !== 'bpm_mismatch'
+  );
+
+  if (!isRevertToCurrent) {
+    filteredIssues.unshift({
+      kind: factor === 2 ? 'half_bpm_error' : 'double_bpm_error',
+      severity: 'error',
+      label:
+        factor === 2
+          ? `Restore BPM (×2): ${currentBpm.toFixed(2)} → ${nextBpmExact.toFixed(2)}`
+          : `Adjust BPM (÷2): ${currentBpm.toFixed(2)} → ${nextBpmExact.toFixed(2)}`,
+      detail: `Sample-locked octave restore (${factor === 2 ? '×2' : '÷2'}) from ${currentBpm.toFixed(2)} to ${nextBpmExact.toFixed(2)} BPM while keeping Beat 1 at ${nextOriginMs}ms.`,
+      fixable: true,
+    });
+  }
+
+  const decodedOverview =
+    !existing && pd?.overviewWaveFormData
+      ? decodeOverviewWaveformData(pd.overviewWaveFormData)
+      : null;
+  const dbOverviewBands =
+    existing?.beforeBands ||
+    (decodedOverview ? energy.bandsFromOverviewWaveform(decodedOverview, sr, durationSec) : null);
+
+  const cueInfo = existing
+    ? { cues: existing.cues, bars: existing.beforeCueBars, totalActive: existing.cueCount }
+    : cuesToPreviewTuples(pd?.quickCues || null, sr, decodedBeat);
+
+  const effectiveProposedBeat = isRevertToCurrent ? decodedBeat : nextBeat;
+  const proposedQuickCuesBlob =
+    !isRevertToCurrent && cueInfo.totalActive > 0
+      ? buildRealignedQuickCuesBlob(
+          pd?.quickCues || null,
+          decodedBeat,
+          effectiveProposedBeat,
+          sr,
+          sr
+        )
+      : null;
+  const proposedCueInfo =
+    proposedQuickCuesBlob && effectiveProposedBeat
+      ? cuesToPreviewTuples(proposedQuickCuesBlob, sr, effectiveProposedBeat)
+      : effectiveProposedBeat && cueInfo.totalActive > 0
+      ? cuesToPreviewTuples(pd?.quickCues || null, sr, effectiveProposedBeat)
+      : null;
+
+  const canApply =
+    !isRevertToCurrent ||
+    Boolean(
+      existing?.proposedOverviewBlob ||
+        existing?.proposedTrackDataBlob ||
+        existing?.proposedLengthSec ||
+        (existing && existing.proposedKey !== null)
+    );
+
+  return {
+    trackId: track.id,
+    playlistOrder: existing?.playlistOrder ?? playlistOrder,
+    title: existing?.title || track.title || track.filename || `Track #${track.id}`,
+    artist: existing?.artist || track.artist || '',
+    hasAudio: existing?.hasAudio ?? Boolean(options?.hasAudio),
+    checkedWithAudio: existing?.checkedWithAudio ?? false,
+    isBeatGridLocked: Boolean(track.isBeatGridLocked),
+    status: filteredIssues.length > 0 ? 'needs_fix' : 'ok',
+    issues: filteredIssues,
+    canApplyFix: canApply,
+    currentBpm,
+    proposedBpm: isRevertToCurrent ? currentBpm : nextBpmExact,
+    currentOriginMs,
+    proposedOriginMs: nextOriginMs,
+    phaseDeltaMs: existing?.phaseDeltaMs ?? 0,
+    currentDurationSec: existing?.currentDurationSec || durationSec,
+    proposedDurationSec: durationSec,
+    beforeBeat: decodedBeat,
+    proposedBeat: effectiveProposedBeat,
+    beforeBands: dbOverviewBands,
+    proposedBands: existing?.proposedBands || dbOverviewBands,
+    beforeInfo: currentBeatInfo,
+    proposedInfo: isRevertToCurrent ? currentBeatInfo : nextInfo,
+    cues: cueInfo.cues,
+    proposedCues: proposedCueInfo ? proposedCueInfo.cues : cueInfo.cues,
+    beforeCueBars: cueInfo.bars,
+    proposedCueBars: proposedCueInfo ? proposedCueInfo.bars : cueInfo.bars,
+    cueCount: cueInfo.totalActive,
+    proposedBeatBlob: isRevertToCurrent ? null : nextBeatBlob,
+    proposedOverviewBlob: existing?.proposedOverviewBlob ?? null,
+    proposedTrackDataBlob: existing?.proposedTrackDataBlob ?? null,
+    proposedQuickCuesBlob,
+    proposedLengthSec: existing?.proposedLengthSec ?? null,
+    proposedTrackBpm: isRevertToCurrent ? null : nextBpmExact,
+    currentKey: existing?.currentKey ?? (track.key ?? null),
+    detectedKey: existing?.detectedKey ?? null,
+    proposedKey: existing?.proposedKey ?? null,
+    loudness: existing?.loudness ?? null,
+    authorize: canApply,
+    authorizeSnapCues:
+      Boolean(proposedQuickCuesBlob) &&
+      (existing?.authorizeSnapCues ?? Boolean(options?.defaultSnapCues)),
+  };
+}
+
 

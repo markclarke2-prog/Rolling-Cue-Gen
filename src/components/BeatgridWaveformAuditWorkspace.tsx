@@ -14,6 +14,7 @@ import {
   Lock,
   MinusSquare,
   Play,
+  RotateCcw,
   Search,
   ShieldCheck,
   Sparkles,
@@ -28,6 +29,7 @@ import {
   AuditTrackResult,
   applyAuthorizedAuditFixesAsync,
   auditPlaylistTracks,
+  buildOctaveBpmOverrideResult,
 } from '../core/beatgridWaveformAudit';
 import * as autocue from '../core/autocue';
 import { fluidBeatToSample, inspectBeatgrid } from '../core/djayPro';
@@ -48,6 +50,7 @@ import { infoTip } from './InfoTooltip';
 import { WorkspaceProgressBar } from './WorkspaceProgressBar';
 
 interface BeatgridWaveformAuditWorkspaceProps {
+  isActive?: boolean;
   lib: EngineLibrary | null;
   rows: TrackRow[];
   playlists: PlaylistRow[];
@@ -91,6 +94,7 @@ function trackApproxDurationSec(t: TrackRow): number {
 export const BeatgridWaveformAuditWorkspace: React.FC<
   BeatgridWaveformAuditWorkspaceProps
 > = ({
+  isActive = true,
   lib,
   rows,
   playlists,
@@ -129,6 +133,8 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
   const [checkedIds, setCheckedIds] = useState<Set<number>>(() => new Set());
   const lastCheckAnchorRef = useRef<number | null>(null);
   const headerCheckboxRef = useRef<HTMLInputElement | null>(null);
+  const lastAuthAnchorRef = useRef<number | null>(null);
+  const fixHeaderCheckboxRef = useRef<HTMLInputElement | null>(null);
 
   // Audio file / folder attachment refs
   const fileAttachInputRef = useRef<HTMLInputElement | null>(null);
@@ -364,6 +370,51 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
     }
   }, [someVisibleChecked]);
 
+  // Fix-column master bulk checkbox state across currently visible fixable rows
+  const visibleFixableRows = useMemo(
+    () => filteredResults.filter((r) => r.canApplyFix),
+    [filteredResults]
+  );
+  const visibleAuthorizedCount = useMemo(
+    () => visibleFixableRows.filter((r) => r.authorize).length,
+    [visibleFixableRows]
+  );
+  const allVisibleFixAuthorized =
+    visibleFixableRows.length > 0 && visibleAuthorizedCount === visibleFixableRows.length;
+  const someVisibleFixAuthorized =
+    visibleAuthorizedCount > 0 && visibleAuthorizedCount < visibleFixableRows.length;
+
+  useEffect(() => {
+    if (fixHeaderCheckboxRef.current) {
+      fixHeaderCheckboxRef.current.indeterminate = someVisibleFixAuthorized;
+    }
+  }, [someVisibleFixAuthorized]);
+
+  // Keyboard bulk-select shortcuts (Ctrl/Cmd+A selects all visible tracks; Escape clears selection)
+  useEffect(() => {
+    if (!isActive) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isInput =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      if (isInput) return;
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && visibleRowIds.length > 0) {
+        e.preventDefault();
+        setCheckedIds(new Set(visibleRowIds));
+        onStatus(`Bulk selected all ${visibleRowIds.length} visible track(s).`);
+      } else if (e.key === 'Escape' && checkedIds.size > 0) {
+        setCheckedIds(new Set());
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isActive, visibleRowIds, checkedIds.size, onStatus]);
+
   const checkedLockedIds = useMemo(() => {
     return checkedInPlaylistIds.filter((id) => {
       const tr = rowsById.get(id);
@@ -523,6 +574,199 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
     );
   };
 
+  const tickHalfBpmVisible = () => {
+    const lowIds =
+      results.length > 0
+        ? filteredResults
+            .filter((r) => r.currentBpm >= 40 && r.currentBpm < 88)
+            .map((r) => r.trackId)
+        : filteredPreScanTracks
+            .filter((t) => (t.bpmAnalyzed || 0) >= 40 && (t.bpmAnalyzed || 0) < 88)
+            .map((t) => t.id);
+    setCheckedIds(new Set(lowIds));
+    onStatus(
+      lowIds.length > 0
+        ? `Bulk selected ${lowIds.length} track(s) under 88 BPM (potential halved BPMs).`
+        : 'No visible tracks under 88 BPM found.'
+    );
+  };
+
+  const selectIssueRowsVisible = () => {
+    const issueIds = filteredResults
+      .filter((r) => r.status === 'needs_fix' || r.canApplyFix)
+      .map((r) => r.trackId);
+    setCheckedIds(new Set(issueIds));
+    onStatus(
+      issueIds.length > 0
+        ? `Bulk selected ${issueIds.length} track(s) with detected issues.`
+        : 'No visible issue tracks found.'
+    );
+  };
+
+  const invertVisibleSelection = () => {
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of visibleRowIds) {
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const handleStartBpmRestoreScan = async (explicitIds?: number[]) => {
+    if (!lib) {
+      onAlert('BPM Analyzer & Restore', 'Load your Engine DJ database first.', 'warning');
+      return;
+    }
+    const scanList =
+      explicitIds && explicitIds.length > 0
+        ? targetTracks.filter((t) => explicitIds.includes(t.id))
+        : checkedInPlaylistIds.length > 0
+        ? targetTracks.filter((t) => checkedIds.has(t.id))
+        : targetTracks;
+
+    if (!scanList.length) {
+      onAlert('No Tracks Selected', 'Select a playlist or tick tracks to analyze BPM.', 'info');
+      return;
+    }
+
+    const isSubsetReScan =
+      Boolean(explicitIds && explicitIds.length > 0) ||
+      (results.length > 0 && checkedInPlaylistIds.length > 0);
+
+    setScanning(true);
+    cancelScanRef.current = false;
+    setScanProgress({
+      done: 0,
+      total: scanList.length,
+      detail: 'Analyzing audio tempo & detecting half/double BPMs...',
+    });
+    onStatus(
+      `Analyzing BPM across ${scanList.length} track(s) in ${selectedPlaylistName} to restore original tempos...`
+    );
+
+    try {
+      const auditOut = await auditPlaylistTracks(
+        lib,
+        scanList,
+        {
+          checkBeatgrid: true,
+          checkWaveform: false,
+          checkKey: false,
+          checkLoudness: false,
+          defaultSnapCues: opts.defaultSnapCues,
+          respectBeatgridLock: cfg ? cfg.respect_beatgrid_lock !== false : true,
+          bpmRestoreOnly: true,
+        },
+        audioSources,
+        (done, total, detail) => setScanProgress({ done, total, detail }),
+        () => cancelScanRef.current
+      );
+
+      if (isSubsetReScan && results.length > 0) {
+        const byId = new Map(auditOut.map((r) => [r.trackId, r]));
+        setResults((prev) => {
+          const updated = prev.map((r) => byId.get(r.trackId) || r);
+          const existingIds = new Set(prev.map((r) => r.trackId));
+          for (const nr of auditOut) {
+            if (!existingIds.has(nr.trackId)) updated.push(nr);
+          }
+          return updated;
+        });
+      } else {
+        setResults(auditOut);
+        const anyIssues = auditOut.filter((r) => r.status === 'needs_fix');
+        if (anyIssues.length > 0) {
+          setFilterMode('issues');
+          setActiveTrackId(anyIssues[0].trackId);
+          setCompareMode('proposed');
+        } else {
+          setFilterMode('all');
+          setActiveTrackId(auditOut[0]?.trackId ?? null);
+        }
+      }
+
+      const halfCount = auditOut.filter((r) =>
+        r.issues.some((i) => i.kind === 'half_bpm_error')
+      ).length;
+      const bpmIssues = auditOut.filter((r) => r.canApplyFix).length;
+      onStatus(
+        cancelScanRef.current
+          ? `BPM analysis stopped after ${auditOut.length} track(s).`
+          : bpmIssues > 0
+          ? `BPM Restore ready: ${bpmIssues} track(s) need BPM correction (${halfCount} half-BPM detected). Review & click Authorize & Fix.`
+          : `BPM check complete: all ${auditOut.length} track(s) match their original audio BPM.`
+      );
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handleOctaveBpmAdjust = (trackIds: number[], factor: 2 | 0.5) => {
+    if (!lib || scanning || applying || trackIds.length === 0) return;
+    const respectLock = cfg ? cfg.respect_beatgrid_lock !== false : true;
+    const idSet = new Set(trackIds);
+    const existingById = new Map(results.map((r) => [r.trackId, r]));
+    const updatedMap = new Map<number, AuditTrackResult>();
+    let changedCount = 0;
+    let lockedSkipped = 0;
+
+    targetTracks.forEach((t, idx) => {
+      if (!idSet.has(t.id)) return;
+      if (t.isBeatGridLocked && respectLock) {
+        lockedSkipped++;
+        return;
+      }
+      const next = buildOctaveBpmOverrideResult(
+        lib,
+        t,
+        factor,
+        existingById.get(t.id) || null,
+        idx + 1,
+        {
+          respectBeatgridLock: respectLock,
+          hasAudio: trackReadyMap.get(t.id) ?? false,
+          defaultSnapCues: opts.defaultSnapCues,
+        }
+      );
+      if (next) {
+        updatedMap.set(t.id, next);
+        changedCount++;
+      }
+    });
+
+    if (changedCount === 0) {
+      onStatus(
+        lockedSkipped > 0
+          ? `Skipped ${lockedSkipped} beatgrid-locked track(s). Unlock them first to change BPM.`
+          : 'No tracks could be rescaled (BPM would fall outside 40–250 BPM).'
+      );
+      return;
+    }
+
+    setResults((prev) => {
+      if (prev.length === 0) {
+        return Array.from(updatedMap.values());
+      }
+      const out = prev.map((r) => updatedMap.get(r.trackId) || r);
+      const prevIds = new Set(prev.map((r) => r.trackId));
+      for (const nr of updatedMap.values()) {
+        if (!prevIds.has(nr.trackId)) out.push(nr);
+      }
+      return out;
+    });
+    const firstChanged = Array.from(updatedMap.keys())[0];
+    if (firstChanged !== undefined) setActiveTrackId(firstChanged);
+    setCompareMode('proposed');
+    setFilterMode('issues');
+    onStatus(
+      `Prepared ${factor === 2 ? '×2' : '÷2'} sample-locked BPM restore for ${changedCount} track(s)${
+        lockedSkipped > 0 ? ` (${lockedSkipped} locked skipped)` : ''
+      }. Preview & click Authorize & Fix to save to m.db.`
+    );
+  };
+
   const handleStartScan = async (explicitIds?: number[]) => {
     if (!lib) {
       onAlert('Beatgrid & Waveform Audit', 'Load your Engine DJ database first.', 'warning');
@@ -672,12 +916,43 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
     }
   };
 
-  const toggleAuthorizeRow = (trackId: number) => {
+  const toggleAuthorizeRow = (trackId: number, shiftKey = false) => {
+    const idx = filteredResults.findIndex((r) => r.trackId === trackId);
+    if (shiftKey && lastAuthAnchorRef.current !== null && idx >= 0) {
+      const anchorIdx = filteredResults.findIndex((r) => r.trackId === lastAuthAnchorRef.current);
+      if (anchorIdx >= 0) {
+        const lo = Math.min(anchorIdx, idx);
+        const hi = Math.max(anchorIdx, idx);
+        const clickedRow = filteredResults[idx];
+        const targetState = clickedRow ? !clickedRow.authorize : true;
+        const rangeIds = new Set(
+          filteredResults.slice(lo, hi + 1).map((r) => r.trackId)
+        );
+        setResults((prev) =>
+          prev.map((r) =>
+            rangeIds.has(r.trackId) && r.canApplyFix ? { ...r, authorize: targetState } : r
+          )
+        );
+        lastAuthAnchorRef.current = trackId;
+        return;
+      }
+    }
     setResults((prev) =>
       prev.map((r) =>
         r.trackId === trackId && r.canApplyFix
           ? { ...r, authorize: !r.authorize }
           : r
+      )
+    );
+    lastAuthAnchorRef.current = trackId;
+  };
+
+  const toggleAllVisibleFixAuthorized = () => {
+    const visibleFixIds = new Set(visibleFixableRows.map((r) => r.trackId));
+    const nextState = !allVisibleFixAuthorized;
+    setResults((prev) =>
+      prev.map((r) =>
+        visibleFixIds.has(r.trackId) && r.canApplyFix ? { ...r, authorize: nextState } : r
       )
     );
   };
@@ -800,6 +1075,8 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
             proposedOverviewBlob: null,
             proposedTrackDataBlob: null,
             proposedQuickCuesBlob: null,
+            proposedTrackBpm: null,
+            proposedLengthSec: null,
           };
         })
       );
@@ -1337,6 +1614,21 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                   ? `Check Selected Playlist (${targetTracks.length})`
                   : 'Select Playlist(s) to Check'}
               </button>
+              <button
+                type="button"
+                disabled={!lib || applying || scanButtonCount === 0}
+                onClick={() => void handleStartBpmRestoreScan()}
+                {...infoTip(
+                  'Analyze & Restore Original BPM',
+                  'Analyzes real audio beat transients (and flags <88 BPM DB-only tracks) to detect halved (×2), doubled (÷2), or wrong BPMs and restore them back to their true original BPM.'
+                )}
+                className="w-full py-1.5 rounded bg-[#f0f9ff] dark:bg-cyan-950/60 hover:bg-[#e0f2fe] dark:hover:bg-cyan-900/70 disabled:opacity-45 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-200 text-[12px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <RotateCcw size={13} />
+                {checkedInPlaylistIds.length > 0
+                  ? `Analyze & Restore BPM (${checkedInPlaylistIds.length})`
+                  : `Analyze & Restore BPM (${targetTracks.length})`}
+              </button>
               {results.length > 0 && checkedInPlaylistIds.length > 0 && (
                 <button
                   type="button"
@@ -1520,12 +1812,44 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                 disabled={visibleRowIds.length === 0 || scanning || applying}
                 onClick={toggleAllVisibleChecked}
                 {...infoTip(
-                  allVisibleChecked ? 'Untick Visible Tracks' : 'Tick All Visible Tracks',
-                  'Selects or deselects every visible track checkbox so you can attach files, scan, or unlock in batch.'
+                  allVisibleChecked ? 'Clear Visible Bulk Selection' : 'Bulk Select All Visible Tracks',
+                  'Selects or deselects every visible track (Ctrl+A). Tip: Shift+Click any row to select a range, or Ctrl+Click rows to multi-select.'
                 )}
-                className="px-2 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[11px] text-[#141b26] dark:text-slate-100 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                className={`px-2 py-1 rounded border text-[11px] font-medium disabled:opacity-40 cursor-pointer whitespace-nowrap ${
+                  allVisibleChecked
+                    ? 'bg-[#e0f2fe] dark:bg-cyan-950/60 border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-200'
+                    : 'bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100'
+                }`}
               >
-                {allVisibleChecked ? 'Untick View' : `Tick View (${visibleRowIds.length})`}
+                {allVisibleChecked ? 'Deselect All' : `Select All (${visibleRowIds.length})`}
+              </button>
+
+              {results.length > 0 && stats.issuesRows > 0 && (
+                <button
+                  type="button"
+                  disabled={scanning || applying}
+                  onClick={selectIssueRowsVisible}
+                  {...infoTip(
+                    'Bulk Select Issue Tracks',
+                    'Selects every visible track with a detected BPM, beatgrid, or waveform issue for batch BPM restore, ×2/÷2, or fix authorization.'
+                  )}
+                  className="px-2 py-1 rounded bg-[#fef2f2] dark:bg-red-950/40 hover:bg-[#fee2e2] dark:hover:bg-red-900/50 border border-[#fca5a5] dark:border-red-800 text-[11px] font-medium text-[#991b1b] dark:text-red-300 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                >
+                  Select Issues
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={visibleRowIds.length === 0 || scanning || applying}
+                onClick={tickHalfBpmVisible}
+                {...infoTip(
+                  'Bulk Select Tracks Under 88 BPM',
+                  'Quickly selects every visible track stored below 88 BPM so you can analyze or ×2 restore any halved BPMs back to their original tempo.'
+                )}
+                className="px-2 py-1 rounded bg-[#fef2f2] dark:bg-red-950/40 hover:bg-[#fee2e2] dark:hover:bg-red-900/50 border border-[#fca5a5] dark:border-red-800 text-[11px] font-medium text-[#991b1b] dark:text-red-300 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+              >
+                Select &lt;88 BPM
               </button>
 
               <button
@@ -1533,12 +1857,25 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                 disabled={visibleRowIds.length === 0 || scanning || applying}
                 onClick={tickMissingAudioVisible}
                 {...infoTip(
-                  'Tick DB-Only Tracks',
-                  'Ticks all visible tracks that still need audio files attached so you can link their audio files in one step.'
+                  'Bulk Select DB-Only Tracks',
+                  'Selects all visible tracks that still need audio files attached so you can link their audio files in one step.'
                 )}
                 className="px-2 py-1 rounded bg-[#fffbeb] dark:bg-amber-950/40 hover:bg-[#fef3c7] dark:hover:bg-amber-900/50 border border-[#fde68a] dark:border-amber-800 text-[11px] text-[#92400e] dark:text-amber-300 disabled:opacity-40 cursor-pointer whitespace-nowrap"
               >
-                Tick Missing Audio
+                Missing Audio
+              </button>
+
+              <button
+                type="button"
+                disabled={visibleRowIds.length === 0 || scanning || applying}
+                onClick={invertVisibleSelection}
+                {...infoTip(
+                  'Invert Bulk Selection',
+                  'Flips the selection across all currently visible tracks.'
+                )}
+                className="px-2 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[11px] text-[#4b586e] dark:text-slate-300 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+              >
+                Invert
               </button>
 
               <button
@@ -1546,12 +1883,12 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                 disabled={checkedIds.size === 0 || scanning || applying}
                 onClick={() => setCheckedIds(new Set())}
                 {...infoTip(
-                  'Clear Track Picks',
-                  'Unticks all track selection checkboxes in the Pick column.'
+                  'Clear Bulk Selection',
+                  'Clears all selected track checkboxes (Esc).'
                 )}
                 className="px-2 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[11px] text-[#4b586e] dark:text-slate-300 disabled:opacity-40 cursor-pointer whitespace-nowrap"
               >
-                Untick ({checkedInPlaylistIds.length})
+                Clear ({checkedInPlaylistIds.length})
               </button>
             </div>
 
@@ -1635,10 +1972,91 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                 >
                   Clear Fixes
                 </button>
+                <button
+                  type="button"
+                  disabled={scanning || applying}
+                  onClick={() => {
+                    setResults([]);
+                    setFilterMode('all');
+                  }}
+                  {...infoTip(
+                    'Back to Full Playlist View',
+                    'Clears the current scan/review list and shows every track in the selected playlist(s) again.'
+                  )}
+                  className="px-2 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[11px] text-[#4b586e] dark:text-slate-300 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                >
+                  Show Playlist
+                </button>
               </div>
             )}
           </div>
         </div>
+
+        {checkedInPlaylistIds.length > 0 && !applying && (
+          <div className="bg-[#f0f9ff] dark:bg-cyan-950/40 border border-[#7dd3fc] dark:border-cyan-800 rounded-md px-3 py-1.5 shrink-0 flex flex-wrap items-center justify-between gap-2 text-[11.5px] shadow-2xs">
+            <div className="flex items-center gap-2">
+              <span className="font-semibold text-[#0c4a6e] dark:text-cyan-200 font-mono-num">
+                Bulk Selected: {checkedInPlaylistIds.length} track{checkedInPlaylistIds.length === 1 ? '' : 's'}
+              </span>
+              <span className="text-[10.5px] text-[#475569] dark:text-slate-400 hidden sm:inline">
+                Shift+Click range · Ctrl+Click toggle · Ctrl+A all · Esc clear
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={scanning || applying}
+                onClick={() => void handleStartBpmRestoreScan(checkedInPlaylistIds)}
+                className="px-2.5 py-1 rounded bg-[#0891b2] hover:bg-[#0e7490] text-white font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-40 whitespace-nowrap"
+              >
+                <RotateCcw size={11} />
+                Analyze &amp; Restore BPM ({checkedInPlaylistIds.length})
+              </button>
+              <button
+                type="button"
+                disabled={scanning || applying}
+                onClick={() => handleOctaveBpmAdjust(checkedInPlaylistIds, 2)}
+                className="px-2 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-cyan-900/60 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-200 font-semibold cursor-pointer disabled:opacity-40 whitespace-nowrap"
+              >
+                ×2 BPM
+              </button>
+              <button
+                type="button"
+                disabled={scanning || applying}
+                onClick={() => handleOctaveBpmAdjust(checkedInPlaylistIds, 0.5)}
+                className="px-2 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#334155] dark:text-slate-200 font-semibold cursor-pointer disabled:opacity-40 whitespace-nowrap"
+              >
+                ÷2 BPM
+              </button>
+              <button
+                type="button"
+                disabled={scanning || applying}
+                onClick={() => void handleStartScan(checkedInPlaylistIds)}
+                className="px-2 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-100 font-medium cursor-pointer disabled:opacity-40 whitespace-nowrap"
+              >
+                Full Audit ({checkedInPlaylistIds.length})
+              </button>
+              {results.length > 0 && (
+                <button
+                  type="button"
+                  disabled={scanning || applying}
+                  onClick={() => setAuthorizedForScope(true)}
+                  className="px-2 py-1 rounded bg-[#ecfdf5] dark:bg-emerald-950/60 hover:bg-[#d1fae5] dark:hover:bg-emerald-900/60 border border-[#6ee7b7] dark:border-emerald-700 text-[#065f46] dark:text-emerald-300 font-semibold cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                >
+                  Authorize Selected
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={scanning || applying}
+                onClick={() => setCheckedIds(new Set())}
+                className="px-2 py-1 rounded bg-transparent hover:bg-[#e0f2fe] dark:hover:bg-slate-800 text-[#475569] dark:text-slate-300 cursor-pointer whitespace-nowrap"
+              >
+                Clear
+              </button>
+            </div>
+          </div>
+        )}
 
         {applying && (
           <WorkspaceProgressBar
@@ -1696,13 +2114,21 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                 />
               </div>
               <div
-                className="text-center"
+                className="flex items-center justify-center gap-1"
                 {...infoTip(
-                  'Fix Authorization Column',
-                  'Tracks ticked in this column will have their repaired beatgrid and overview waveform written into Engine DJ m.db when you click Authorize & Fix.'
+                  'Bulk Authorize All Visible Fixable Tracks',
+                  'Ticks or unticks fix authorization across every visible fixable track. Tip: Shift+Click any Fix checkbox to toggle a range.'
                 )}
               >
-                Fix
+                <input
+                  ref={fixHeaderCheckboxRef}
+                  type="checkbox"
+                  checked={allVisibleFixAuthorized}
+                  disabled={visibleFixableRows.length === 0 || scanning || applying}
+                  onChange={toggleAllVisibleFixAuthorized}
+                  className="accent-[#059669] cursor-pointer"
+                />
+                <span>Fix</span>
               </div>
               <div className="text-center">#</div>
               <div>Track / Artist</div>
@@ -1764,7 +2190,16 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                     return (
                       <div
                         key={t.id}
-                        onClick={() => {
+                        onClick={(e) => {
+                          if (e.shiftKey) {
+                            e.preventDefault();
+                            toggleCheckedTrack(t.id, true);
+                          } else if (e.ctrlKey || e.metaKey) {
+                            e.preventDefault();
+                            toggleCheckedTrack(t.id, false);
+                          } else {
+                            lastCheckAnchorRef.current = t.id;
+                          }
                           setPreScanTrackId(t.id);
                           setInspectorHidden(false);
                         }}
@@ -1935,7 +2370,16 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                   return (
                     <div
                       key={r.trackId}
-                      onClick={() => {
+                      onClick={(e) => {
+                        if (e.shiftKey) {
+                          e.preventDefault();
+                          toggleCheckedTrack(r.trackId, true);
+                        } else if (e.ctrlKey || e.metaKey) {
+                          e.preventDefault();
+                          toggleCheckedTrack(r.trackId, false);
+                        } else {
+                          lastCheckAnchorRef.current = r.trackId;
+                        }
                         setActiveTrackId(r.trackId);
                         setInspectorHidden(false);
                         if (r.canApplyFix) setCompareMode('proposed');
@@ -1983,7 +2427,7 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                         className="flex justify-center"
                         onClick={(e) => {
                           e.stopPropagation();
-                          toggleAuthorizeRow(r.trackId);
+                          toggleAuthorizeRow(r.trackId, e.shiftKey);
                         }}
                       >
                         {r.canApplyFix ? (
@@ -2233,6 +2677,44 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">
+                <div className="inline-flex rounded border border-[#cbd5e1] dark:border-slate-600 overflow-hidden text-[11px] shrink-0">
+                  <button
+                    type="button"
+                    disabled={scanning || applying}
+                    onClick={() => void handleStartBpmRestoreScan([inspectedResult.trackId])}
+                    {...infoTip(
+                      'Re-Analyze Original BPM',
+                      'Runs full-rate audio tempo & octave verification on this track to restore its exact original BPM.'
+                    )}
+                    className="px-2 py-0.5 bg-[#f0f9ff] dark:bg-cyan-950/60 hover:bg-[#e0f2fe] dark:hover:bg-cyan-900/70 text-[#0c4a6e] dark:text-cyan-200 font-medium cursor-pointer whitespace-nowrap disabled:opacity-40"
+                  >
+                    Analyze BPM
+                  </button>
+                  <button
+                    type="button"
+                    disabled={scanning || applying}
+                    onClick={() => handleOctaveBpmAdjust([inspectedResult.trackId], 2)}
+                    {...infoTip(
+                      'Double BPM (×2)',
+                      'Doubles this track’s BPM and beatgrid while keeping Beat 1 locked to the exact same audio sample.'
+                    )}
+                    className="px-2 py-0.5 border-l border-[#cbd5e1] dark:border-slate-600 bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 text-[#0c4a6e] dark:text-cyan-300 font-semibold cursor-pointer whitespace-nowrap disabled:opacity-40"
+                  >
+                    ×2
+                  </button>
+                  <button
+                    type="button"
+                    disabled={scanning || applying}
+                    onClick={() => handleOctaveBpmAdjust([inspectedResult.trackId], 0.5)}
+                    {...infoTip(
+                      'Halve BPM (÷2)',
+                      'Halves this track’s BPM and beatgrid while keeping Beat 1 locked to the exact same audio sample.'
+                    )}
+                    className="px-2 py-0.5 border-l border-[#cbd5e1] dark:border-slate-600 bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 text-[#334155] dark:text-slate-300 font-semibold cursor-pointer whitespace-nowrap disabled:opacity-40"
+                  >
+                    ÷2
+                  </button>
+                </div>
                 {inspectedResult.canApplyFix && (
                   <div className="flex rounded border border-[#cbd5e1] dark:border-slate-600 overflow-hidden text-[11px] shrink-0">
                     <button
@@ -2411,9 +2893,44 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                   </span>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
-                  <span className="text-[11px] text-[#64748b] dark:text-slate-400">
-                    Tick checkboxes above to pick tracks
-                  </span>
+                  <div className="inline-flex rounded border border-[#cbd5e1] dark:border-slate-600 overflow-hidden text-[11px] shrink-0">
+                    <button
+                      type="button"
+                      disabled={scanning || applying}
+                      onClick={() => void handleStartBpmRestoreScan([preScanInspector.track.id])}
+                      {...infoTip(
+                        'Analyze Original BPM',
+                        'Analyzes this track’s audio transients to restore its true original BPM.'
+                      )}
+                      className="px-2 py-0.5 bg-[#f0f9ff] dark:bg-cyan-950/60 hover:bg-[#e0f2fe] dark:hover:bg-cyan-900/70 text-[#0c4a6e] dark:text-cyan-200 font-medium cursor-pointer whitespace-nowrap disabled:opacity-40"
+                    >
+                      Analyze BPM
+                    </button>
+                    <button
+                      type="button"
+                      disabled={scanning || applying}
+                      onClick={() => handleOctaveBpmAdjust([preScanInspector.track.id], 2)}
+                      {...infoTip(
+                        'Restore ×2 BPM',
+                        'Doubles this track’s BPM and beatgrid while keeping Beat 1 locked to the exact same audio sample.'
+                      )}
+                      className="px-2 py-0.5 border-l border-[#cbd5e1] dark:border-slate-600 bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 text-[#0c4a6e] dark:text-cyan-300 font-semibold cursor-pointer whitespace-nowrap disabled:opacity-40"
+                    >
+                      ×2
+                    </button>
+                    <button
+                      type="button"
+                      disabled={scanning || applying}
+                      onClick={() => handleOctaveBpmAdjust([preScanInspector.track.id], 0.5)}
+                      {...infoTip(
+                        'Halve ÷2 BPM',
+                        'Halves this track’s BPM and beatgrid while keeping Beat 1 locked to the exact same audio sample.'
+                      )}
+                      className="px-2 py-0.5 border-l border-[#cbd5e1] dark:border-slate-600 bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 text-[#334155] dark:text-slate-300 font-semibold cursor-pointer whitespace-nowrap disabled:opacity-40"
+                    >
+                      ÷2
+                    </button>
+                  </div>
                   <button
                     type="button"
                     onClick={() => setInspectorHidden(true)}

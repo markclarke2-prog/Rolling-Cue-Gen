@@ -5621,6 +5621,7 @@ export default function App() {
         <div className={workspaceMode === 'beatgrid_audit' ? 'flex-1 min-h-0 flex flex-col overflow-hidden' : 'hidden'}>
           <AppErrorBoundary name="Beatgrid & Waveform Audit">
             <BeatgridWaveformAuditWorkspace
+              isActive={workspaceMode === 'beatgrid_audit'}
               lib={lib}
               rows={rows}
               playlists={playlists}

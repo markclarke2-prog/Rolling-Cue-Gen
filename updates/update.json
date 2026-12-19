@@ -1,10 +1,9 @@
 {
-  "version": "3.3.3",
-  "buildTime": "12/18/2026 15:54:56",
-  "url": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/download/v3.3.3/Rollin.Cue.Generator.Setup.3.3.3.exe",
-  "sha256": "f94112158ebd223f694700a67ff8abb57a9b35992f4eece8f533381ce3346154",
-  "size": 88890104,
-  "releasePage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v3.3.3",
-  "notes": "Rollin Cue Generator v3.3.3 — Engine DJ Database Write Fix for Mix Blueprint (atomic playlist + track linked-list inserts, automatic duplicate title disambiguation, databaseUuid fallback, Windows Defender rename retry, and 1-click saving of ordered playlists + Mix-In/Mix-Out cues & Smart Outro Loops), plus inline Mix Blueprint Track Editing (metadata editing, drag-and-drop reordering, undo history, and compatibility-ranked Add/Insert/Replace Track Picker) and Beatmatched Mix Blueprint Preview."
+  "version": "3.3.4",
+  "buildTime": "2026-12-18T16:30:00.000Z",
+  "url": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/download/v3.3.4/Rollin.Cue.Generator.Setup.3.3.4.exe",
+  "sha256": "",
+  "size": 0,
+  "releasePage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v3.3.4",
+  "notes": "Rollin Cue Generator v3.3.4 — Fixed half-BPM detection bug with midpoint odd-beat pulse verification and anti-halving protection, added Analyze & Restore BPM plus sample-locked ×2/÷2 controls, added full track & Fix-column bulk selection with Shift/Ctrl/Ctrl+A shortcuts, protected silent/beatless tracks and locked grids, preserved exact hot cue timestamps on octave BPM changes, and hardened Engine DJ database write-back."
 }
-
