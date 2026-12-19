@@ -5478,6 +5478,7 @@ export default function App() {
         <div className={workspaceMode === 'dexicon' ? 'flex-1 min-h-0 flex flex-col overflow-hidden' : 'hidden'}>
           <AppErrorBoundary name="Dexicon Workspace">
             <DexiconWorkspace
+              isActive={workspaceMode === 'dexicon'}
               lib={lib}
               rows={rows}
               playlists={playlists}

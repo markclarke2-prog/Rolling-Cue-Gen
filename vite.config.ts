@@ -79,7 +79,7 @@ export default defineConfig(() => {
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,wasm}'],
           globIgnores: ['**/installer-kit.zip', '**/updates/**', '**/assets/aistudio/**'],
-          navigateFallbackDenylist: [/^\/updates\//, /^\/installer-kit\.zip/, /\.(?:zip|exe|msi|json)$/i],
+          navigateFallbackDenylist: [/^\/api\//, /^\/updates\//, /^\/installer-kit\.zip/, /\.(?:zip|exe|msi|json)$/i],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           runtimeCaching: [
             {
@@ -177,7 +177,7 @@ export default defineConfig(() => {
             // Only update update.json to point at the .zip if a Windows .exe installer isn't already present here
             const hasExe = fs.existsSync(path.join(targetDir, exeName));
             const manifestPath = path.join(targetDir, 'update.json');
-            const defaultNotes = `Rollin Cue Generator v${appVersion} — Engine DJ Database Write Fix for Mix Blueprint (atomic playlist + track linked-list inserts, automatic duplicate title disambiguation, databaseUuid fallback, Windows Defender rename retry, and 1-click saving of ordered playlists + Mix-In/Mix-Out cues & Smart Outro Loops), plus inline Mix Blueprint Track Editing (metadata editing, drag-and-drop reordering, undo history, and compatibility-ranked Add/Insert/Replace Track Picker) and Beatmatched Mix Blueprint Preview.`;
+            const defaultNotes = `Rollin Cue Generator v${appVersion} — Web Original BPM Search during BPM checks & Beatgrid Audit (grounded online lookup from DJ & music databases to verify and restore halved/doubled or wrong Engine DJ BPMs with cited source links, works even without local audio attached), plus full Track & Playlist Bulk Select in Dexicon and Beatgrid & Waveform Audit.`;
             const releasePageUrl = `https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v${appVersion}`;
 
             if (!hasExe) {

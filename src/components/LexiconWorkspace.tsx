@@ -133,6 +133,7 @@ type SortColumn =
 type InspectorTab = 'tags' | 'cleanup' | 'radar' | 'sync';
 
 interface DexiconWorkspaceProps {
+  isActive?: boolean;
   lib: EngineLibrary | null;
   rows: TrackRow[];
   playlists: PlaylistRow[];
@@ -196,6 +197,7 @@ const ALL_EDITABLE_FIELDS: { key: EditableTagField; label: string }[] = [
 ];
 
 export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
+  isActive = true,
   lib,
   rows,
   playlists,
@@ -235,6 +237,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
     currentList !== null ? 'playlist' : 'all'
   );
   const [activeSmartlistId, setActiveSmartlistId] = useState<string | null>(null);
+  const [viewTickedPlaylists, setViewTickedPlaylists] = useState(false);
   const [smartlistModalName, setSmartlistModalName] = useState<string | null>(null);
   const [expandedPl, setExpandedPl] = useState<Set<number>>(() => new Set());
   const [searchQuery, setSearchQuery] = useState('');
@@ -248,6 +251,9 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
     onSelectedIdsChange?.(selectedIds);
   }, [selectedIds, onSelectedIdsChange]);
   const lastClickedRef = useRef<number | null>(null);
+  const lastPlAnchorRef = useRef<number | null>(null);
+  const headerCheckboxRef = useRef<HTMLInputElement | null>(null);
+  const plHeaderCheckboxRef = useRef<HTMLInputElement | null>(null);
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
   const [dndOver, setDndOver] = useState<{
     kind: 'pl-into' | 'pl-before' | 'pl-root' | 'pl-fav' | 'track' | 'track-box';
@@ -450,16 +456,72 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
     return counts;
   }, [lib, rows, smartlists]);
 
+  // Exit combined ticked-playlists view automatically if all playlists are unticked
+  useEffect(() => {
+    if (viewTickedPlaylists && plTicks.size === 0) {
+      setViewTickedPlaylists(false);
+    }
+  }, [viewTickedPlaylists, plTicks.size]);
+
+  const visiblePlaylistIds = useMemo(() => {
+    const out: number[] = [];
+    const walk = (parentId: number | null) => {
+      const kids = playlistsByParent.get(parentId) || [];
+      for (const p of kids) {
+        out.push(p.id);
+        if (expandedPl.has(p.id)) walk(p.id);
+      }
+    };
+    walk(null);
+    return out;
+  }, [playlistsByParent, expandedPl]);
+
+  const allPlaylistsTicked =
+    playlists.length > 0 && playlists.every((p) => plTicks.has(p.id));
+  const somePlaylistsTicked =
+    plTicks.size > 0 && !allPlaylistsTicked;
+
+  useEffect(() => {
+    if (plHeaderCheckboxRef.current) {
+      plHeaderCheckboxRef.current.indeterminate = somePlaylistsTicked;
+    }
+  }, [somePlaylistsTicked]);
+
+  const tickedPlaylistTrackSet = useMemo(() => {
+    const set = new Set<number>();
+    if (!lib || !viewTickedPlaylists || plTicks.size === 0) return set;
+    for (const lid of plTicks) {
+      for (const tid of lib.playlistTracks(lid)) {
+        set.add(tid);
+      }
+    }
+    return set;
+  }, [lib, viewTickedPlaylists, plTicks, rows, playlists]);
+
   const baseTracks = useMemo(() => {
     if (!lib) return [];
     if (activeSmartlist) {
       return evaluateSmartlist(lib, rows, activeSmartlist);
     }
+    if (viewTickedPlaylists && plTicks.size > 0) {
+      return rows.filter((r) => tickedPlaylistTrackSet.has(r.id));
+    }
     if (auditBucket === 'playlist' && currentList !== null) {
       return rows.filter((r) => playlistOrderMap.has(r.id));
     }
     return filterByAuditBucket(lib, rows, auditBucket, duplicateIdSet);
-  }, [lib, rows, activeSmartlist, auditBucket, currentList, playlistOrderMap, duplicateIdSet]);
+  }, [
+    lib,
+    rows,
+    activeSmartlist,
+    viewTickedPlaylists,
+    plTicks.size,
+    tickedPlaylistTrackSet,
+    auditBucket,
+    currentList,
+    playlistOrderMap,
+    duplicateIdSet,
+  ]);
 
   const parsedQuery = useMemo(
     () => parseNaturalLibraryQuery(searchQuery),
@@ -650,6 +712,203 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
       setSortCol(col);
       setSortAsc(true);
     }
+  };
+
+  const displayedTrackIds = useMemo(
+    () => displayedTracks.map((t) => t.id),
+    [displayedTracks]
+  );
+
+  const visibleSelectedCount = useMemo(
+    () => displayedTrackIds.filter((id) => selectedIds.has(id)).length,
+    [displayedTrackIds, selectedIds]
+  );
+  const allVisibleSelected =
+    displayedTrackIds.length > 0 && visibleSelectedCount === displayedTrackIds.length;
+  const someVisibleSelected =
+    visibleSelectedCount > 0 && visibleSelectedCount < displayedTrackIds.length;
+
+  useEffect(() => {
+    if (headerCheckboxRef.current) {
+      headerCheckboxRef.current.indeterminate = someVisibleSelected;
+    }
+  }, [someVisibleSelected]);
+
+  const anyDexiconModalOpen = Boolean(
+    playlistModal ||
+      deletePlaylistModal ||
+      dupScannerTab ||
+      smartlistModalName !== null ||
+      diffPreview ||
+      showPathRelocator ||
+      showBackupHistory ||
+      showUsbDiff ||
+      showSetlistFlow ||
+      showAudioQuality ||
+      showGigHistory ||
+      showCueNormalizer ||
+      showGigPreflight ||
+      showLoudnessAudit ||
+      showSmartCrateBuilder
+  );
+
+  // Scoped keyboard shortcuts for Dexicon track bulk select (Ctrl/Cmd+A all visible, Escape clears)
+  useEffect(() => {
+    if (!isActive || anyDexiconModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isInput =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      if (isInput) return;
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && displayedTrackIds.length > 0) {
+        e.preventDefault();
+        setSelectedIds(new Set(displayedTrackIds));
+        onStatus(`Bulk selected all ${displayedTrackIds.length} visible track(s) in Dexicon.`);
+      } else if (e.key === 'Escape' && selectedIds.size > 0) {
+        setSelectedIds(new Set());
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isActive, anyDexiconModalOpen, displayedTrackIds, selectedIds.size, onStatus]);
+
+  const toggleAllVisibleTracks = () => {
+    if (allVisibleSelected) {
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        for (const id of displayedTrackIds) next.delete(id);
+        return next;
+      });
+    } else {
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        for (const id of displayedTrackIds) next.add(id);
+        return next;
+      });
+    }
+  };
+
+  const toggleTrackCheckbox = (tid: number, idx: number, shiftKey: boolean) => {
+    if (shiftKey && lastClickedRef.current !== null) {
+      const lastIdx = displayedTracks.findIndex((t) => t.id === lastClickedRef.current);
+      if (lastIdx >= 0) {
+        const [lo, hi] = [Math.min(lastIdx, idx), Math.max(lastIdx, idx)];
+        const targetState = !selectedIds.has(tid);
+        const slice = displayedTracks.slice(lo, hi + 1).map((t) => t.id);
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          for (const id of slice) {
+            if (targetState) next.add(id);
+            else next.delete(id);
+          }
+          return next;
+        });
+        lastClickedRef.current = tid;
+        return;
+      }
+    }
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(tid)) next.delete(tid);
+      else next.add(tid);
+      return next;
+    });
+    lastClickedRef.current = tid;
+  };
+
+  const handleBulkSelectPreset = (
+    preset: 'all' | 'uncued' | 'missing_tags' | 'missing_key' | 'locked' | 'invert' | 'clear'
+  ) => {
+    if (!lib) return;
+    if (preset === 'clear') {
+      setSelectedIds(new Set());
+      return;
+    }
+    if (preset === 'all') {
+      setSelectedIds(new Set(displayedTrackIds));
+      onStatus(`Bulk selected all ${displayedTrackIds.length} visible track(s).`);
+      return;
+    }
+    if (preset === 'invert') {
+      const next = new Set<number>();
+      for (const id of displayedTrackIds) {
+        if (!selectedIds.has(id)) next.add(id);
+      }
+      setSelectedIds(next);
+      onStatus(`Inverted selection: ${next.size} track(s) selected.`);
+      return;
+    }
+    const matched = displayedTracks
+      .filter((t) => {
+        if (preset === 'uncued') return existingCueCount(lib.performanceData(t.id)) === 0;
+        if (preset === 'missing_tags')
+          return !t.title?.trim() || !t.artist?.trim() || !t.genre?.trim();
+        if (preset === 'missing_key') return t.key === null || t.key === undefined;
+        if (preset === 'locked') return Boolean(t.isBeatGridLocked);
+        return false;
+      })
+      .map((t) => t.id);
+    setSelectedIds(new Set(matched));
+    const labels: Record<string, string> = {
+      uncued: 'uncued',
+      missing_tags: 'missing-tag',
+      missing_key: 'missing-key',
+      locked: 'beatgrid-locked',
+    };
+    onStatus(
+      matched.length > 0
+        ? `Bulk selected ${matched.length} ${labels[preset]} track(s).`
+        : `No ${labels[preset]} tracks in the current view.`
+    );
+  };
+
+  const handleBulkRateSelected = (stars: number) => {
+    if (!lib || selectedIds.size === 0) return;
+    const map = new Map<number, Partial<TrackRow>>();
+    for (const id of selectedIds) {
+      map.set(id, { rating: stars });
+    }
+    lib.updateTracksMetadata(map);
+    onRefreshLibrary(currentList);
+    onStatus(
+      `Set rating to ${stars} star(s) for ${map.size} selected track(s) in session (click Save changes to m.db to update Engine DJ).`
+    );
+  };
+
+  const handleBulkLockSelected = (locked: boolean) => {
+    if (!lib || selectedIds.size === 0) return;
+    const ids = Array.from(selectedIds);
+    lib.setTrackBeatGridLocked(ids, locked);
+    onRefreshLibrary(currentList);
+    onStatus(
+      `${locked ? 'Locked' : 'Unlocked'} beatgrids for ${ids.length} selected track(s) in session (click Save changes to m.db to update Engine DJ).`
+    );
+  };
+
+  const handlePlaylistTickToggle = (listId: number, shiftKey: boolean) => {
+    if (shiftKey && lastPlAnchorRef.current !== null) {
+      const aIdx = visiblePlaylistIds.indexOf(lastPlAnchorRef.current);
+      const bIdx = visiblePlaylistIds.indexOf(listId);
+      if (aIdx >= 0 && bIdx >= 0) {
+        const [lo, hi] = [Math.min(aIdx, bIdx), Math.max(aIdx, bIdx)];
+        const targetState = !plTicks.has(listId);
+        const next = new Set(plTicks);
+        for (const id of visiblePlaylistIds.slice(lo, hi + 1)) {
+          if (targetState) next.add(id);
+          else next.delete(id);
+        }
+        onSetPlTicks(next);
+        lastPlAnchorRef.current = listId;
+        return;
+      }
+    }
+    onTogglePlTick(listId);
+    lastPlAnchorRef.current = listId;
   };
 
   const handleRowSelect = (tid: number, idx: number, e: React.MouseEvent) => {
@@ -1414,12 +1673,16 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               void handleDropOnPlaylist(e, p.id, mode);
             }}
             onClick={(e) => {
-              if (e.ctrlKey || e.metaKey) {
-                onTogglePlTick(p.id);
+              if (e.shiftKey) {
+                handlePlaylistTickToggle(p.id, true);
+              } else if (e.ctrlKey || e.metaKey) {
+                handlePlaylistTickToggle(p.id, false);
               } else {
+                setViewTickedPlaylists(false);
                 setActiveSmartlistId(null);
                 setAuditBucket('playlist');
                 onSelectPlaylist(p.id);
+                lastPlAnchorRef.current = p.id;
               }
             }}
             className={`group flex items-center justify-between pr-2 py-1 text-[12.5px] cursor-pointer transition-colors ${
@@ -1427,8 +1690,10 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
             } ${
               isDropInto
                 ? 'bg-[#bae6fd] dark:bg-cyan-900/60 ring-1 ring-inset ring-[#0891b2] text-[#0c2432] dark:text-cyan-100 font-semibold'
-                : isActive
+                : isActive || (viewTickedPlaylists && isTicked)
                 ? 'bg-[#e0f2fe] dark:bg-cyan-950/60 text-[#0c2432] dark:text-cyan-100 font-semibold'
+                : isTicked
+                ? 'bg-[#f0f9ff] dark:bg-cyan-950/30 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/50 text-[#141b26] dark:text-slate-100'
                 : 'hover:bg-[#f1f5f9] dark:hover:bg-slate-800/70 text-[#141b26] dark:text-slate-200'
             }`}
             style={{ paddingLeft: `${8 + depth * 14}px` }}
@@ -1473,7 +1738,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               )}
               <span className="truncate">{p.title}</span>
             </div>
-            <div className="flex items-center gap-1 shrink-0 ml-1">
+            <div className="flex items-center gap-1.5 shrink-0 ml-1">
               <button
                 type="button"
                 onClick={(e) => {
@@ -1495,21 +1760,20 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               <span className="font-mono-num text-[11px] text-[#4b586e] dark:text-slate-400">
                 {p.count}
               </span>
-              <button
-                type="button"
+              <input
+                type="checkbox"
+                checked={isTicked}
+                onChange={() => {}}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onTogglePlTick(p.id);
+                  handlePlaylistTickToggle(p.id, e.shiftKey);
                 }}
-                {...infoTip('Tick Playlist', 'Include or exclude this playlist for batch hot-cue generation.')}
-                className={`w-6 text-center font-mono-num text-[11px] cursor-pointer ${
-                  isTicked
-                    ? 'text-[#0891b2] dark:text-cyan-400 font-bold'
-                    : 'text-[#64748b]/60 dark:text-slate-500 hover:text-[#141b26] dark:hover:text-slate-200'
-                }`}
-              >
-                {isTicked ? '[x]' : '[ ]'}
-              </button>
+                {...infoTip(
+                  'Bulk Select Playlist',
+                  'Click to include/exclude this playlist for batch cueing, combined viewing, coloring, or removal. Shift+Click to select a range.'
+                )}
+                className="accent-[#0891b2] cursor-pointer w-3.5 h-3.5 shrink-0"
+              />
             </div>
           </div>
           {hasKids && isExpanded && renderPlTree(p.id, depth + 1)}
@@ -1823,9 +2087,28 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
         {/* Synced Playlists Box */}
         <div className="flex-1 min-h-[160px] bg-[#ffffff] dark:bg-[#111927] border border-[#d6deea] dark:border-slate-700 rounded-md flex flex-col overflow-hidden shadow-2xs">
           <div className="px-2.5 py-2 bg-[#eef2f7] dark:bg-[#0d1522] border-b border-[#d6deea] dark:border-slate-700 flex items-center justify-between gap-1 shrink-0">
-            <span className="text-[11px] font-semibold tracking-wider text-[#0891b2] dark:text-cyan-400 uppercase whitespace-nowrap">
-              Playlists ({playlists.length})
-            </span>
+            <div className="flex items-center gap-1.5 min-w-0">
+              {playlists.length > 0 && (
+                <input
+                  ref={plHeaderCheckboxRef}
+                  type="checkbox"
+                  checked={allPlaylistsTicked}
+                  onChange={() =>
+                    onSetPlTicks(
+                      allPlaylistsTicked ? new Set() : new Set(playlists.map((p) => p.id))
+                    )
+                  }
+                  {...infoTip(
+                    'Bulk Select All Playlists',
+                    'Ticks or unticks every playlist for batch cueing, combined track viewing, coloring, or bulk removal.'
+                  )}
+                  className="accent-[#0891b2] cursor-pointer w-3.5 h-3.5 shrink-0"
+                />
+              )}
+              <span className="text-[11px] font-semibold tracking-wider text-[#0891b2] dark:text-cyan-400 uppercase whitespace-nowrap truncate">
+                Playlists ({playlists.length}){plTicks.size > 0 ? ` · ${plTicks.size}` : ''}
+              </span>
+            </div>
             <div className="flex items-center gap-1">
               <button
                 type="button"
@@ -1872,11 +2155,31 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               </button>
               <button
                 type="button"
-                disabled={!activePlaylist}
-                {...infoTip('Delete Playlist / Folder (m.db Only)', 'Removes the selected playlist or folder from Engine DJ m.db only, with an option to also remove its DB track entries (local files are never deleted).')}
+                disabled={!activePlaylist && plTicks.size === 0}
+                {...infoTip(
+                  plTicks.size > 1
+                    ? `Delete ${plTicks.size} Bulk-Selected Playlists (m.db Only)`
+                    : 'Delete Playlist / Folder (m.db Only)',
+                  plTicks.size > 1
+                    ? `Removes all ${plTicks.size} checked playlists from Engine DJ m.db only (local audio files are never deleted).`
+                    : 'Removes the selected playlist or folder from Engine DJ m.db only, with an option to also remove its DB track entries (local files are never deleted).'
+                )}
                 onClick={() => {
-                  if (!activePlaylist || !lib) return;
-                  const stack = [activePlaylist.id];
+                  if (!lib) return;
+                  if (plTicks.size > 1) {
+                    const ids = Array.from(plTicks);
+                    void onDeletePlaylists(ids).then(() => {
+                      onSetPlTicks(new Set());
+                      setViewTickedPlaylists(false);
+                    });
+                    return;
+                  }
+                  const targetPl =
+                    plTicks.size === 1
+                      ? playlists.find((p) => plTicks.has(p.id)) || activePlaylist
+                      : activePlaylist;
+                  if (!targetPl) return;
+                  const stack = [targetPl.id];
                   const seen = new Set<number>();
                   while (stack.length) {
                     const lid = stack.pop()!;
@@ -1884,9 +2187,9 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                     seen.add(lid);
                     for (const p of playlists) if (p.parent === lid) stack.push(p.id);
                   }
-                  const trackCount = lib.playlistTrackIdsRecursive([activePlaylist.id]).length;
+                  const trackCount = lib.playlistTrackIdsRecursive([targetPl.id]).length;
                   setDeletePlaylistModal({
-                    playlist: activePlaylist,
+                    playlist: targetPl,
                     subCount: Math.max(0, seen.size - 1),
                     trackCount,
                   });
@@ -1897,20 +2200,37 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               </button>
             </div>
           </div>
-          {activePlaylist && (
+          {(activePlaylist || plTicks.size > 0) && (
             <div className="px-2.5 py-1 bg-[#f8fafc] dark:bg-[#0d1522] border-b border-[#e2e8f0] dark:border-slate-700 flex items-center justify-between gap-1 shrink-0 text-[11px]">
-              <span className="text-[#64748b] dark:text-slate-400 truncate">Color:</span>
+              <span className="text-[#64748b] dark:text-slate-400 truncate">
+                {plTicks.size > 1 ? `Color (${plTicks.size}):` : 'Color:'}
+              </span>
               <div className="flex items-center gap-1">
                 {PLAYLIST_COLOR_SWATCHES.map((sw) => {
-                  const isCurrent = playlistColors[String(activePlaylist.id)] === sw.hex;
+                  const targetIds =
+                    plTicks.size > 1
+                      ? Array.from(plTicks)
+                      : activePlaylist
+                      ? [activePlaylist.id]
+                      : Array.from(plTicks);
+                  const isCurrent =
+                    targetIds.length > 0 &&
+                    targetIds.every((id) => playlistColors[String(id)] === sw.hex);
                   return (
                     <button
                       key={sw.id}
                       type="button"
-                      {...infoTip(`Color: ${sw.label}`, `Applies ${sw.label} visual color tag to "${activePlaylist.title}".`)}
-                      onClick={() =>
-                        onSetPlaylistColor(activePlaylist.id, isCurrent ? null : sw.hex)
-                      }
+                      {...infoTip(
+                        `Color: ${sw.label}`,
+                        plTicks.size > 1
+                          ? `Applies ${sw.label} visual color tag to all ${plTicks.size} checked playlists.`
+                          : `Applies ${sw.label} visual color tag to "${activePlaylist?.title || 'playlist'}".`
+                      )}
+                      onClick={() => {
+                        for (const id of targetIds) {
+                          onSetPlaylistColor(id, isCurrent ? null : sw.hex);
+                        }
+                      }}
                       className={`w-3.5 h-3.5 rounded-full cursor-pointer border transition-transform hover:scale-110 ${
                         isCurrent ? 'border-[#141b26] dark:border-white ring-1 ring-[#0891b2]' : 'border-black/15 dark:border-white/20'
                       }`}
@@ -1918,12 +2238,22 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                     />
                   );
                 })}
-                {playlistColors[String(activePlaylist.id)] && (
+                {(plTicks.size > 1
+                  ? Array.from(plTicks).some((id) => Boolean(playlistColors[String(id)]))
+                  : activePlaylist && Boolean(playlistColors[String(activePlaylist.id)])) && (
                   <button
                     type="button"
-                    onClick={() => onSetPlaylistColor(activePlaylist.id, null)}
+                    onClick={() => {
+                      const targetIds =
+                        plTicks.size > 1
+                          ? Array.from(plTicks)
+                          : activePlaylist
+                          ? [activePlaylist.id]
+                          : [];
+                      for (const id of targetIds) onSetPlaylistColor(id, null);
+                    }}
                     className="ml-0.5 text-[10px] text-[#64748b] dark:text-slate-400 hover:text-[#141b26] dark:hover:text-slate-200 cursor-pointer"
-                    {...infoTip('Clear Playlist Color', 'Removes the custom color dot from this playlist.')}
+                    {...infoTip('Clear Playlist Color', 'Removes the custom color dot from the selected playlist(s).')}
                   >
                     Clear
                   </button>
@@ -2005,6 +2335,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                       }}
                       onDrop={(e) => void handleDropOnPlaylist(e, fp.id, 'into')}
                       onClick={() => {
+                        setViewTickedPlaylists(false);
                         setActiveSmartlistId(null);
                         setAuditBucket('playlist');
                         onSelectPlaylist(fp.id);
@@ -2042,39 +2373,102 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
             )}
           </div>
           {playlists.length > 0 && (
-            <div className="px-2 py-1.5 bg-[#f8fafc] dark:bg-[#0d1522] border-t border-[#e2e8f0] dark:border-slate-700 flex items-center justify-between gap-1 shrink-0 text-[11.5px]">
-              <div className="flex items-center gap-1">
+            <div className="px-2 py-1.5 bg-[#f8fafc] dark:bg-[#0d1522] border-t border-[#e2e8f0] dark:border-slate-700 flex flex-col gap-1.5 shrink-0 text-[11px]">
+              <div className="flex items-center justify-between gap-1">
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    {...infoTip('Tick All Playlists', 'Bulk selects every synced playlist for batch cueing, combined track viewing, or removal.')}
+                    onClick={() => onSetPlTicks(new Set(playlists.map((p) => p.id)))}
+                    className="px-1.5 py-0.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-200 cursor-pointer"
+                  >
+                    All
+                  </button>
+                  <button
+                    type="button"
+                    {...infoTip('Invert Playlist Selection', 'Switches ticked and unticked playlists.')}
+                    onClick={() => {
+                      const next = new Set<number>();
+                      for (const p of playlists) {
+                        if (!plTicks.has(p.id)) next.add(p.id);
+                      }
+                      onSetPlTicks(next);
+                    }}
+                    className="px-1.5 py-0.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-200 cursor-pointer"
+                  >
+                    Invert
+                  </button>
+                  <button
+                    type="button"
+                    disabled={plTicks.size === 0}
+                    {...infoTip('Untick All Playlists', 'Clears all playlist checkboxes.')}
+                    onClick={() => {
+                      onSetPlTicks(new Set());
+                      setViewTickedPlaylists(false);
+                    }}
+                    className="px-1.5 py-0.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-200 disabled:opacity-40 cursor-pointer"
+                  >
+                    None
+                  </button>
+                </div>
                 <button
                   type="button"
-                  {...infoTip('Untick All Playlists', 'Clears all [x] playlist checkboxes.')}
-                  onClick={() => onSetPlTicks(new Set())}
-                  className="px-1.5 py-0.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-200 cursor-pointer"
+                  disabled={busy || plTicks.size === 0}
+                  onClick={() => void onCuePlaylists(Array.from(plTicks))}
+                  {...infoTip('Cue Ticked Playlists', 'Generates hot cues across every unique track inside all checked playlists.')}
+                  className={`px-2 py-0.5 rounded border font-medium flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-40 whitespace-nowrap ${
+                    plTicks.size > 0
+                      ? 'bg-[#0891b2] hover:bg-[#0e7490] border-[#0891b2] text-white'
+                      : 'bg-[#ffffff] dark:bg-slate-800 border-[#cbd5e1] dark:border-slate-600 text-[#64748b] dark:text-slate-400'
+                  }`}
                 >
-                  None
-                </button>
-                <button
-                  type="button"
-                  {...infoTip('Tick All Playlists', 'Checks every synced playlist [x] for batch hot-cue generation.')}
-                  onClick={() => onSetPlTicks(new Set(playlists.map((p) => p.id)))}
-                  className="px-1.5 py-0.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-200 cursor-pointer"
-                >
-                  All
+                  <Sparkles size={11} />
+                  {plTicks.size > 0 ? `Cue ${plTicks.size}` : 'Cue Ticked'}
                 </button>
               </div>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void onCuePlaylists(Array.from(plTicks))}
-                {...infoTip('Cue Ticked Playlists', 'Generates hot cues across every unique track inside all ticked playlists.')}
-                className={`px-2 py-0.5 rounded border font-medium flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50 whitespace-nowrap ${
-                  plTicks.size > 0
-                    ? 'bg-[#0891b2] hover:bg-[#0e7490] border-[#0891b2] text-white'
-                    : 'bg-[#ffffff] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-slate-700 border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-200'
-                }`}
-              >
-                <Sparkles size={11} />
-                {plTicks.size > 0 ? `Cue ${plTicks.size} Ticked` : 'Cue Ticked'}
-              </button>
+              {plTicks.size > 0 && (
+                <div className="flex items-center justify-between gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveSmartlistId(null);
+                      setViewTickedPlaylists((prev) => !prev);
+                      setSelectedIds(new Set());
+                    }}
+                    {...infoTip(
+                      'View Combined Tracks from Checked Playlists',
+                      'Loads all unique tracks across your bulk-selected playlists into the center grid so you can batch-edit tags, ratings, keys, or cues together.'
+                    )}
+                    className={`flex-1 px-2 py-0.5 rounded border font-medium cursor-pointer text-center whitespace-nowrap transition-colors ${
+                      viewTickedPlaylists
+                        ? 'bg-[#0c4a6e] border-[#0891b2] text-white'
+                        : 'bg-[#e0f2fe] dark:bg-cyan-950/60 hover:bg-[#bae6fd] dark:hover:bg-cyan-900/60 border-[#7dd3fc] dark:border-cyan-800 text-[#0c4a6e] dark:text-cyan-200'
+                    }`}
+                  >
+                    {viewTickedPlaylists
+                      ? `Viewing ${plTicks.size} Ticked`
+                      : `Show Tracks (${plTicks.size})`}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      const ids = Array.from(plTicks);
+                      void onDeletePlaylists(ids).then(() => {
+                        onSetPlTicks(new Set());
+                        setViewTickedPlaylists(false);
+                      });
+                    }}
+                    {...infoTip(
+                      'Delete Checked Playlists (m.db Only)',
+                      `Removes all ${plTicks.size} bulk-selected playlists from Engine DJ m.db only (local audio files on disk are never deleted).`
+                    )}
+                    className="px-1.5 py-0.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#fee2e2] dark:hover:bg-red-950 border border-[#fca5a5] dark:border-red-800 text-[#b91c1c] dark:text-red-400 cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                  >
+                    Del ({plTicks.size})
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -2183,6 +2577,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                   type="button"
                   {...infoTip(label, tipDesc)}
                   onClick={() => {
+                    setViewTickedPlaylists(false);
                     setActiveSmartlistId(null);
                     setAuditBucket(bucketKey);
                     setSelectedIds(new Set());
@@ -2277,7 +2672,11 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
             )}
 
             <span className="text-[12px] text-[#4b586e] dark:text-slate-400 font-mono-num whitespace-nowrap">
-              {activeSmartlist ? `${activeSmartlist.name}: ` : ''}
+              {activeSmartlist
+                ? `${activeSmartlist.name}: `
+                : viewTickedPlaylists && plTicks.size > 0
+                ? `${plTicks.size} Ticked Playlists: `
+                : ''}
               {displayedTracks.length} track(s)
               {selectedIds.size > 0 ? ` · ${selectedIds.size} selected` : ''}
             </span>
@@ -2372,12 +2771,185 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
           />
         )}
 
+        {/* Bulk Select Presets + Contextual Bulk Action Bar */}
+        <div className="bg-[#ffffff] dark:bg-[#111927] border border-[#d6deea] dark:border-slate-700 rounded-md px-3 py-1.5 flex flex-wrap items-center justify-between gap-1.5 shrink-0 text-[11px] shadow-2xs">
+          <div className="flex flex-wrap items-center gap-1">
+            <span className="text-[#64748b] dark:text-slate-400 font-semibold mr-0.5">
+              Bulk Select:
+            </span>
+            <button
+              type="button"
+              disabled={displayedTracks.length === 0}
+              onClick={() => handleBulkSelectPreset('all')}
+              {...infoTip('Select All Visible Tracks', 'Bulk selects every track currently visible in the Dexicon grid (Ctrl/Cmd+A).')}
+              className="px-2 py-0.5 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-200 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+            >
+              All ({displayedTracks.length})
+            </button>
+            <button
+              type="button"
+              disabled={displayedTracks.length === 0}
+              onClick={() => handleBulkSelectPreset('uncued')}
+              {...infoTip('Bulk Select Uncued Tracks', 'Selects all visible tracks that currently have 0 hot cues.')}
+              className="px-2 py-0.5 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-200 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+            >
+              Uncued
+            </button>
+            <button
+              type="button"
+              disabled={displayedTracks.length === 0}
+              onClick={() => handleBulkSelectPreset('missing_tags')}
+              {...infoTip('Bulk Select Missing Tags', 'Selects all visible tracks missing Title, Artist, or Genre.')}
+              className="px-2 py-0.5 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-200 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+            >
+              Missing Tags
+            </button>
+            <button
+              type="button"
+              disabled={displayedTracks.length === 0}
+              onClick={() => handleBulkSelectPreset('missing_key')}
+              {...infoTip('Bulk Select Missing Key', 'Selects all visible tracks with no Camelot/musical key.')}
+              className="px-2 py-0.5 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-200 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+            >
+              Missing Key
+            </button>
+            <button
+              type="button"
+              disabled={displayedTracks.length === 0}
+              onClick={() => handleBulkSelectPreset('locked')}
+              {...infoTip('Bulk Select Locked Beatgrids', 'Selects all visible tracks with Engine DJ beatgrid lock enabled.')}
+              className="px-2 py-0.5 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#141b26] dark:text-slate-200 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+            >
+              Locked
+            </button>
+            <button
+              type="button"
+              disabled={displayedTracks.length === 0}
+              onClick={() => handleBulkSelectPreset('invert')}
+              {...infoTip('Invert Bulk Selection', 'Switches selected and unselected visible tracks.')}
+              className="px-2 py-0.5 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#4b586e] dark:text-slate-300 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+            >
+              Invert
+            </button>
+            <button
+              type="button"
+              disabled={selectedIds.size === 0}
+              onClick={() => handleBulkSelectPreset('clear')}
+              {...infoTip('Clear Selection', 'Clears all selected tracks (Esc).')}
+              className="px-2 py-0.5 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[#4b586e] dark:text-slate-300 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+            >
+              Clear ({selectedIds.size})
+            </button>
+          </div>
+          <span className="text-[10.5px] text-[#64748b] dark:text-slate-400 hidden xl:inline">
+            Shift+Click range · Ctrl+Click toggle · Ctrl+A all · Esc clear
+          </span>
+        </div>
+
+        {selectedIds.size > 0 && (
+          <div className="bg-[#f0f9ff] dark:bg-cyan-950/40 border border-[#7dd3fc] dark:border-cyan-800 rounded-md px-3 py-1.5 shrink-0 flex flex-wrap items-center justify-between gap-2 text-[11.5px] shadow-2xs">
+            <div className="flex items-center gap-2">
+              <span className="font-semibold text-[#0c4a6e] dark:text-cyan-200 font-mono-num">
+                Bulk Selected: {selectedIds.size} track{selectedIds.size === 1 ? '' : 's'}
+              </span>
+              <div className="flex items-center gap-0.5 bg-[#ffffff] dark:bg-slate-900 border border-[#bae6fd] dark:border-cyan-800 rounded px-1.5 py-0.5">
+                <span className="text-[10.5px] text-[#475569] dark:text-slate-400 mr-1">Rate:</span>
+                {[1, 2, 3, 4, 5].map((star) => (
+                  <button
+                    key={star}
+                    type="button"
+                    onClick={() => handleBulkRateSelected(star)}
+                    {...infoTip(`Batch Rate ${star} Star${star > 1 ? 's' : ''}`, `Sets ${star}-star rating across all ${selectedIds.size} bulk-selected tracks in session.`)}
+                    className="cursor-pointer p-0 text-[#f59e0b] hover:scale-110 transition-transform"
+                  >
+                    <Star size={11} fill="#f59e0b" />
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => handleBulkRateSelected(0)}
+                  {...infoTip('Clear Batch Rating', `Resets star rating to 0 across all ${selectedIds.size} selected tracks.`)}
+                  className="ml-1 text-[10px] text-[#64748b] dark:text-slate-400 hover:text-[#141b26] dark:hover:text-slate-200 cursor-pointer"
+                >
+                  0★
+                </button>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => handleBulkLockSelected(true)}
+                {...infoTip('Lock Selected Beatgrids', `Locks beatgrids on all ${selectedIds.size} selected tracks in Engine DJ session.`)}
+                className="px-2 py-0.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-slate-700 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-200 font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <Lock size={11} />
+                Lock Grids
+              </button>
+              <button
+                type="button"
+                onClick={() => handleBulkLockSelected(false)}
+                {...infoTip('Unlock Selected Beatgrids', `Unlocks beatgrids on all ${selectedIds.size} selected tracks in Engine DJ session.`)}
+                className="px-2 py-0.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-slate-700 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-200 font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <Unlock size={11} />
+                Unlock Grids
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPlaylistInputVal('');
+                  setPlaylistModal({ mode: 'create-pl', targetListId: null, initialValue: '' });
+                }}
+                {...infoTip('Create Playlist from Selected', `Creates a new Engine DJ playlist containing all ${selectedIds.size} bulk-selected tracks.`)}
+                className="px-2 py-0.5 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-slate-700 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-200 font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <Plus size={11} />
+                New Playlist ({selectedIds.size})
+              </button>
+              {onCueTracks && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void onCueTracks(Array.from(selectedIds))}
+                  className="px-2 py-0.5 rounded bg-[#0891b2] hover:bg-[#0e7490] text-white font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                >
+                  <Sparkles size={11} />
+                  Cue ({selectedIds.size})
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setSelectedIds(new Set())}
+                className="px-1.5 py-0.5 rounded hover:bg-[#e0f2fe] dark:hover:bg-slate-800 text-[#475569] dark:text-slate-300 cursor-pointer whitespace-nowrap"
+              >
+                Clear
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* High-Density Dexicon Data Grid */}
         <div className="flex-1 min-h-0 bg-[#ffffff] dark:bg-[#111927] border border-[#d6deea] dark:border-slate-700 rounded-md flex flex-col overflow-hidden shadow-2xs">
           <div className="overflow-x-auto flex-1 flex flex-col min-h-0">
-            <div className="min-w-[980px] flex-1 flex flex-col min-h-0">
+            <div className="min-w-[1012px] flex-1 flex flex-col min-h-0">
               {/* Header */}
-              <div className="grid grid-cols-[44px_34px_1.5fr_1.15fr_1fr_92px_62px_50px_92px_54px_46px_52px_95px] bg-[#eef2f7] dark:bg-[#0d1522] text-[#4b586e] dark:text-slate-400 text-[11.5px] font-semibold border-b border-[#d6deea] dark:border-slate-700 px-2 py-1.5 shrink-0 select-none">
+              <div className="grid grid-cols-[32px_44px_34px_1.5fr_1.15fr_1fr_92px_62px_50px_92px_54px_46px_52px_95px] bg-[#eef2f7] dark:bg-[#0d1522] text-[#4b586e] dark:text-slate-400 text-[11.5px] font-semibold border-b border-[#d6deea] dark:border-slate-700 px-2 py-1.5 shrink-0 select-none items-center">
+                <div
+                  className="flex justify-center"
+                  {...infoTip(
+                    'Bulk Select All Visible Tracks',
+                    'Ticks or unticks every visible track in the Dexicon grid (Ctrl/Cmd+A). Tip: Shift+Click any row checkbox to select a range.'
+                  )}
+                >
+                  <input
+                    ref={headerCheckboxRef}
+                    type="checkbox"
+                    checked={allVisibleSelected}
+                    disabled={displayedTrackIds.length === 0}
+                    onChange={toggleAllVisibleTracks}
+                    className="accent-[#0891b2] cursor-pointer w-3.5 h-3.5"
+                  />
+                </div>
                 <button type="button" onClick={() => handleSort('id')} className="text-left cursor-pointer hover:text-[#141b26] dark:hover:text-slate-100">
                   ID{sortIndicator('id')}
                 </button>
@@ -2468,6 +3040,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                       const isPlaying = playingTrackId === t.id;
                       const canReorderHere =
                         !activeSmartlist &&
+                        !viewTickedPlaylists &&
                         auditBucket === 'playlist' &&
                         currentList !== null &&
                         sortCol === 'order';
@@ -2548,7 +3121,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                             height: `${vRow.size}px`,
                             transform: `translateY(${vRow.start}px)`,
                           }}
-                          className={`grid grid-cols-[44px_34px_1.5fr_1.15fr_1fr_92px_62px_50px_92px_54px_46px_52px_95px] items-center px-2 border-b border-[#e2e8f0] dark:border-slate-800 text-[12.5px] cursor-pointer transition-colors ${
+                          className={`grid grid-cols-[32px_44px_34px_1.5fr_1.15fr_1fr_92px_62px_50px_92px_54px_46px_52px_95px] items-center px-2 border-b border-[#e2e8f0] dark:border-slate-800 text-[12.5px] cursor-pointer transition-colors ${
                             isTrackDrop ? 'border-t-2 border-t-[#0891b2]' : ''
                           } ${
                             isSel
@@ -2558,6 +3131,20 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                               : 'hover:bg-[#f1f5f9] dark:hover:bg-slate-800/70 text-[#141b26] dark:text-slate-200'
                           }`}
                         >
+                          <div
+                            className="flex justify-center"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleTrackCheckbox(t.id, idx, e.shiftKey);
+                            }}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={isSel}
+                              onChange={() => {}}
+                              className="accent-[#0891b2] cursor-pointer w-3.5 h-3.5"
+                            />
+                          </div>
                           <div className="font-mono-num text-[11px] text-[#64748b] dark:text-slate-500">
                             {t.id}
                           </div>
@@ -2664,7 +3251,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               Clear
             </button>
 
-            {auditBucket === 'playlist' && currentList !== null && (
+            {!activeSmartlist && !viewTickedPlaylists && auditBucket === 'playlist' && currentList !== null && (
               <>
                 <button
                   type="button"

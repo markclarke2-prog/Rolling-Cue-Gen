@@ -38,6 +38,7 @@ import {
   type LoudnessAuditMetrics,
 } from './audioAnalysis';
 import { keyName, type AudioSourceMap, type CuePreviewTuple } from './planRunner';
+import { lookupWebBpmsBatch, type WebBpmResult } from './webBpmSearch';
 
 export type AuditIssueKind =
   | 'missing_beatgrid'
@@ -108,6 +109,7 @@ export interface AuditTrackResult {
   detectedKey: DetectedKeyResult | null;
   proposedKey: number | null;
   loudness: LoudnessAuditMetrics | null;
+  webBpm?: WebBpmResult | null;
 
   authorize: boolean;
   authorizeSnapCues: boolean;
@@ -122,6 +124,10 @@ export interface AuditOptions {
   respectBeatgridLock?: boolean;
   /** Focused BPM Restore scan: detects & restores halved (x2), doubled (/2), or wrong BPMs back to original tempo */
   bpmRestoreOnly?: boolean;
+  /** Search the web for each track's original published BPM to verify & restore halved/wrong tempos */
+  searchWebBpm?: boolean;
+  /** Force fresh web BPM search instead of using cached results */
+  forceWebBpmRefresh?: boolean;
 }
 
 function trackDbLengthSec(track: TrackRow): number {
@@ -240,10 +246,28 @@ export async function auditPlaylistTracks(
 ): Promise<AuditTrackResult[]> {
   const results: AuditTrackResult[] = [];
   const total = tracks.length;
+  const webBpmById = new Map<number, WebBpmResult>();
+  const webChunkSize = 3;
 
   for (let idx = 0; idx < tracks.length; idx++) {
     if (shouldStop && shouldStop()) break;
     const t = tracks[idx];
+
+    if (opts.checkBeatgrid && opts.searchWebBpm && !webBpmById.has(t.id)) {
+      const chunkTracks = tracks.slice(idx, Math.min(tracks.length, idx + webChunkSize));
+      const chunkMap = await lookupWebBpmsBatch(chunkTracks, {
+        forceRefresh: opts.forceWebBpmRefresh,
+        shouldStop,
+        onProgress: (_done, _chunkTotal, detail) => {
+          progress?.(idx, total, detail);
+        },
+      });
+      for (const [tid, res] of chunkMap.entries()) {
+        webBpmById.set(tid, res);
+      }
+      if (shouldStop && shouldStop()) break;
+    }
+
     if (progress) progress(idx, total, t.title || t.filename || `Track #${t.id}`);
 
     const pd = lib.performanceData(t.id);
@@ -556,28 +580,178 @@ export async function auditPlaylistTracks(
           } else if (usableBeat && exM) {
             phaseDeltaMs = measuredPhaseMs;
           }
-        } else if (!checkedWithAudio && opts.bpmRestoreOnly && usableBeat && decodedBeat && currentBpm >= 42 && currentBpm < 88) {
-          // DB-only half-BPM candidate (<88 BPM without audio attached): prepare sample-locked x2 restore
-          // for user review (left unchecked in Authorize until confirmed or audio is attached)
-          const doubledBeat = rescaleBeatDataOctave(decodedBeat, 2);
-          const doubledBpm = Math.round(currentBpm * 2 * 1000) / 1000;
-          issues.push({
-            kind: 'half_bpm_error',
-            severity: 'warn',
-            label: `Suspected Half-BPM (×2): ${currentBpm.toFixed(2)} → ${doubledBpm.toFixed(2)}`,
-            detail: `Stored BPM (${currentBpm.toFixed(2)}) is below 88 BPM (DB-only check without audio). Attach audio to verify kicks automatically, or tick Fix to restore ×2 (${doubledBpm.toFixed(2)} BPM) keeping Beat 1 sample-locked.`,
-            fixable: true,
-          });
-          proposedBeat = doubledBeat;
-          proposedBeatBlob = encodeBeatData(doubledBeat);
-          proposedBpm = doubledBpm;
-          proposedTrackBpm = doubledBpm;
-        } else if (!usableBeat && currentBpm > 0 && targetTotalSamples > 0) {
-          // Fallback DB-only missing beatgrid repair from BPM + duration
-          const fallbackBlob = buildBeatData(targetSr, targetTotalSamples, currentBpm, 0);
-          proposedBeatBlob = fallbackBlob;
-          proposedBeat = decodeBeatData(fallbackBlob);
-          proposedBpm = currentBpm;
+
+          // Cross-check audio result against Web Original BPM when enabled
+          const webRes = webBpmById.get(t.id) || null;
+          if (webRes?.found && webRes.bpm) {
+            const activeBeatForWeb = proposedBeat || (usableBeat ? decodedBeat : null);
+            const activeBpmForWeb = proposedBpm > 20 ? proposedBpm : currentBpm;
+            const srcName = webRes.sources[0]?.title ? ` (${webRes.sources[0].title})` : '';
+
+            if (activeBpmForWeb > 20) {
+              const ratio = webRes.bpm / activeBpmForWeb;
+              if (Math.abs(ratio - 2) <= 0.05 && activeBeatForWeb && activeBeatForWeb.grid.length >= 2) {
+                const doubledBeat = rescaleBeatDataOctave(activeBeatForWeb, 2);
+                const doubledBpm = inspectBeatgrid(doubledBeat).exactAvgBpm || Math.round(activeBpmForWeb * 2 * 1000) / 1000;
+                for (let k = issues.length - 1; k >= 0; k--) {
+                  if (issues[k].kind === 'half_bpm_error' || issues[k].kind === 'double_bpm_error') {
+                    issues.splice(k, 1);
+                  }
+                }
+                issues.unshift({
+                  kind: 'half_bpm_error',
+                  severity: 'error',
+                  label: `Half-BPM (Web ×2): ${currentBpm.toFixed(2)} → ${doubledBpm.toFixed(2)}`,
+                  detail: `Web original BPM is ${webRes.bpm} BPM${srcName} vs ${activeBpmForWeb.toFixed(2)} BPM — restoring ×2 (${doubledBpm.toFixed(2)} BPM) locked to audio kick phase.`,
+                  fixable: true,
+                });
+                proposedBeat = doubledBeat;
+                proposedBeatBlob = encodeBeatData(doubledBeat);
+                proposedBpm = doubledBpm;
+                proposedTrackBpm = doubledBpm;
+              } else if (Math.abs(ratio - 0.5) <= 0.05 && activeBeatForWeb && activeBeatForWeb.grid.length >= 2) {
+                const halvedBeat = rescaleBeatDataOctave(activeBeatForWeb, 0.5);
+                const halvedBpm = inspectBeatgrid(halvedBeat).exactAvgBpm || Math.round(activeBpmForWeb * 0.5 * 1000) / 1000;
+                for (let k = issues.length - 1; k >= 0; k--) {
+                  if (issues[k].kind === 'half_bpm_error' || issues[k].kind === 'double_bpm_error') {
+                    issues.splice(k, 1);
+                  }
+                }
+                issues.unshift({
+                  kind: 'double_bpm_error',
+                  severity: 'error',
+                  label: `Double-BPM (Web ÷2): ${currentBpm.toFixed(2)} → ${halvedBpm.toFixed(2)}`,
+                  detail: `Web original BPM is ${webRes.bpm} BPM${srcName} vs ${activeBpmForWeb.toFixed(2)} BPM — restoring ÷2 (${halvedBpm.toFixed(2)} BPM) locked to audio kick phase.`,
+                  fixable: true,
+                });
+                proposedBeat = halvedBeat;
+                proposedBeatBlob = encodeBeatData(halvedBeat);
+                proposedBpm = halvedBpm;
+                proposedTrackBpm = halvedBpm;
+              } else if (Math.abs(webRes.bpm - activeBpmForWeb) <= Math.max(1.2, webRes.bpm * 0.015)) {
+                const bpmIss = issues.find(
+                  (i) =>
+                    i.kind === 'half_bpm_error' ||
+                    i.kind === 'double_bpm_error' ||
+                    i.kind === 'bpm_mismatch'
+                );
+                if (bpmIss) {
+                  bpmIss.detail = `${bpmIss.detail} · Confirmed by web (${webRes.bpm} BPM${srcName})`;
+                }
+              } else if (Math.abs(webRes.bpm - activeBpmForWeb) >= Math.max(1.5, webRes.bpm * 0.015)) {
+                issues.push({
+                  kind: 'bpm_mismatch',
+                  severity: 'info',
+                  label: `Web Original: ${webRes.bpm} BPM`,
+                  detail: `Web lists ${webRes.bpm} BPM${srcName} vs audio ${activeBpmForWeb.toFixed(2)} BPM (may be a pitched edit/remix — click Apply Web BPM in inspector to use ${webRes.bpm} BPM).`,
+                  fixable: false,
+                });
+              }
+            }
+          }
+        } else {
+          // No local audio attached (DB-only mode): use Web Original BPM when available!
+          const webRes = webBpmById.get(t.id) || null;
+          const srcName = webRes?.sources?.[0]?.title ? ` (${webRes.sources[0].title})` : '';
+
+          if (webRes?.found && webRes.bpm) {
+            if (currentBpm > 20) {
+              const ratio = webRes.bpm / currentBpm;
+              if (Math.abs(ratio - 2) <= 0.05) {
+                const doubledBeat: BeatData =
+                  usableBeat && decodedBeat
+                    ? rescaleBeatDataOctave(decodedBeat, 2)
+                    : decodeBeatData(buildBeatData(targetSr, targetTotalSamples, webRes.bpm, 0));
+                const doubledBpm =
+                  inspectBeatgrid(doubledBeat).exactAvgBpm || Math.round(currentBpm * 2 * 1000) / 1000;
+                issues.push({
+                  kind: 'half_bpm_error',
+                  severity: 'error',
+                  label: `Half-BPM (Web ×2): ${currentBpm.toFixed(2)} → ${doubledBpm.toFixed(2)}`,
+                  detail: `Stored DB BPM (${currentBpm.toFixed(2)}) is half of the original published BPM (${webRes.bpm} BPM${srcName}) — sample-locked ×2 restore ready.`,
+                  fixable: true,
+                });
+                proposedBeat = doubledBeat;
+                proposedBeatBlob = encodeBeatData(doubledBeat);
+                proposedBpm = doubledBpm;
+                proposedTrackBpm = doubledBpm;
+              } else if (Math.abs(ratio - 0.5) <= 0.05) {
+                const halvedBeat: BeatData =
+                  usableBeat && decodedBeat
+                    ? rescaleBeatDataOctave(decodedBeat, 0.5)
+                    : decodeBeatData(buildBeatData(targetSr, targetTotalSamples, webRes.bpm, 0));
+                const halvedBpm =
+                  inspectBeatgrid(halvedBeat).exactAvgBpm || Math.round(currentBpm * 0.5 * 1000) / 1000;
+                issues.push({
+                  kind: 'double_bpm_error',
+                  severity: 'error',
+                  label: `Double-BPM (Web ÷2): ${currentBpm.toFixed(2)} → ${halvedBpm.toFixed(2)}`,
+                  detail: `Stored DB BPM (${currentBpm.toFixed(2)}) is double the original published BPM (${webRes.bpm} BPM${srcName}) — sample-locked ÷2 restore ready.`,
+                  fixable: true,
+                });
+                proposedBeat = halvedBeat;
+                proposedBeatBlob = encodeBeatData(halvedBeat);
+                proposedBpm = halvedBpm;
+                proposedTrackBpm = halvedBpm;
+              } else if (Math.abs(webRes.bpm - currentBpm) >= 0.75 && targetTotalSamples > 0) {
+                const anchorSample =
+                  usableBeat && decodedBeat
+                    ? Math.max(0, Math.round((fluidBeatToSample(decodedBeat, 0) / sr) * targetSr))
+                    : 0;
+                const rebuiltBlob = buildBeatData(targetSr, targetTotalSamples, webRes.bpm, anchorSample);
+                const rebuiltBeat = decodeBeatData(rebuiltBlob);
+                const exactWebBpm = inspectBeatgrid(rebuiltBeat).exactAvgBpm || webRes.bpm;
+                issues.push({
+                  kind: 'bpm_mismatch',
+                  severity: webRes.confidence === 'high' ? 'error' : 'warn',
+                  label: `Web BPM: ${currentBpm.toFixed(2)} → ${exactWebBpm.toFixed(2)}`,
+                  detail: `Stored DB BPM (${currentBpm.toFixed(2)}) differs from web original BPM (${webRes.bpm} BPM${srcName}) — Beat 1 anchored at ${Math.round((anchorSample / targetSr) * 1000)}ms.`,
+                  fixable: true,
+                });
+                proposedBeat = rebuiltBeat;
+                proposedBeatBlob = rebuiltBlob;
+                proposedBpm = exactWebBpm;
+                proposedTrackBpm = exactWebBpm;
+              }
+            } else if (targetTotalSamples > 0) {
+              const rebuiltBlob = buildBeatData(targetSr, targetTotalSamples, webRes.bpm, 0);
+              const rebuiltBeat = decodeBeatData(rebuiltBlob);
+              const exactWebBpm = inspectBeatgrid(rebuiltBeat).exactAvgBpm || webRes.bpm;
+              issues.push({
+                kind: 'bpm_mismatch',
+                severity: 'warn',
+                label: `Web BPM: — → ${exactWebBpm.toFixed(2)}`,
+                detail: `Original BPM (${webRes.bpm} BPM${srcName}) found via web search.`,
+                fixable: true,
+              });
+              proposedBeat = rebuiltBeat;
+              proposedBeatBlob = rebuiltBlob;
+              proposedBpm = exactWebBpm;
+              proposedTrackBpm = exactWebBpm;
+            }
+          } else if (opts.bpmRestoreOnly && usableBeat && decodedBeat && currentBpm >= 42 && currentBpm < 88) {
+            // DB-only half-BPM candidate (<88 BPM without audio or web confirmation): prepare sample-locked x2 restore
+            // for user review (left unchecked in Authorize until confirmed or audio is attached)
+            const doubledBeat = rescaleBeatDataOctave(decodedBeat, 2);
+            const doubledBpm = Math.round(currentBpm * 2 * 1000) / 1000;
+            issues.push({
+              kind: 'half_bpm_error',
+              severity: 'warn',
+              label: `Suspected Half-BPM (×2): ${currentBpm.toFixed(2)} → ${doubledBpm.toFixed(2)}`,
+              detail: `Stored BPM (${currentBpm.toFixed(2)}) is below 88 BPM (DB-only check without audio or web match). Attach audio to verify kicks automatically, or tick Fix to restore ×2 (${doubledBpm.toFixed(2)} BPM) keeping Beat 1 sample-locked.`,
+              fixable: true,
+            });
+            proposedBeat = doubledBeat;
+            proposedBeatBlob = encodeBeatData(doubledBeat);
+            proposedBpm = doubledBpm;
+            proposedTrackBpm = doubledBpm;
+          } else if (!usableBeat && currentBpm > 0 && targetTotalSamples > 0) {
+            // Fallback DB-only missing beatgrid repair from BPM + duration
+            const fallbackBlob = buildBeatData(targetSr, targetTotalSamples, currentBpm, 0);
+            proposedBeatBlob = fallbackBlob;
+            proposedBeat = decodeBeatData(fallbackBlob);
+            proposedBpm = currentBpm;
+          }
         }
       }
     }
@@ -837,10 +1011,16 @@ export async function auditPlaylistTracks(
 
     const fixableIssues = issues.filter((it) => it.fixable);
     const warnOrErrIssues = issues.filter((it) => it.severity === 'error' || it.severity === 'warn');
+    const webBpmResult = webBpmById.get(t.id) || null;
+    const isUnconfirmedDbOnlyWarn =
+      !checkedWithAudio &&
+      issues.length > 0 &&
+      issues.every((i) => i.severity === 'warn' && i.kind === 'half_bpm_error');
+
     const status: AuditTrackResult['status'] =
       fixableIssues.length > 0 || warnOrErrIssues.length > 0
         ? 'needs_fix'
-        : !checkedWithAudio
+        : !checkedWithAudio && !webBpmResult?.found
         ? 'missing_audio'
         : 'ok';
 
@@ -883,12 +1063,15 @@ export async function auditPlaylistTracks(
       detectedKey,
       proposedKey,
       loudness,
+      webBpm: webBpmResult,
       authorize:
         canApplyFix &&
+        !isUnconfirmedDbOnlyWarn &&
         !(
           !checkedWithAudio &&
-          opts.bpmRestoreOnly &&
-          issues.every((i) => i.kind === 'half_bpm_error' && i.severity === 'warn')
+          webBpmResult?.found &&
+          webBpmResult.confidence === 'low' &&
+          issues.every((i) => i.kind === 'bpm_mismatch')
         ),
       authorizeSnapCues: opts.defaultSnapCues && Boolean(proposedQuickCuesBlob),
     });
@@ -1228,11 +1411,297 @@ export function buildOctaveBpmOverrideResult(
     detectedKey: existing?.detectedKey ?? null,
     proposedKey: existing?.proposedKey ?? null,
     loudness: existing?.loudness ?? null,
+    webBpm: existing?.webBpm ?? null,
     authorize: canApply,
     authorizeSnapCues:
       Boolean(proposedQuickCuesBlob) &&
       (existing?.authorizeSnapCues ?? Boolean(options?.defaultSnapCues)),
   };
 }
+
+/**
+ * Builds or updates an AuditTrackResult from a Web Original BPM lookup result.
+ * Uses exact sample-locked ×2 / ÷2 rescaling when the web BPM is an octave multiple of
+ * the current BPM, or rebuilds the grid anchored to Beat 1 when it's a different tempo.
+ */
+export function buildWebBpmOverrideResult(
+  lib: EngineLibrary,
+  track: TrackRow,
+  webRes: WebBpmResult,
+  existing?: AuditTrackResult | null,
+  playlistOrder = 1,
+  options?: {
+    respectBeatgridLock?: boolean;
+    hasAudio?: boolean;
+    defaultSnapCues?: boolean;
+    forceApply?: boolean;
+  }
+): AuditTrackResult {
+  const locked = Boolean(track.isBeatGridLocked && options?.respectBeatgridLock !== false);
+  const pd = lib.performanceData(track.id);
+  const decodedBeat =
+    existing?.beforeBeat ||
+    (pd?.beatData && pd.beatData.length > 0 ? decodeBeatData(pd.beatData) : null);
+  const decodedTrackData = pd?.trackData ? decodeTrackData(pd.trackData) : null;
+
+  const sr =
+    (decodedBeat?.sample_rate && decodedBeat.sample_rate > 0
+      ? decodedBeat.sample_rate
+      : decodedTrackData?.sample_rate) ||
+    track.sample_rate ||
+    44100;
+
+  const baseBeat = existing?.proposedBeat || decodedBeat;
+  const usableBeat = Boolean(baseBeat && baseBeat.grid && baseBeat.grid.length >= 2);
+  const currentBeatInfo = existing?.beforeInfo || inspectBeatgrid(decodedBeat);
+  const currentBpm =
+    existing?.currentBpm ||
+    (currentBeatInfo.exactAvgBpm > 0
+      ? currentBeatInfo.exactAvgBpm
+      : track.bpmAnalyzed > 0
+      ? track.bpmAnalyzed
+      : 0);
+
+  const dbTrackLenSec = trackDbLengthSec(track);
+  const bdLenSec = baseBeat && baseBeat.length > 0 ? baseBeat.length / sr : 0;
+  const tdLenSec =
+    decodedTrackData && decodedTrackData.length > 0
+      ? decodedTrackData.length / (decodedTrackData.sample_rate || sr)
+      : 0;
+  const durationSec = existing?.proposedDurationSec || bdLenSec || tdLenSec || dbTrackLenSec || 0;
+  const totalSamples =
+    baseBeat && baseBeat.length > 0 ? baseBeat.length : Math.round(durationSec * sr);
+
+  const currentOriginSample =
+    decodedBeat && decodedBeat.grid && decodedBeat.grid.length >= 2
+      ? Math.max(0, Math.round(fluidBeatToSample(decodedBeat, 0)))
+      : 0;
+  const currentOriginMs = existing?.currentOriginMs ?? Math.round((currentOriginSample / sr) * 1000);
+
+  const decodedOverview =
+    !existing && pd?.overviewWaveFormData
+      ? decodeOverviewWaveformData(pd.overviewWaveFormData)
+      : null;
+  const dbOverviewBands =
+    existing?.beforeBands ||
+    (decodedOverview ? energy.bandsFromOverviewWaveform(decodedOverview, sr, durationSec) : null);
+  const cueInfo = existing
+    ? { cues: existing.cues, bars: existing.beforeCueBars, totalActive: existing.cueCount }
+    : cuesToPreviewTuples(pd?.quickCues || null, sr, decodedBeat);
+
+  const baseIssues = (existing?.issues || []).filter(
+    (iss) =>
+      iss.kind !== 'half_bpm_error' &&
+      iss.kind !== 'double_bpm_error' &&
+      iss.kind !== 'bpm_mismatch'
+  );
+
+  if (!webRes.found || !webRes.bpm) {
+    return {
+      trackId: track.id,
+      playlistOrder: existing?.playlistOrder ?? playlistOrder,
+      title: existing?.title || track.title || track.filename || `Track #${track.id}`,
+      artist: existing?.artist || track.artist || '',
+      hasAudio: existing?.hasAudio ?? Boolean(options?.hasAudio),
+      checkedWithAudio: existing?.checkedWithAudio ?? false,
+      isBeatGridLocked: Boolean(track.isBeatGridLocked),
+      status: existing?.status ?? (options?.hasAudio ? 'ok' : 'missing_audio'),
+      issues: existing?.issues ?? [],
+      canApplyFix: existing?.canApplyFix ?? false,
+      currentBpm,
+      proposedBpm: existing?.proposedBpm ?? currentBpm,
+      currentOriginMs,
+      proposedOriginMs: existing?.proposedOriginMs ?? currentOriginMs,
+      phaseDeltaMs: existing?.phaseDeltaMs ?? 0,
+      currentDurationSec: existing?.currentDurationSec || durationSec,
+      proposedDurationSec: durationSec,
+      beforeBeat: decodedBeat,
+      proposedBeat: existing?.proposedBeat ?? decodedBeat,
+      beforeBands: dbOverviewBands,
+      proposedBands: existing?.proposedBands || dbOverviewBands,
+      beforeInfo: currentBeatInfo,
+      proposedInfo: existing?.proposedInfo ?? currentBeatInfo,
+      cues: cueInfo.cues,
+      proposedCues: existing?.proposedCues ?? cueInfo.cues,
+      beforeCueBars: cueInfo.bars,
+      proposedCueBars: existing?.proposedCueBars ?? cueInfo.bars,
+      cueCount: cueInfo.totalActive,
+      proposedBeatBlob: existing?.proposedBeatBlob ?? null,
+      proposedOverviewBlob: existing?.proposedOverviewBlob ?? null,
+      proposedTrackDataBlob: existing?.proposedTrackDataBlob ?? null,
+      proposedQuickCuesBlob: existing?.proposedQuickCuesBlob ?? null,
+      proposedLengthSec: existing?.proposedLengthSec ?? null,
+      proposedTrackBpm: existing?.proposedTrackBpm ?? null,
+      currentKey: existing?.currentKey ?? (track.key ?? null),
+      detectedKey: existing?.detectedKey ?? null,
+      proposedKey: existing?.proposedKey ?? null,
+      loudness: existing?.loudness ?? null,
+      webBpm: webRes,
+      authorize: existing?.authorize ?? false,
+      authorizeSnapCues: existing?.authorizeSnapCues ?? false,
+    };
+  }
+
+  const targetBpm = webRes.bpm;
+  const srcName = webRes.sources[0]?.title ? ` (${webRes.sources[0].title})` : '';
+  const ratio = currentBpm > 20 ? targetBpm / currentBpm : 0;
+  const isHalf = currentBpm > 20 && Math.abs(ratio - 2) <= 0.05;
+  const isDouble = currentBpm > 20 && Math.abs(ratio - 0.5) <= 0.05;
+  const isAlreadyMatching =
+    !options?.forceApply && currentBpm > 20 && Math.abs(targetBpm - currentBpm) < 0.75;
+
+  if (locked || isAlreadyMatching || totalSamples <= 0) {
+    if (locked && !isAlreadyMatching) {
+      if (!baseIssues.some((i) => i.kind === 'locked_beatgrid')) {
+        baseIssues.unshift({
+          kind: 'locked_beatgrid',
+          severity: 'info',
+          label: `Locked (Web: ${targetBpm} BPM)`,
+          detail: `Web lists ${targetBpm} BPM${srcName} vs locked DB ${currentBpm.toFixed(2)} BPM — unlock beatgrid first to apply.`,
+          fixable: false,
+        });
+      }
+    }
+    return {
+      trackId: track.id,
+      playlistOrder: existing?.playlistOrder ?? playlistOrder,
+      title: existing?.title || track.title || track.filename || `Track #${track.id}`,
+      artist: existing?.artist || track.artist || '',
+      hasAudio: existing?.hasAudio ?? Boolean(options?.hasAudio),
+      checkedWithAudio: existing?.checkedWithAudio ?? false,
+      isBeatGridLocked: Boolean(track.isBeatGridLocked),
+      status: baseIssues.some((i) => i.severity === 'error' || i.severity === 'warn') ? 'needs_fix' : 'ok',
+      issues: baseIssues,
+      canApplyFix: Boolean(
+        existing?.proposedOverviewBlob ||
+          existing?.proposedTrackDataBlob ||
+          existing?.proposedLengthSec ||
+          (existing && existing.proposedKey !== null)
+      ),
+      currentBpm,
+      proposedBpm: currentBpm,
+      currentOriginMs,
+      proposedOriginMs: currentOriginMs,
+      phaseDeltaMs: existing?.phaseDeltaMs ?? 0,
+      currentDurationSec: existing?.currentDurationSec || durationSec,
+      proposedDurationSec: durationSec,
+      beforeBeat: decodedBeat,
+      proposedBeat: decodedBeat,
+      beforeBands: dbOverviewBands,
+      proposedBands: existing?.proposedBands || dbOverviewBands,
+      beforeInfo: currentBeatInfo,
+      proposedInfo: currentBeatInfo,
+      cues: cueInfo.cues,
+      proposedCues: cueInfo.cues,
+      beforeCueBars: cueInfo.bars,
+      proposedCueBars: cueInfo.bars,
+      cueCount: cueInfo.totalActive,
+      proposedBeatBlob: null,
+      proposedOverviewBlob: existing?.proposedOverviewBlob ?? null,
+      proposedTrackDataBlob: existing?.proposedTrackDataBlob ?? null,
+      proposedQuickCuesBlob: null,
+      proposedLengthSec: existing?.proposedLengthSec ?? null,
+      proposedTrackBpm: null,
+      currentKey: existing?.currentKey ?? (track.key ?? null),
+      detectedKey: existing?.detectedKey ?? null,
+      proposedKey: existing?.proposedKey ?? null,
+      loudness: existing?.loudness ?? null,
+      webBpm: webRes,
+      authorize: false,
+      authorizeSnapCues: false,
+    };
+  }
+
+  let nextBeat: BeatData;
+  let nextBeatBlob: Uint8Array;
+  if (isHalf && usableBeat && baseBeat) {
+    nextBeat = rescaleBeatDataOctave(baseBeat, 2);
+    nextBeatBlob = encodeBeatData(nextBeat);
+  } else if (isDouble && usableBeat && baseBeat) {
+    nextBeat = rescaleBeatDataOctave(baseBeat, 0.5);
+    nextBeatBlob = encodeBeatData(nextBeat);
+  } else {
+    nextBeatBlob = buildBeatData(sr, totalSamples, targetBpm, currentOriginSample);
+    nextBeat = decodeBeatData(nextBeatBlob);
+  }
+
+  const nextInfo = inspectBeatgrid(nextBeat);
+  const nextBpmExact = nextInfo.exactAvgBpm || targetBpm;
+  const nextOriginMs = Math.round((fluidBeatToSample(nextBeat, 0) / sr) * 1000);
+
+  baseIssues.unshift({
+    kind: isHalf ? 'half_bpm_error' : isDouble ? 'double_bpm_error' : 'bpm_mismatch',
+    severity: isHalf || isDouble || webRes.confidence === 'high' ? 'error' : 'warn',
+    label: isHalf
+      ? `Half-BPM (Web ×2): ${currentBpm.toFixed(2)} → ${nextBpmExact.toFixed(2)}`
+      : isDouble
+      ? `Double-BPM (Web ÷2): ${currentBpm.toFixed(2)} → ${nextBpmExact.toFixed(2)}`
+      : `Web BPM: ${currentBpm > 0 ? currentBpm.toFixed(2) : '—'} → ${nextBpmExact.toFixed(2)}`,
+    detail: isHalf
+      ? `Web original BPM is ${targetBpm} BPM${srcName} (DB was halved at ${currentBpm.toFixed(2)}) — sample-locked ×2 restore ready.`
+      : isDouble
+      ? `Web original BPM is ${targetBpm} BPM${srcName} (DB was doubled at ${currentBpm.toFixed(2)}) — sample-locked ÷2 restore ready.`
+      : `Original published BPM found on web: ${targetBpm} BPM${srcName} (Beat 1 anchored at ${nextOriginMs}ms).`,
+    fixable: true,
+  });
+
+  const proposedQuickCuesBlob =
+    cueInfo.totalActive > 0
+      ? buildRealignedQuickCuesBlob(pd?.quickCues || null, decodedBeat, nextBeat, sr, sr)
+      : null;
+  const proposedCueInfo =
+    proposedQuickCuesBlob
+      ? cuesToPreviewTuples(proposedQuickCuesBlob, sr, nextBeat)
+      : cueInfo.totalActive > 0
+      ? cuesToPreviewTuples(pd?.quickCues || null, sr, nextBeat)
+      : null;
+
+  return {
+    trackId: track.id,
+    playlistOrder: existing?.playlistOrder ?? playlistOrder,
+    title: existing?.title || track.title || track.filename || `Track #${track.id}`,
+    artist: existing?.artist || track.artist || '',
+    hasAudio: existing?.hasAudio ?? Boolean(options?.hasAudio),
+    checkedWithAudio: existing?.checkedWithAudio ?? false,
+    isBeatGridLocked: Boolean(track.isBeatGridLocked),
+    status: 'needs_fix',
+    issues: baseIssues,
+    canApplyFix: true,
+    currentBpm,
+    proposedBpm: nextBpmExact,
+    currentOriginMs,
+    proposedOriginMs: nextOriginMs,
+    phaseDeltaMs: existing?.phaseDeltaMs ?? 0,
+    currentDurationSec: existing?.currentDurationSec || durationSec,
+    proposedDurationSec: durationSec,
+    beforeBeat: decodedBeat,
+    proposedBeat: nextBeat,
+    beforeBands: dbOverviewBands,
+    proposedBands: existing?.proposedBands || dbOverviewBands,
+    beforeInfo: currentBeatInfo,
+    proposedInfo: nextInfo,
+    cues: cueInfo.cues,
+    proposedCues: proposedCueInfo ? proposedCueInfo.cues : cueInfo.cues,
+    beforeCueBars: cueInfo.bars,
+    proposedCueBars: proposedCueInfo ? proposedCueInfo.bars : cueInfo.bars,
+    cueCount: cueInfo.totalActive,
+    proposedBeatBlob: nextBeatBlob,
+    proposedOverviewBlob: existing?.proposedOverviewBlob ?? null,
+    proposedTrackDataBlob: existing?.proposedTrackDataBlob ?? null,
+    proposedQuickCuesBlob,
+    proposedLengthSec: existing?.proposedLengthSec ?? null,
+    proposedTrackBpm: nextBpmExact,
+    currentKey: existing?.currentKey ?? (track.key ?? null),
+    detectedKey: existing?.detectedKey ?? null,
+    proposedKey: existing?.proposedKey ?? null,
+    loudness: existing?.loudness ?? null,
+    webBpm: webRes,
+    authorize: isHalf || isDouble || webRes.confidence !== 'low' || Boolean(options?.forceApply),
+    authorizeSnapCues:
+      Boolean(proposedQuickCuesBlob) &&
+      (existing?.authorizeSnapCues ?? Boolean(options?.defaultSnapCues)),
+  };
+}
+
 
 

@@ -7,9 +7,11 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  ExternalLink,
   FileAudio,
   Folder,
   FolderOpen,
+  Globe,
   ListMusic,
   Lock,
   MinusSquare,
@@ -30,7 +32,9 @@ import {
   applyAuthorizedAuditFixesAsync,
   auditPlaylistTracks,
   buildOctaveBpmOverrideResult,
+  buildWebBpmOverrideResult,
 } from '../core/beatgridWaveformAudit';
+import { lookupWebBpmsBatch } from '../core/webBpmSearch';
 import * as autocue from '../core/autocue';
 import { fluidBeatToSample, inspectBeatgrid } from '../core/djayPro';
 import * as energy from '../core/energy';
@@ -127,6 +131,7 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
     checkKey: true,
     checkLoudness: true,
     defaultSnapCues: false,
+    searchWebBpm: true,
   });
 
   // Track checkboxes (usable both BEFORE scanning and AFTER scanning for files, checks, unlocks, fixes)
@@ -640,10 +645,15 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
     setScanProgress({
       done: 0,
       total: scanList.length,
-      detail: 'Analyzing audio tempo & detecting half/double BPMs...',
+      detail:
+        opts.searchWebBpm !== false
+          ? 'Searching web original BPMs & analyzing audio tempo...'
+          : 'Analyzing audio tempo & detecting half/double BPMs...',
     });
     onStatus(
-      `Analyzing BPM across ${scanList.length} track(s) in ${selectedPlaylistName} to restore original tempos...`
+      `Analyzing BPM across ${scanList.length} track(s) in ${selectedPlaylistName}${
+        opts.searchWebBpm !== false ? ' (with web original BPM search)' : ''
+      }...`
     );
 
     try {
@@ -658,6 +668,7 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
           defaultSnapCues: opts.defaultSnapCues,
           respectBeatgridLock: cfg ? cfg.respect_beatgrid_lock !== false : true,
           bpmRestoreOnly: true,
+          searchWebBpm: opts.searchWebBpm !== false,
         },
         audioSources,
         (done, total, detail) => setScanProgress({ done, total, detail }),
@@ -690,17 +701,157 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
       const halfCount = auditOut.filter((r) =>
         r.issues.some((i) => i.kind === 'half_bpm_error')
       ).length;
+      const webMatched = auditOut.filter((r) => r.webBpm?.found).length;
       const bpmIssues = auditOut.filter((r) => r.canApplyFix).length;
       onStatus(
         cancelScanRef.current
           ? `BPM analysis stopped after ${auditOut.length} track(s).`
           : bpmIssues > 0
-          ? `BPM Restore ready: ${bpmIssues} track(s) need BPM correction (${halfCount} half-BPM detected). Review & click Authorize & Fix.`
-          : `BPM check complete: all ${auditOut.length} track(s) match their original audio BPM.`
+          ? `BPM Restore ready: ${bpmIssues} track(s) need BPM correction (${halfCount} half-BPM${
+              webMatched > 0 ? `, ${webMatched} web-verified` : ''
+            }). Review & click Authorize & Fix.`
+          : `BPM check complete: all ${auditOut.length} track(s) match their original BPM${
+              webMatched > 0 ? ` (${webMatched} web-verified)` : ''
+            }.`
       );
     } finally {
       setScanning(false);
     }
+  };
+
+  const handleSearchWebBpm = async (explicitIds?: number[], forceRefresh = false) => {
+    if (!lib) {
+      onAlert('Web Original BPM Search', 'Load your Engine DJ database first.', 'warning');
+      return;
+    }
+    const scanList =
+      explicitIds && explicitIds.length > 0
+        ? targetTracks.filter((t) => explicitIds.includes(t.id))
+        : checkedInPlaylistIds.length > 0
+        ? targetTracks.filter((t) => checkedIds.has(t.id))
+        : targetTracks;
+
+    if (!scanList.length) {
+      onAlert('No Tracks Selected', 'Select a playlist or tick tracks to search original BPM on the web.', 'info');
+      return;
+    }
+
+    const respectLock = cfg ? cfg.respect_beatgrid_lock !== false : true;
+    const isSubset =
+      Boolean(explicitIds && explicitIds.length > 0) ||
+      (results.length > 0 && checkedInPlaylistIds.length > 0);
+    const existingById = new Map(results.map((r) => [r.trackId, r]));
+
+    setScanning(true);
+    cancelScanRef.current = false;
+    setScanProgress({
+      done: 0,
+      total: scanList.length,
+      detail: 'Searching web for original track BPMs...',
+    });
+    onStatus(`Searching web for original BPM of ${scanList.length} track(s)...`);
+
+    try {
+      const webMap = await lookupWebBpmsBatch(scanList, {
+        forceRefresh,
+        shouldStop: () => cancelScanRef.current,
+        onProgress: (done, total, detail) => setScanProgress({ done, total, detail }),
+      });
+
+      const updatedRows: AuditTrackResult[] = [];
+      let foundCount = 0;
+      let fixableCount = 0;
+      let firstError: string | null = null;
+
+      scanList.forEach((t, idx) => {
+        const webRes = webMap.get(t.id);
+        if (!webRes) return;
+        if (webRes.found && webRes.bpm) foundCount++;
+        if (!firstError && webRes.error) firstError = webRes.error;
+        const built = buildWebBpmOverrideResult(
+          lib,
+          t,
+          webRes,
+          existingById.get(t.id) || null,
+          idx + 1,
+          {
+            respectBeatgridLock: respectLock,
+            hasAudio: trackReadyMap.get(t.id) ?? false,
+            defaultSnapCues: opts.defaultSnapCues,
+          }
+        );
+        if (built.canApplyFix) fixableCount++;
+        updatedRows.push(built);
+      });
+
+      if (updatedRows.length > 0) {
+        if (isSubset && results.length > 0) {
+          const byId = new Map(updatedRows.map((r) => [r.trackId, r]));
+          setResults((prev) => {
+            const merged = prev.map((r) => byId.get(r.trackId) || r);
+            const prevIds = new Set(prev.map((r) => r.trackId));
+            for (const nr of updatedRows) {
+              if (!prevIds.has(nr.trackId)) merged.push(nr);
+            }
+            return merged;
+          });
+          setActiveTrackId(updatedRows[0].trackId);
+          setInspectorHidden(false);
+          if (updatedRows.some((r) => r.canApplyFix)) setCompareMode('proposed');
+        } else {
+          setResults(updatedRows);
+          const anyIssues = updatedRows.filter((r) => r.status === 'needs_fix');
+          if (anyIssues.length > 0) {
+            setFilterMode('issues');
+            setActiveTrackId(anyIssues[0].trackId);
+            setCompareMode('proposed');
+          } else {
+            setFilterMode('all');
+            setActiveTrackId(updatedRows[0].trackId);
+          }
+        }
+      }
+
+      if (firstError && foundCount === 0) {
+        onStatus(`Web BPM search could not complete: ${firstError}`);
+      } else {
+        onStatus(
+          cancelScanRef.current
+            ? `Web BPM search stopped after ${updatedRows.length} track(s) (${foundCount} found).`
+            : `Web BPM search complete: found original BPM for ${foundCount}/${updatedRows.length} track(s)${
+                fixableCount > 0 ? ` — ${fixableCount} BPM fix(es) staged for authorization` : ' — all matched DB BPM'
+              }.`
+        );
+      }
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handleApplyWebBpm = (trackId: number) => {
+    if (!lib || scanning || applying) return;
+    const existing = results.find((r) => r.trackId === trackId);
+    const track = rowsById.get(trackId);
+    if (!existing?.webBpm?.found || !existing.webBpm.bpm || !track) return;
+    const respectLock = cfg ? cfg.respect_beatgrid_lock !== false : true;
+    const next = buildWebBpmOverrideResult(
+      lib,
+      track,
+      existing.webBpm,
+      existing,
+      existing.playlistOrder,
+      {
+        respectBeatgridLock: respectLock,
+        hasAudio: existing.hasAudio,
+        defaultSnapCues: opts.defaultSnapCues,
+        forceApply: true,
+      }
+    );
+    setResults((prev) => prev.map((r) => (r.trackId === trackId ? next : r)));
+    setCompareMode('proposed');
+    onStatus(
+      `Staged Web Original BPM (${next.proposedBpm.toFixed(2)} BPM) for "${track.title || track.filename}". Click Authorize & Fix to save to m.db.`
+    );
   };
 
   const handleOctaveBpmAdjust = (trackIds: number[], factor: 2 | 0.5) => {
@@ -1553,6 +1704,24 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
           </label>
           <label
             {...infoTip(
+              'Search Web for Original BPM',
+              'Looks up each track’s official original BPM on the web (Beatport, Tunebat, SongBPM, etc.) during BPM checks to catch halved/doubled or wrong tempos—even without local audio files attached.'
+            )}
+            className="flex items-start gap-2 text-[12px] text-[#141b26] dark:text-slate-200 cursor-pointer"
+          >
+            <input
+              type="checkbox"
+              checked={opts.searchWebBpm !== false}
+              disabled={scanning || applying}
+              onChange={(e) =>
+                setOpts((o) => ({ ...o, searchWebBpm: e.target.checked }))
+              }
+              className="mt-0.5 accent-[#0891b2]"
+            />
+            <span>Search web for original track BPM (verifies half/double BPM)</span>
+          </label>
+          <label
+            {...infoTip(
               'Re-Align Hot Cues',
               'Offers an optional per-track checkbox to snap existing hot cues onto the corrected beatgrid bars when Beat 1 phase or BPM was shifted.'
             )}
@@ -1620,7 +1789,7 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                 onClick={() => void handleStartBpmRestoreScan()}
                 {...infoTip(
                   'Analyze & Restore Original BPM',
-                  'Analyzes real audio beat transients (and flags <88 BPM DB-only tracks) to detect halved (×2), doubled (÷2), or wrong BPMs and restore them back to their true original BPM.'
+                  'Analyzes real audio beat transients and searches the web for each track’s original published BPM to detect and restore halved (×2), doubled (÷2), or wrong BPMs.'
                 )}
                 className="w-full py-1.5 rounded bg-[#f0f9ff] dark:bg-cyan-950/60 hover:bg-[#e0f2fe] dark:hover:bg-cyan-900/70 disabled:opacity-45 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-200 text-[12px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
               >
@@ -1628,6 +1797,21 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                 {checkedInPlaylistIds.length > 0
                   ? `Analyze & Restore BPM (${checkedInPlaylistIds.length})`
                   : `Analyze & Restore BPM (${targetTracks.length})`}
+              </button>
+              <button
+                type="button"
+                disabled={!lib || applying || scanButtonCount === 0}
+                onClick={() => void handleSearchWebBpm()}
+                {...infoTip(
+                  'Search Web for Original BPM',
+                  'Searches online DJ & music databases (Beatport, Tunebat, SongBPM, etc.) for the original published BPM of your selected tracks and stages sample-locked repairs without needing audio files.'
+                )}
+                className="w-full py-1.5 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 disabled:opacity-45 border border-[#cbd5e1] dark:border-slate-600 text-[#1e293b] dark:text-slate-100 text-[12px] font-medium flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <Globe size={13} className="text-[#0891b2] dark:text-cyan-400" />
+                {checkedInPlaylistIds.length > 0
+                  ? `Search Web BPM (${checkedInPlaylistIds.length})`
+                  : `Search Web BPM (${targetTracks.length})`}
               </button>
               {results.length > 0 && checkedInPlaylistIds.length > 0 && (
                 <button
@@ -2011,6 +2195,19 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
               >
                 <RotateCcw size={11} />
                 Analyze &amp; Restore BPM ({checkedInPlaylistIds.length})
+              </button>
+              <button
+                type="button"
+                disabled={scanning || applying}
+                onClick={() => void handleSearchWebBpm(checkedInPlaylistIds)}
+                {...infoTip(
+                  'Search Web Original BPM for Selected Tracks',
+                  'Looks up the published original BPM on the web for all bulk-selected tracks and stages fixes for any halved, doubled, or mismatched BPMs.'
+                )}
+                className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-cyan-900/60 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-200 font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-40 whitespace-nowrap"
+              >
+                <Globe size={11} />
+                Search Web BPM ({checkedInPlaylistIds.length})
               </button>
               <button
                 type="button"
@@ -2519,21 +2716,42 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                         )}
                       </div>
 
-                      {/* BPM Now -> Fix */}
-                      <div className="text-right pr-2 font-mono-num text-[11.5px]">
-                        {Math.abs(r.proposedBpm - r.currentBpm) >= 0.04 && r.canApplyFix ? (
-                          <span>
-                            <span className="text-[#dc2626] dark:text-red-400 line-through mr-1">
-                              {r.currentBpm > 0 ? r.currentBpm.toFixed(2) : '?'}
+                      {/* BPM Now -> Fix (+ Web original reference) */}
+                      <div className="text-right pr-2 font-mono-num text-[11.5px] leading-tight">
+                        <div>
+                          {Math.abs(r.proposedBpm - r.currentBpm) >= 0.04 && r.canApplyFix ? (
+                            <span>
+                              <span className="text-[#dc2626] dark:text-red-400 line-through mr-1">
+                                {r.currentBpm > 0 ? r.currentBpm.toFixed(2) : '?'}
+                              </span>
+                              <span className="text-[#059669] dark:text-emerald-400 font-semibold">
+                                {r.proposedBpm.toFixed(2)}
+                              </span>
                             </span>
-                            <span className="text-[#059669] dark:text-emerald-400 font-semibold">
-                              {r.proposedBpm.toFixed(2)}
-                            </span>
-                          </span>
-                        ) : r.currentBpm > 0 ? (
-                          <span>{r.currentBpm.toFixed(2)}</span>
-                        ) : (
-                          <span className="text-[#94a3b8] dark:text-slate-500">—</span>
+                          ) : r.currentBpm > 0 ? (
+                            <span>{r.currentBpm.toFixed(2)}</span>
+                          ) : (
+                            <span className="text-[#94a3b8] dark:text-slate-500">—</span>
+                          )}
+                        </div>
+                        {r.webBpm?.found && r.webBpm.bpm && (
+                          <div
+                            {...infoTip(
+                              `Web Original BPM: ${r.webBpm.bpm} BPM`,
+                              [
+                                r.webBpm.matchedArtist || r.webBpm.matchedTitle
+                                  ? `Matched: ${[r.webBpm.matchedArtist, r.webBpm.matchedTitle].filter(Boolean).join(' - ')}`
+                                  : null,
+                                r.webBpm.note || null,
+                                r.webBpm.sources[0]?.title ? `Source: ${r.webBpm.sources[0].title}` : null,
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')
+                            )}
+                            className="text-[9.5px] text-[#0891b2] dark:text-cyan-400 truncate"
+                          >
+                            Web {r.webBpm.bpm}
+                          </div>
                         )}
                       </div>
 
@@ -2554,8 +2772,12 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                       <div className="min-w-0 pr-2 flex flex-wrap gap-1 items-center overflow-hidden">
                         {r.issues.length === 0 ? (
                           <span className="text-[11px] text-[#059669] dark:text-emerald-400 truncate">
-                            {r.checkedWithAudio
+                            {r.checkedWithAudio && r.webBpm?.found
+                              ? `Beatgrid, waveform & web BPM (${r.webBpm.bpm}) verified`
+                              : r.checkedWithAudio
                               ? 'Beatgrid & waveform accurate'
+                              : r.webBpm?.found
+                              ? `BPM verified via web (${r.webBpm.bpm} BPM)`
                               : 'DB structure OK (attach audio to verify kicks)'}
                           </span>
                         ) : (
@@ -2693,6 +2915,19 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                   <button
                     type="button"
                     disabled={scanning || applying}
+                    onClick={() => void handleSearchWebBpm([inspectedResult.trackId], Boolean(inspectedResult.webBpm))}
+                    {...infoTip(
+                      'Search Web for Original BPM',
+                      'Searches online music & DJ databases for this track’s published original BPM.'
+                    )}
+                    className="px-2 py-0.5 border-l border-[#cbd5e1] dark:border-slate-600 bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 text-[#0c4a6e] dark:text-cyan-300 font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap disabled:opacity-40"
+                  >
+                    <Globe size={10} />
+                    Web BPM
+                  </button>
+                  <button
+                    type="button"
+                    disabled={scanning || applying}
                     onClick={() => handleOctaveBpmAdjust([inspectedResult.trackId], 2)}
                     {...infoTip(
                       'Double BPM (×2)',
@@ -2760,6 +2995,77 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                 </button>
               </div>
             </div>
+
+            {inspectedResult.webBpm && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] bg-[#f0f9ff] dark:bg-cyan-950/35 border border-[#7dd3fc] dark:border-cyan-800/80 rounded px-2.5 py-1 text-[#0c4a6e] dark:text-cyan-200">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
+                  <span className="inline-flex items-center gap-1 font-semibold">
+                    <Globe size={11} className="text-[#0891b2] dark:text-cyan-400 shrink-0" />
+                    {inspectedResult.webBpm.found && inspectedResult.webBpm.bpm ? (
+                      <>
+                        Web Original BPM:{' '}
+                        <strong className="font-mono-num text-[#0369a1] dark:text-cyan-300">
+                          {inspectedResult.webBpm.bpm} BPM
+                        </strong>{' '}
+                        <span className="text-[10px] font-normal opacity-80">
+                          ({inspectedResult.webBpm.confidence} confidence
+                          {inspectedResult.webBpm.genre ? ` · ${inspectedResult.webBpm.genre}` : ''})
+                        </span>
+                      </>
+                    ) : inspectedResult.webBpm.error ? (
+                      <span className="text-[#b45309] dark:text-amber-300">
+                        Web BPM lookup unavailable: {inspectedResult.webBpm.error}
+                      </span>
+                    ) : (
+                      <span>
+                        Web BPM: No verified listing found
+                        {inspectedResult.webBpm.note ? ` (${inspectedResult.webBpm.note})` : ''}
+                      </span>
+                    )}
+                  </span>
+                  {inspectedResult.webBpm.found &&
+                    (inspectedResult.webBpm.matchedArtist || inspectedResult.webBpm.matchedTitle) && (
+                      <span className="text-[10.5px] opacity-85 truncate max-w-[300px]">
+                        Match:{' '}
+                        {[inspectedResult.webBpm.matchedArtist, inspectedResult.webBpm.matchedTitle]
+                          .filter(Boolean)
+                          .join(' – ')}
+                      </span>
+                    )}
+                  {inspectedResult.webBpm.sources.length > 0 && (
+                    <span className="inline-flex flex-wrap items-center gap-1.5 text-[10.5px]">
+                      <span className="opacity-75">Sources:</span>
+                      {inspectedResult.webBpm.sources.slice(0, 3).map((src, sIdx) => (
+                        <a
+                          key={sIdx}
+                          href={src.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                          className="inline-flex items-center gap-0.5 underline hover:text-[#0891b2] dark:hover:text-cyan-100"
+                        >
+                          {src.title}
+                          <ExternalLink size={9} />
+                        </a>
+                      ))}
+                    </span>
+                  )}
+                </div>
+                {inspectedResult.webBpm.found &&
+                  inspectedResult.webBpm.bpm &&
+                  !inspectedResult.isBeatGridLocked &&
+                  Math.abs(inspectedResult.webBpm.bpm - inspectedResult.proposedBpm) >= 0.4 && (
+                    <button
+                      type="button"
+                      disabled={scanning || applying}
+                      onClick={() => handleApplyWebBpm(inspectedResult.trackId)}
+                      className="px-2 py-0.5 rounded bg-[#0891b2] hover:bg-[#0e7490] text-white text-[10.5px] font-semibold cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40"
+                    >
+                      Apply {inspectedResult.webBpm.bpm} BPM
+                    </button>
+                  )}
+              </div>
+            )}
 
             {(inspectedResult.detectedKey || inspectedResult.loudness) && (
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono-num bg-[#f0f9ff] dark:bg-cyan-950/30 border border-[#bae6fd] dark:border-cyan-800/70 rounded px-2.5 py-1 text-[#0c4a6e] dark:text-cyan-200">
@@ -2900,11 +3206,24 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                       onClick={() => void handleStartBpmRestoreScan([preScanInspector.track.id])}
                       {...infoTip(
                         'Analyze Original BPM',
-                        'Analyzes this track’s audio transients to restore its true original BPM.'
+                        'Analyzes this track’s audio transients and searches the web to restore its true original BPM.'
                       )}
                       className="px-2 py-0.5 bg-[#f0f9ff] dark:bg-cyan-950/60 hover:bg-[#e0f2fe] dark:hover:bg-cyan-900/70 text-[#0c4a6e] dark:text-cyan-200 font-medium cursor-pointer whitespace-nowrap disabled:opacity-40"
                     >
                       Analyze BPM
+                    </button>
+                    <button
+                      type="button"
+                      disabled={scanning || applying}
+                      onClick={() => void handleSearchWebBpm([preScanInspector.track.id])}
+                      {...infoTip(
+                        'Search Web for Original BPM',
+                        'Looks up this track’s original published BPM on the web and stages a fix if your Engine DJ DB BPM differs.'
+                      )}
+                      className="px-2 py-0.5 border-l border-[#cbd5e1] dark:border-slate-600 bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 text-[#0c4a6e] dark:text-cyan-300 font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap disabled:opacity-40"
+                    >
+                      <Globe size={10} />
+                      Web BPM
                     </button>
                     <button
                       type="button"
