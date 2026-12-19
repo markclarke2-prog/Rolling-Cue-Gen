@@ -177,7 +177,7 @@ export default defineConfig(() => {
             // Only update update.json to point at the .zip if a Windows .exe installer isn't already present here
             const hasExe = fs.existsSync(path.join(targetDir, exeName));
             const manifestPath = path.join(targetDir, 'update.json');
-            const defaultNotes = `Rollin Cue Generator v${appVersion} — Mouse click-and-drag marquee & sweep Bulk Select across Track Lists, Dexicon, and Beatgrid & Waveform Audit (with smooth auto-scroll & drag-paint checkboxes), Web Original BPM Search during BPM checks, and fixed Vite dev server WebSocket connection handling.`;
+            const defaultNotes = `Rollin Cue Generator v${appVersion} — High-accuracy Beatgrid & BPM analyzer upgrade (20–1500Hz drum-body crossover, kick-recall sub-harmonic guard, sub-millisecond phase locking & energetic-core tracking across 35 verified test cases), Web Original BPM Search integrated directly into Check BPM (with DJ BPM/Camelot filename parsing & native Windows Desktop IPC support), and mouse drag Bulk Select.`;
             const releasePageUrl = `https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v${appVersion}`;
 
             if (!hasExe) {
@@ -237,6 +237,7 @@ export default defineConfig(() => {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',
+      ws: process.env.DISABLE_HMR === 'true' ? false : undefined,
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
     },

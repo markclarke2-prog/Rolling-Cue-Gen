@@ -71,4 +71,5 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('library:newFilesDetected', handler);
     return () => ipcRenderer.removeListener('library:newFilesDetected', handler);
   },
+  lookupWebBpm: (tracks) => ipcRenderer.invoke('bpm:lookupWeb', { tracks }),
 });

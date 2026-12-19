@@ -142,6 +142,32 @@ export interface ElectronEngineAPI {
   onWatchFilesDetected?: (
     cb: (payload: { folderPath: string; files: { path: string; filename: string }[] }) => void
   ) => () => void;
+  lookupWebBpm?: (
+    tracks: Array<{
+      id: number;
+      title?: string;
+      artist?: string;
+      remixer?: string;
+      album?: string;
+      filename?: string;
+      currentBpm?: number;
+    }>
+  ) => Promise<{
+    results?: Array<{
+      trackId: number;
+      found: boolean;
+      bpm: number | null;
+      confidence: 'high' | 'medium' | 'low';
+      matchedArtist?: string;
+      matchedTitle?: string;
+      genre?: string;
+      note?: string;
+      sources: Array<{ title: string; url: string }>;
+      cached?: boolean;
+      error?: string;
+    }>;
+    error?: string;
+  }>;
 }
 
 declare global {

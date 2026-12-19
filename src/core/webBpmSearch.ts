@@ -24,7 +24,7 @@ interface CacheEntry {
   data: Omit<WebBpmResult, 'trackId' | 'cached'>;
 }
 
-const STORAGE_KEY = 'rcg_web_bpm_cache_v1';
+const STORAGE_KEY = 'rcg_web_bpm_cache_v2';
 const FOUND_TTL_MS = 1000 * 60 * 60 * 24 * 14; // 14 days
 const MISS_TTL_MS = 1000 * 60 * 20; // 20 minutes
 const MAX_CACHE_ENTRIES = 500;
@@ -33,13 +33,19 @@ let memoryCache: Map<string, CacheEntry> | null = null;
 
 function cleanPart(raw?: string): string {
   if (!raw) return '';
-  return raw
+  let s = raw
     .replace(/\.(mp3|wav|flac|aiff|aif|m4a|ogg|aac|alac|opus|wma)$/i, '')
-    .replace(/^\s*\d{1,3}\s*[-._)]\s+/, '')
     .replace(/_/g, ' ')
     .replace(/\s+/g, ' ')
-    .trim()
-    .toLowerCase();
+    .trim();
+  for (let i = 0; i < 3; i++) {
+    const prev = s;
+    s = s
+      .replace(/^\s*(?:\[[^\]]{1,24}\]|\(\d{2,3}(?:\.\d+)?\s*(?:bpm)?\)|\(\d{1,2}[ABmd]\))\s*[-–—._)]*\s*/i, '')
+      .replace(/^\s*(?:\d{1,3}(?:\.\d+)?\s*(?:bpm)?|\d{1,2}[ABmd])\s*[-–—._)]\s+/i, '');
+    if (s === prev) break;
+  }
+  return s.replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
 export function trackWebCacheKey(track: TrackRow): string {
@@ -134,6 +140,10 @@ export async function lookupWebBpmsBatch(
 
   const chunkSize = 3;
   let dirtyCache = false;
+  const desktopLookup =
+    typeof window !== 'undefined' && typeof window.electronAPI?.lookupWebBpm === 'function'
+      ? window.electronAPI.lookupWebBpm
+      : null;
 
   for (let i = 0; i < uncached.length; i += chunkSize) {
     if (options?.shouldStop?.()) break;
@@ -146,30 +156,51 @@ export async function lookupWebBpmsBatch(
       `Searching web original BPM (${completed + 1}/${total}): ${leadLabel}`
     );
 
-    try {
-      const resp = await fetch('/api/bpm-lookup', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          tracks: chunk.map((t) => ({
-            id: t.id,
-            title: t.title || '',
-            artist: t.artist || '',
-            remixer: t.remixer || '',
-            album: t.album || '',
-            filename: t.filename || '',
-            currentBpm: t.bpmAnalyzed || 0,
-          })),
-        }),
-      });
+    const payloadTracks = chunk.map((t) => ({
+      id: t.id,
+      title: t.title || '',
+      artist: t.artist || '',
+      remixer: t.remixer || '',
+      album: t.album || '',
+      filename: t.filename || '',
+      currentBpm: t.bpmAnalyzed || 0,
+    }));
 
-      if (!resp.ok) {
-        const errPayload = (await resp.json().catch(() => ({}))) as { error?: string };
-        const msg =
-          errPayload.error ||
-          (resp.status === 404
-            ? 'Web BPM search endpoint is unavailable in offline/static mode.'
-            : `Web BPM search failed (HTTP ${resp.status}).`);
+    try {
+      let data: { results?: WebBpmResult[]; error?: string } | null = null;
+      let errMsg: string | null = null;
+
+      if (desktopLookup) {
+        data = await desktopLookup(payloadTracks);
+        if (data?.error && !data.results?.length) {
+          errMsg = data.error;
+        }
+      } else {
+        const resp = await fetch('/api/bpm-lookup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tracks: payloadTracks }),
+        });
+        const contentType = resp.headers.get('content-type') || '';
+
+        if (!resp.ok) {
+          const errPayload = contentType.includes('application/json')
+            ? ((await resp.json().catch(() => ({}))) as { error?: string })
+            : {};
+          errMsg =
+            errPayload.error ||
+            (resp.status === 404
+              ? 'Web BPM search endpoint is unavailable in offline/static mode.'
+              : `Web BPM search failed (HTTP ${resp.status}).`);
+        } else if (!contentType.includes('application/json')) {
+          errMsg = 'Web BPM search server endpoint is not active in this build.';
+        } else {
+          data = (await resp.json()) as { results?: WebBpmResult[] };
+        }
+      }
+
+      if (errMsg || !data) {
+        const msg = errMsg || 'Web BPM search returned an empty response.';
         for (const t of chunk) {
           out.set(t.id, {
             trackId: t.id,
@@ -181,7 +212,6 @@ export async function lookupWebBpmsBatch(
           });
         }
       } else {
-        const data = (await resp.json()) as { results?: WebBpmResult[] };
         const byId = new Map<number, WebBpmResult>();
         for (const r of data.results ?? []) {
           byId.set(r.trackId, r);

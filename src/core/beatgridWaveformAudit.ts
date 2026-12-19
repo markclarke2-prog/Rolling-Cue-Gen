@@ -14,6 +14,7 @@ import {
   fluidBeatToSample,
   fluidSampleToBeat,
   inspectBeatgrid,
+  phaseLockTargetBpmToAudio,
   rescaleBeatDataOctave,
 } from './djayPro';
 import {
@@ -458,16 +459,25 @@ export async function auditPlaylistTracks(
                   grid: [],
                 };
 
-          // Full-rate 44.1/48kHz zero-lag step-flux analysis (exact transient timing + multi-harmonic BPM + Tukey IRLS regression)
+          // Full-rate 44.1/48kHz zero-lag step-flux analysis integrated with Web Original BPM reference
+          const preWebRes = webBpmById.get(t.id) || null;
+          const webRefBpm = preWebRes?.found && preWebRes.bpm ? preWebRes.bpm : null;
           const beatRes = audioBuffer
-            ? analyzeFluidBeatgridFromAudio(audioBuffer, workingBaseBeat, hintBpm, true)
+            ? analyzeFluidBeatgridFromAudio(
+                audioBuffer,
+                workingBaseBeat,
+                hintBpm,
+                true,
+                webRefBpm
+              )
             : analyzeFluidBeatgridFromEnvelope(
                 audioBands!.tempoFps!,
                 audioBands!.tempoEnv!,
                 workingBaseBeat,
                 hintBpm,
                 audioBands!.tempoLowEnv,
-                true
+                true,
+                webRefBpm
               );
 
           const candInfo = beatRes.info;
@@ -1435,6 +1445,7 @@ export function buildWebBpmOverrideResult(
     hasAudio?: boolean;
     defaultSnapCues?: boolean;
     forceApply?: boolean;
+    audioBuffer?: AudioBuffer;
   }
 ): AuditTrackResult {
   const locked = Boolean(track.isBeatGridLocked && options?.respectBeatgridLock !== false);
@@ -1614,12 +1625,21 @@ export function buildWebBpmOverrideResult(
 
   let nextBeat: BeatData;
   let nextBeatBlob: Uint8Array;
+  let phaseLockedToAudio = false;
   if (isHalf && usableBeat && baseBeat) {
     nextBeat = rescaleBeatDataOctave(baseBeat, 2);
     nextBeatBlob = encodeBeatData(nextBeat);
   } else if (isDouble && usableBeat && baseBeat) {
     nextBeat = rescaleBeatDataOctave(baseBeat, 0.5);
     nextBeatBlob = encodeBeatData(nextBeat);
+  } else if (options?.audioBuffer) {
+    const workingBase: BeatData =
+      usableBeat && baseBeat
+        ? { ...baseBeat, sample_rate: sr, length: totalSamples }
+        : { sample_rate: sr, length: totalSamples, grid: [] };
+    nextBeat = phaseLockTargetBpmToAudio(options.audioBuffer, workingBase, targetBpm);
+    nextBeatBlob = encodeBeatData(nextBeat);
+    phaseLockedToAudio = true;
   } else {
     nextBeatBlob = buildBeatData(sr, totalSamples, targetBpm, currentOriginSample);
     nextBeat = decodeBeatData(nextBeatBlob);
@@ -1641,6 +1661,8 @@ export function buildWebBpmOverrideResult(
       ? `Web original BPM is ${targetBpm} BPM${srcName} (DB was halved at ${currentBpm.toFixed(2)}) — sample-locked ×2 restore ready.`
       : isDouble
       ? `Web original BPM is ${targetBpm} BPM${srcName} (DB was doubled at ${currentBpm.toFixed(2)}) — sample-locked ÷2 restore ready.`
+      : phaseLockedToAudio
+      ? `Original published BPM found on web: ${targetBpm} BPM${srcName} — Beat 1 phase-locked to audio kick at ${nextOriginMs}ms.`
       : `Original published BPM found on web: ${targetBpm} BPM${srcName} (Beat 1 anchored at ${nextOriginMs}ms).`,
     fixable: true,
   });

@@ -1889,6 +1889,360 @@ function registerEngineIpc() {
     }
     return out;
   });
+
+  // Native Web BPM Lookup (SongBPM + Deezer) for Windows Desktop app
+  const desktopBpmCache = new Map();
+  const DESKTOP_BPM_TTL_MS = 1000 * 60 * 60 * 12;
+  const BPM_UA =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36';
+
+  const bpmFetch = async (url, init = {}) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 9000);
+    try {
+      const fn = net && typeof net.fetch === 'function' ? net.fetch.bind(net) : globalThis.fetch;
+      return await fn(url, { ...init, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const decodeEntities = (s) =>
+    String(s || '')
+      .replace(/&amp;/g, '&')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;|&apos;/g, "'")
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&nbsp;/g, ' ')
+      .replace(/&#(\d+);/g, (_m, n) => String.fromCharCode(Number(n)))
+      .trim();
+
+  const stripDjPrefixes = (s) => {
+    let out = String(s || '').trim();
+    for (let i = 0; i < 4; i++) {
+      const prev = out;
+      out = out.replace(/^\s*(?:\[[^\]]{1,24}\]|\(\d{2,3}(?:\.\d+)?\s*(?:bpm)?\)|\(\d{1,2}[ABmd]\))\s*[-–—._)]*\s*/i, '');
+      out = out.replace(/^\s*(?:\d{1,3}(?:\.\d+)?\s*(?:bpm)?|\d{1,2}[ABmd])\s*[-–—._)]\s+/i, '');
+      if (out === prev) break;
+    }
+    return out.trim();
+  };
+
+  const cleanDjStr = (raw) => {
+    if (!raw) return '';
+    const s = String(raw)
+      .replace(/\.(mp3|wav|flac|aiff|aif|m4a|ogg|aac|alac|opus|wma)$/i, '')
+      .replace(/\[(?:320\s*kbps|256\s*kbps|128\s*kbps|flac|wav|mp3|clean|dirty|explicit|intro|outro|extended|radio|master|hq|hd|qh|quick\s*hit|bpm\s*supreme|djcity|club\s*killers|direct\s*music\s*service|dms)[^\]]*\]/gi, ' ')
+      .replace(/\((?:intro\s*(?:clean|dirty)?|outro\s*(?:clean|dirty)?|clean|dirty|explicit|qh|quick\s*hit|acapella\s*(?:in|out)|short\s*edit|super\s*short|bpm\s*supreme[^)]*|djcity[^)]*|club\s*killers[^)]*|20\d{2}\s*remaster(?:ed)?|remaster(?:ed)?)\)/gi, ' ')
+      .replace(/_/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return stripDjPrefixes(s).replace(/\s+/g, ' ').trim();
+  };
+
+  const stripMixTags = (s) =>
+    String(s || '')
+      .replace(/\((?:original|extended|club|radio|clean|dirty|intro|outro|main|album|single|uk|us)\s*(?:mix|edit|version|radio\s*edit)?\)/gi, ' ')
+      .replace(/\s*[-–—]\s*(?:original|extended|club|radio|clean|dirty)\s*(?:mix|edit|version)\s*$/i, ' ')
+      .replace(/\((?:feat\.?|ft\.?|featuring|with)\s+[^)]+\)/gi, ' ')
+      .replace(/\b(?:feat\.?|ft\.?|featuring)\s+.+$/i, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const isPrefixSeg = (seg) => {
+    const t = String(seg || '').trim();
+    if (!t) return true;
+    if (/^\d{1,3}(?:\.\d+)?\s*(?:bpm)?$/i.test(t)) return true;
+    if (/^\d{1,2}[ABmd]$/i.test(t)) return true;
+    if (/^[A-G][#b]?\s*(?:min|maj|m)?$/i.test(t) && t.length <= 4) return true;
+    return false;
+  };
+
+  const tokenizeBpm = (s) =>
+    String(s || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, ' ')
+      .split(' ')
+      .filter((w) => w.length > 0 && !['feat', 'ft', 'featuring', 'the', 'and', 'a', 'an', 'of', 'with'].includes(w));
+
+  const overlapScore = (target, cand) => {
+    const a = tokenizeBpm(target);
+    const b = tokenizeBpm(cand);
+    if (!a.length || !b.length) return 0;
+    const setB = new Set(b);
+    let hits = 0;
+    for (const w of a) if (setB.has(w)) hits++;
+    return (hits / a.length) * 0.75 + (hits / b.length) * 0.25;
+  };
+
+  const scoreCand = (qArtist, qTitle, qRemixer, cArtist, cTitle, extraArtists = '') => {
+    const nqT = stripMixTags(qTitle);
+    const ncT = stripMixTags(cTitle);
+    const allCandArt = [cArtist, extraArtists].filter(Boolean).join(' ');
+    const titleScore = Math.max(
+      overlapScore(qTitle, cTitle),
+      nqT ? overlapScore(nqT, cTitle) : 0,
+      nqT && ncT ? overlapScore(nqT, ncT) : 0
+    );
+    let artistScore = 0.7;
+    if (qArtist) {
+      const parts = qArtist.split(/\s*(?:,|&|\bx\b|\bvs\.?\b|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\/)\s*/i).map((p) => p.trim()).filter(Boolean);
+      artistScore = Math.max(
+        overlapScore(qArtist, allCandArt),
+        overlapScore(qArtist, `${allCandArt} ${cTitle}`) * 0.92,
+        ...parts.map((p) => overlapScore(p, `${allCandArt} ${cTitle}`) * 0.9)
+      );
+    }
+    let score = qArtist ? titleScore * 0.62 + artistScore * 0.38 : titleScore;
+    if (qArtist && artistScore < 0.25 && titleScore >= 0.92 && tokenizeBpm(nqT || qTitle).length >= 2) {
+      score = Math.max(score, 0.58);
+    }
+    const wantsRemix = Boolean(qRemixer) || /\b(remix|vip|bootleg|rework|flip)\b/i.test(qTitle);
+    const candRemix = /\b(remix|vip|bootleg|rework|flip|sped up|slowed|nightcore|acoustic|karaoke|tribute|cover|instrumental)\b/i.test(cTitle);
+    if (wantsRemix && qRemixer) {
+      if (cTitle.toLowerCase().includes(qRemixer.toLowerCase())) score += 0.14;
+    } else if (!wantsRemix && candRemix) {
+      score -= 0.22;
+    }
+    if (/\b(karaoke|tribute|cover|made famous|piano version|8-bit|lullaby)\b/i.test(`${allCandArt} ${cTitle}`)) {
+      score -= 0.45;
+    }
+    return Math.max(0, Math.min(1, score));
+  };
+
+  const normBpmNum = (val) => {
+    const n = typeof val === 'number' ? val : Number(String(val || '').replace(/[^\d.]/g, ''));
+    if (!Number.isFinite(n) || n < 40 || n > 250) return null;
+    return Math.round(n * 100) / 100;
+  };
+
+  const parseSongBpmHtml = (html) => {
+    const cards = [];
+    const anchorRe = /<a\b[^>]*href="(\/@[^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+    let m;
+    while ((m = anchorRe.exec(html)) !== null) {
+      const href = m[1];
+      const body = m[2];
+      const bpmM = body.match(/<span[^>]*>\s*BPM\s*<\/span>\s*<span[^>]*>\s*(\d{2,3}(?:\.\d+)?)\s*<\/span>/i);
+      if (!bpmM) continue;
+      const bpm = normBpmNum(bpmM[1]);
+      if (!bpm) continue;
+      const pMatches = [...body.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi)].map((pm) =>
+        decodeEntities(pm[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '))
+      );
+      const artist = pMatches[0] || '';
+      const title = pMatches[1] || '';
+      if (!title) continue;
+      const keyM = body.match(/<span[^>]*>\s*Key\s*<\/span>\s*<span[^>]*>([\s\S]*?)<\/span>/i);
+      const durM = body.match(/<span[^>]*>\s*Duration\s*<\/span>\s*<span[^>]*>([\s\S]*?)<\/span>/i);
+      cards.push({
+        href,
+        artist,
+        title,
+        bpm,
+        key: keyM ? decodeEntities(keyM[1].replace(/<[^>]+>/g, '')) : undefined,
+        duration: durM ? decodeEntities(durM[1].replace(/<[^>]+>/g, '')) : undefined,
+      });
+    }
+    return cards;
+  };
+
+  const lookupTrackWebDesktop = async (track) => {
+    let artist = cleanDjStr(track.artist);
+    let title = cleanDjStr(track.title);
+    const remixer = cleanDjStr(track.remixer);
+
+    if ((!artist || !title) && track.filename) {
+      const cleaned = cleanDjStr(track.filename);
+      const segs = cleaned.split(/\s+[-–—]\s+/).map((s) => s.trim()).filter((s) => s && !isPrefixSeg(s));
+      if (segs.length >= 2) {
+        if (!artist) artist = segs[0];
+        if (!title) title = segs.slice(1).join(' - ');
+      } else if (segs.length === 1 && !title) {
+        title = segs[0];
+      } else if (!title) {
+        title = cleaned;
+      }
+    }
+    if (!artist && title) {
+      const segs = title.split(/\s+[-–—]\s+/).map((s) => s.trim()).filter((s) => s && !isPrefixSeg(s));
+      if (segs.length >= 2) {
+        artist = segs[0];
+        title = segs.slice(1).join(' - ');
+      }
+    }
+
+    const coreTitle = stripMixTags(title) || title;
+    const primaryArtist = (artist.split(/\s*(?:,|&|\bx\b|\bvs\.?\b|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\/)\s*/i)[0] || '').trim() || artist;
+    const display = [artist, title].filter(Boolean).join(' - ');
+    if (!display || display.length < 2) {
+      return {
+        trackId: Number(track.id) || 0,
+        found: false,
+        bpm: null,
+        confidence: 'low',
+        sources: [],
+        note: 'Missing track title and artist metadata',
+      };
+    }
+
+    const cacheKey = `${artist.toLowerCase()}||${coreTitle.toLowerCase()}||${remixer.toLowerCase()}`;
+    const hit = desktopBpmCache.get(cacheKey);
+    if (hit && hit.expiresAt > Date.now()) {
+      return { trackId: Number(track.id) || 0, ...hit.data, cached: true };
+    }
+
+    const queries = [];
+    const pushQ = (q) => {
+      const c = String(q || '').replace(/\s+/g, ' ').trim();
+      if (c && !queries.some((p) => p.toLowerCase() === c.toLowerCase())) queries.push(c);
+    };
+    pushQ([artist, coreTitle, remixer].filter(Boolean).join(' '));
+    if (primaryArtist && primaryArtist !== artist) pushQ([primaryArtist, coreTitle, remixer].filter(Boolean).join(' '));
+    if (title !== coreTitle) pushQ([artist, title].filter(Boolean).join(' '));
+    if (coreTitle && tokenizeBpm(coreTitle).length >= 2) pushQ(coreTitle);
+
+    let networkErrors = 0;
+
+    // Tier 1: SongBPM live database
+    try {
+      let bestCard = null;
+      let bestScore = 0;
+      for (const q of queries.slice(0, 3)) {
+        const resp = await bpmFetch('https://songbpm.com/searches', {
+          method: 'POST',
+          headers: {
+            'User-Agent': BPM_UA,
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Accept: 'text/html,application/xhtml+xml',
+          },
+          body: `query=${encodeURIComponent(q)}`,
+          redirect: 'follow',
+        });
+        if (!resp.ok) continue;
+        const html = await resp.text();
+        for (const card of parseSongBpmHtml(html)) {
+          const sc = scoreCand(artist, title, remixer, card.artist, card.title);
+          if (sc > bestScore) {
+            bestScore = sc;
+            bestCard = card;
+          }
+        }
+        if (bestScore >= 0.78) break;
+      }
+      if (bestCard && bestScore >= (artist ? 0.55 : 0.64)) {
+        const data = {
+          found: true,
+          bpm: bestCard.bpm,
+          confidence: bestScore >= 0.8 ? 'high' : bestScore >= 0.64 ? 'medium' : 'low',
+          matchedArtist: bestCard.artist,
+          matchedTitle: bestCard.title,
+          note: [
+            bestCard.key ? `Key ${bestCard.key}` : null,
+            bestCard.duration ? `Duration ${bestCard.duration}` : null,
+            'Verified via SongBPM database',
+          ].filter(Boolean).join(' · '),
+          sources: [{ title: 'SongBPM', url: `https://songbpm.com${bestCard.href}` }],
+        };
+        desktopBpmCache.set(cacheKey, { expiresAt: Date.now() + DESKTOP_BPM_TTL_MS, data });
+        return { trackId: Number(track.id) || 0, ...data, cached: false };
+      }
+    } catch {
+      networkErrors++;
+    }
+
+    // Tier 2: Deezer public catalog
+    try {
+      const seenIds = new Set();
+      const candidates = [];
+      for (const q of queries.slice(0, 2)) {
+        const sr = await bpmFetch(`https://api.deezer.com/search?q=${encodeURIComponent(q)}&limit=8`, {
+          headers: { 'User-Agent': BPM_UA, Accept: 'application/json' },
+        });
+        if (!sr.ok) continue;
+        const sd = await sr.json();
+        for (const item of sd?.data || []) {
+          if (!item?.id || seenIds.has(item.id)) continue;
+          seenIds.add(item.id);
+          const sc = scoreCand(artist, title, remixer, item.artist?.name || '', item.title || '');
+          if (sc >= (artist ? 0.52 : 0.62)) candidates.push({ item, score: sc });
+        }
+        if (candidates.some((c) => c.score >= 0.82)) break;
+      }
+      candidates.sort((a, b) => b.score - a.score);
+      for (const { item, score } of candidates.slice(0, 5)) {
+        const tr = await bpmFetch(`https://api.deezer.com/track/${item.id}`, {
+          headers: { 'User-Agent': BPM_UA, Accept: 'application/json' },
+        });
+        if (!tr.ok) continue;
+        const td = await tr.json();
+        const bpm = normBpmNum(td?.bpm);
+        if (bpm) {
+          const data = {
+            found: true,
+            bpm,
+            confidence: score >= 0.8 ? 'high' : 'medium',
+            matchedArtist: td?.artist?.name || artist,
+            matchedTitle: td?.title || title,
+            note: 'Retrieved from Deezer track catalog',
+            sources: td?.link
+              ? [{ title: 'Deezer', url: td.link }]
+              : [{ title: 'Deezer Catalog', url: 'https://www.deezer.com' }],
+          };
+          desktopBpmCache.set(cacheKey, { expiresAt: Date.now() + DESKTOP_BPM_TTL_MS, data });
+          return { trackId: Number(track.id) || 0, ...data, cached: false };
+        }
+      }
+    } catch {
+      networkErrors++;
+    }
+
+    if (networkErrors >= 2) {
+      return {
+        trackId: Number(track.id) || 0,
+        found: false,
+        bpm: null,
+        confidence: 'low',
+        sources: [],
+        error: 'Could not reach SongBPM or Deezer (check internet connection).',
+      };
+    }
+
+    const miss = {
+      found: false,
+      bpm: null,
+      confidence: 'low',
+      sources: [],
+      note: 'No verified BPM listing found on the web for this track',
+    };
+    desktopBpmCache.set(cacheKey, { expiresAt: Date.now() + 1000 * 60 * 15, data: miss });
+    return { trackId: Number(track.id) || 0, ...miss, cached: false };
+  };
+
+  ipcMain.handle('bpm:lookupWeb', async (_event, payload) => {
+    try {
+      const list = Array.isArray(payload?.tracks) ? payload.tracks.slice(0, 20) : [];
+      if (!list.length) return { results: [] };
+      const results = new Array(list.length);
+      let nextIdx = 0;
+      const runWorker = async () => {
+        while (nextIdx < list.length) {
+          const idx = nextIdx++;
+          results[idx] = await lookupTrackWebDesktop(list[idx] || {});
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(3, list.length) }, () => runWorker()));
+      return { results };
+    } catch (err) {
+      return {
+        results: [],
+        error: err instanceof Error ? err.message : 'Desktop web BPM search failed.',
+      };
+    }
+  });
 }
 
 const WATCH_AUDIO_EXTS = new Set([

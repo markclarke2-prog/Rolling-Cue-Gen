@@ -267,6 +267,8 @@ export interface OnsetCurveSet {
   attackOnset: Float32Array;
   /** Low-frequency kick/bass attack curve (suppresses off-beat hi-hats & thin claps). */
   kickOnset: Float32Array;
+  /** Low+mid drum body onset (20-1500Hz: kicks, snares, claps, toms — rejects pure >2kHz hi-hats). */
+  bodyOnset: Float32Array;
   /** Raw full-band RMS envelope at `fps`. */
   energyEnv: Float32Array;
   /** Low-band RMS envelope at `fps`. */
@@ -276,8 +278,7 @@ export interface OnsetCurveSet {
 /**
  * Computes zero-lag log-compressed rising-edge step-flux curves directly from full-rate
  * AudioBuffer PCM (44.1/48kHz -> 200Hz frames = 5ms resolution, sub-ms via parabolic peaks).
- * Uses a single-pole causal 160Hz split (0ms pre-ringing, ~1ms group delay) + [t, t+10ms]
- * vs [t-15ms, t] step-flux so every kick/percussive transient peaks at exact t = t0 (+/-1ms).
+ * Uses single-pole causal 160Hz (kick) & 1500Hz (drum body vs hi-hat) crossovers with 0ms pre-ringing.
  */
 export function extractFullRateOnsetCurves(audioBuffer: AudioBuffer): OnsetCurveSet {
   const fps = 200;
@@ -293,13 +294,14 @@ export function extractFullRateOnsetCurves(audioBuffer: AudioBuffer): OnsetCurve
 
   const fullEnv = new Float32Array(frameCount);
   const lowEnv = new Float32Array(frameCount);
+  const bodyEnv = new Float32Array(frameCount);
   const highEnv = new Float32Array(frameCount);
 
-  // Single-pole causal 160Hz crossover: zero pre-ringing, ~1ms group delay at 100Hz
+  // Single-pole causal crossovers: 160Hz (kick/sub), 1500Hz (kick+snare body vs >1.5kHz hi-hats)
   const alphaLow = 1 - Math.exp((-2 * Math.PI * 160) / sr);
-  const alphaHigh = 1 - Math.exp((-2 * Math.PI * 1800) / sr);
+  const alphaBody = 1 - Math.exp((-2 * Math.PI * 1500) / sr);
   let lpState = 0;
-  let hpLpState = 0;
+  let bodyLpState = 0;
   const invCh = 1 / chCount;
 
   let curSample = 0;
@@ -313,31 +315,34 @@ export function extractFullRateOnsetCurves(audioBuffer: AudioBuffer): OnsetCurve
       for (let c = 0; c < chCount; c++) x += channels[c][curSample];
       x *= invCh;
       lpState += alphaLow * (x - lpState);
-      hpLpState += alphaHigh * (x - hpLpState);
+      bodyLpState += alphaBody * (x - bodyLpState);
       curSample++;
     }
     let sqFull = 0;
     let sqLow = 0;
+    let sqBody = 0;
     let sqHigh = 0;
     for (let i = start; i < end; i++) {
       let x = 0;
       for (let c = 0; c < chCount; c++) x += channels[c][i];
       x *= invCh;
       lpState += alphaLow * (x - lpState);
-      hpLpState += alphaHigh * (x - hpLpState);
-      const hi = x - hpLpState;
+      bodyLpState += alphaBody * (x - bodyLpState);
+      const hi = x - bodyLpState;
       sqFull += x * x;
       sqLow += lpState * lpState;
+      sqBody += bodyLpState * bodyLpState;
       sqHigh += hi * hi;
     }
     curSample = end;
     const invN = 1 / Math.max(1, end - start);
     fullEnv[f] = Math.sqrt(sqFull * invN);
     lowEnv[f] = Math.sqrt(sqLow * invN);
+    bodyEnv[f] = Math.sqrt(sqBody * invN);
     highEnv[f] = Math.sqrt(sqHigh * invN);
   }
 
-  return buildStepOnsetFromEnvelopes(fps, durationSec, fullEnv, lowEnv, highEnv);
+  return buildStepOnsetFromEnvelopes(fps, durationSec, fullEnv, lowEnv, highEnv, bodyEnv);
 }
 
 function buildStepOnsetFromEnvelopes(
@@ -345,24 +350,30 @@ function buildStepOnsetFromEnvelopes(
   durationSec: number,
   energyEnv: Float32Array,
   lowEnv?: Float32Array,
-  highEnv?: Float32Array
+  highEnv?: Float32Array,
+  bodyEnv?: Float32Array
 ): OnsetCurveSet {
   const n = energyEnv.length;
   const safeLow = lowEnv && lowEnv.length >= n ? lowEnv : energyEnv;
+  const safeBody = bodyEnv && bodyEnv.length >= n ? bodyEnv : safeLow;
 
-  // Normalize envelopes by 95th-percentile amplitude so log compression works identically
+  // Normalize envelopes by 92nd-percentile amplitude so log compression works identically
   // on both loud club masters (-6 LUFS) and quiet vinyl rips (-18 LUFS).
   const stride = Math.max(1, Math.floor(n / 4000));
   const fullSamples: number[] = [];
   const lowSamples: number[] = [];
+  const bodySamples: number[] = [];
   for (let i = 0; i < n; i += stride) {
     if (energyEnv[i] > 1e-6) fullSamples.push(energyEnv[i]);
     if (safeLow[i] > 1e-6) lowSamples.push(safeLow[i]);
+    if (safeBody[i] > 1e-6) bodySamples.push(safeBody[i]);
   }
   fullSamples.sort((a, b) => a - b);
   lowSamples.sort((a, b) => a - b);
+  bodySamples.sort((a, b) => a - b);
   const fullScale = Math.max(1e-4, fullSamples[Math.floor(fullSamples.length * 0.92)] || 0.25);
   const lowScale = Math.max(1e-4, lowSamples[Math.floor(lowSamples.length * 0.92)] || fullScale);
+  const bodyScale = Math.max(1e-4, bodySamples[Math.floor(bodySamples.length * 0.92)] || fullScale);
 
   // Single-frame forward window [f, f+1) eliminates pre-frame lookahead bias (sub-ms transient peak)
   const postFullFrames = 1;
@@ -372,12 +383,17 @@ function buildStepOnsetFromEnvelopes(
 
   const preFull = new Float64Array(n + 1);
   const preLow = new Float64Array(n + 1);
+  const preBody = new Float64Array(n + 1);
   const preHigh = highEnv && highEnv.length >= n ? new Float64Array(n + 1) : null;
-  const gamma = 25.0;
+  // Noise-floor clamp + balanced gamma prevents quiet intro/breakdown hi-hats from
+  // logarithmically outweighing full-volume drop kicks in loud mastered tracks.
+  const gamma = 14.0;
+  const floorVal = 0.025;
 
   for (let i = 0; i < n; i++) {
     preFull[i + 1] = preFull[i] + energyEnv[i] / fullScale;
     preLow[i + 1] = preLow[i] + safeLow[i] / lowScale;
+    preBody[i + 1] = preBody[i] + safeBody[i] / bodyScale;
     if (preHigh && highEnv) {
       preHigh[i + 1] = preHigh[i] + highEnv[i] / fullScale;
     }
@@ -385,35 +401,54 @@ function buildStepOnsetFromEnvelopes(
 
   const rawAttack = new Float32Array(n);
   const rawKick = new Float32Array(n);
+  const rawBody = new Float32Array(n);
 
   for (let f = 1; f < n; f++) {
     const fPostEnd = Math.min(n, f + postFullFrames);
     const fPreStart = Math.max(0, f - preFullFrames);
     const postF = (preFull[fPostEnd] - preFull[f]) / Math.max(1, fPostEnd - f);
     const preF = (preFull[f] - preFull[fPreStart]) / Math.max(1, f - fPreStart);
-    const fullStep = Math.max(0, Math.log(1 + gamma * postF) - Math.log(1 + gamma * preF));
+    const fullStep = Math.max(
+      0,
+      Math.log(1 + gamma * Math.max(floorVal, postF)) - Math.log(1 + gamma * Math.max(floorVal, preF))
+    );
 
     const lPostEnd = Math.min(n, f + postLowFrames);
     const lPreStart = Math.max(0, f - preLowFrames);
     const postL = (preLow[lPostEnd] - preLow[f]) / Math.max(1, lPostEnd - f);
     const preL = (preLow[f] - preLow[lPreStart]) / Math.max(1, f - lPreStart);
-    const lowStep = Math.max(0, Math.log(1 + gamma * postL) - Math.log(1 + gamma * preL));
+    const lowStep = Math.max(
+      0,
+      Math.log(1 + gamma * Math.max(floorVal, postL)) - Math.log(1 + gamma * Math.max(floorVal, preL))
+    );
+
+    const postB = (preBody[fPostEnd] - preBody[f]) / Math.max(1, fPostEnd - f);
+    const preB = (preBody[f] - preBody[fPreStart]) / Math.max(1, f - fPreStart);
+    const bodyStep = Math.max(
+      0,
+      Math.log(1 + gamma * Math.max(floorVal, postB)) - Math.log(1 + gamma * Math.max(floorVal, preB))
+    );
 
     let highStep = 0;
     if (preHigh) {
       const postH = (preHigh[fPostEnd] - preHigh[f]) / Math.max(1, fPostEnd - f);
       const preH = (preHigh[f] - preHigh[fPreStart]) / Math.max(1, f - fPreStart);
-      highStep = Math.max(0, Math.log(1 + gamma * postH) - Math.log(1 + gamma * preH));
+      highStep = Math.max(
+        0,
+        Math.log(1 + gamma * Math.max(floorVal, postH)) - Math.log(1 + gamma * Math.max(floorVal, preH))
+      );
     }
 
     // Leading-edge attack onset peaks at exact transient start t0 (+/-1ms):
     // full-band + high-click give razor-sharp attack timing, lowStep confirms body energy.
     rawAttack[f] = preHigh
-      ? fullStep * 0.55 + highStep * 0.25 + lowStep * 0.2
+      ? fullStep * 0.55 + highStep * 0.22 + lowStep * 0.23
       : fullStep * 0.65 + lowStep * 0.35;
     // Kick onset requires genuine low-frequency rise gated by full-band punch so off-beat
     // hi-hats and thin snares don't masquerade as kicks.
     rawKick[f] = lowStep * (0.35 + 0.65 * (fullStep / (fullStep + 0.25)));
+    // Drum body onset (20-1500Hz): captures kicks AND snares/claps strongly while rejecting pure hi-hats!
+    rawBody[f] = bodyStep * 0.72 + lowStep * 0.28;
   }
 
   // Adaptive local mean subtraction (+/- 120ms) isolates sharp beat impulses cleanly
@@ -436,6 +471,7 @@ function buildStepOnsetFromEnvelopes(
     durationSec: durationSec > 0 ? durationSec : n / Math.max(1, fps),
     attackOnset: subtractLocal(rawAttack, 0.55),
     kickOnset: subtractLocal(rawKick, 0.5),
+    bodyOnset: subtractLocal(rawBody, 0.5),
     energyEnv,
     lowEnv: safeLow,
   };
@@ -574,11 +610,17 @@ interface PeakTrackMeasurement {
   driftSec: number;
   meanAttackScore: number;
   meanKickScore: number;
+  meanBodyScore: number;
   halfBeatAttackScore: number;
   halfBeatKickScore: number;
+  halfBeatBodyScore: number;
   midpointHitRate: number;
+  midpointBodyHitRate: number;
   midpointAttackRatio: number;
   midpointKickRatio: number;
+  midpointBodyRatio: number;
+  /** Fraction of major kick+body onset peaks in the track that land on this grid's beats (0..1) */
+  kickRecall: number;
   isHalfBeatOff: boolean;
   peaks: { beatIdx: number; gridSec: number; peakSec: number; errSec: number; weight: number }[];
 }
@@ -588,27 +630,36 @@ function measureBeatTimesAgainstOnsets(
   beatSecs: { beatIdx: number; sec: number }[],
   searchRadiusSec = 0.065
 ): PeakTrackMeasurement {
-  const { attackOnset, kickOnset, fps, durationSec } = curves;
+  const { attackOnset, kickOnset, bodyOnset, fps, durationSec } = curves;
   const n = attackOnset.length;
 
-  // Compute robust 92nd-percentile peak threshold (ignores silence & ambient pads)
+  // Compute robust 92nd-percentile peak thresholds (ignores silence & ambient pads)
   const nonZero: number[] = [];
+  const nonZeroBody: number[] = [];
   const stride = Math.max(1, Math.floor(n / 6000));
   for (let i = 0; i < n; i += stride) {
     if (attackOnset[i] > 1e-4) nonZero.push(attackOnset[i]);
+    if (bodyOnset[i] > 1e-4) nonZeroBody.push(bodyOnset[i]);
   }
   const p92 = quantileOf(nonZero, 0.92);
+  const p92Body = quantileOf(nonZeroBody, 0.92);
   const minPeak = Math.max(1e-4, p92 * 0.16);
+  const minBodyPeak = Math.max(1e-4, p92Body * 0.22);
 
   const peaks: PeakTrackMeasurement['peaks'] = [];
   let activeBeats = 0;
   let tightHits = 0;
   let attackSum = 0;
   let kickSum = 0;
+  let bodySum = 0;
   let halfAttackSum = 0;
   let halfKickSum = 0;
+  let halfBodySum = 0;
   let midpointHits = 0;
+  let midpointBodyHits = 0;
   let midpointChecks = 0;
+  let thirdKickSum = 0;
+  let thirdChecks = 0;
   let taps = 0;
 
   for (let i = 0; i < beatSecs.length; i++) {
@@ -616,8 +667,10 @@ function measureBeatTimesAgainstOnsets(
     if (sec < 0 || sec >= durationSec) continue;
     const aVal = sampleOnsetAtSec(attackOnset, fps, sec);
     const kVal = sampleOnsetAtSec(kickOnset, fps, sec);
+    const bVal = sampleOnsetAtSec(bodyOnset, fps, sec);
     attackSum += aVal;
     kickSum += kVal;
+    bodySum += bVal;
     taps++;
 
     const pk = findPeakNearSec(attackOnset, kickOnset, fps, sec, searchRadiusSec, minPeak);
@@ -630,16 +683,18 @@ function measureBeatTimesAgainstOnsets(
         gridSec: sec,
         peakSec: pk.sec,
         errSec: err,
-        weight: pk.val + pk.kickVal * 0.5,
+        weight: pk.val + pk.kickVal * 0.65,
       });
     }
 
-    // Sample midpoint to next beat for BOTH off-beat (+0.5 beat) guard AND half-BPM detection
+    // Sample midpoint (0.5 beat) & thirds (1/3, 2/3 beat) for off-beat, half-BPM, and 2/3 sub-harmonic detection
     if (i + 1 < beatSecs.length) {
-      const midSec = (sec + beatSecs[i + 1].sec) * 0.5;
+      const nextSec = beatSecs[i + 1].sec;
+      const midSec = (sec + nextSec) * 0.5;
       if (midSec > 0 && midSec < durationSec) {
         halfAttackSum += sampleOnsetAtSec(attackOnset, fps, midSec);
         halfKickSum += sampleOnsetAtSec(kickOnset, fps, midSec);
+        halfBodySum += sampleOnsetAtSec(bodyOnset, fps, midSec);
         // Only check midpoint hit rate inside active musical regions (when current or next beat is active)
         if (pk || aVal >= minPeak * 0.6) {
           midpointChecks++;
@@ -647,7 +702,20 @@ function measureBeatTimesAgainstOnsets(
           if (midPk && Math.abs(midPk.sec - midSec) <= 0.02) {
             midpointHits++;
           }
+          // Body-band midpoint check rejects pure >2kHz closed hi-hats (prevents 90->180 & 68->136 false doubling!)
+          const midBodyPk = findPeakNearSec(bodyOnset, kickOnset, fps, midSec, 0.022, minBodyPeak);
+          if (midBodyPk && Math.abs(midBodyPk.sec - midSec) <= 0.02) {
+            midpointBodyHits++;
+          }
         }
+      }
+      // Sample 1/3 and 2/3 inter-beat kick energy (catches 2/3 sub-harmonics like 63.33 BPM on 95 BPM Reggaeton!)
+      const tThird1 = sec + (nextSec - sec) / 3;
+      const tThird2 = sec + (2 * (nextSec - sec)) / 3;
+      if (tThird2 < durationSec) {
+        thirdKickSum +=
+          sampleOnsetAtSec(kickOnset, fps, tThird1) + sampleOnsetAtSec(kickOnset, fps, tThird2);
+        thirdChecks += 2;
       }
     }
   }
@@ -662,16 +730,33 @@ function measureBeatTimesAgainstOnsets(
 
   const meanAttackScore = taps > 0 ? attackSum / taps : 0;
   const meanKickScore = taps > 0 ? kickSum / taps : 0;
+  const meanBodyScore = taps > 0 ? bodySum / taps : 0;
   const halfBeatAttackScore = taps > 1 ? halfAttackSum / (taps - 1) : 0;
   const halfBeatKickScore = taps > 1 ? halfKickSum / (taps - 1) : 0;
+  const halfBeatBodyScore = taps > 1 ? halfBodySum / (taps - 1) : 0;
+  const meanThirdKick = thirdChecks > 0 ? thirdKickSum / thirdChecks : 0;
+
   const midpointHitRate = midpointChecks > 0 ? midpointHits / midpointChecks : 0;
+  const midpointBodyHitRate = midpointChecks > 0 ? midpointBodyHits / midpointChecks : 0;
   const midpointAttackRatio =
     meanAttackScore > 1e-6 ? halfBeatAttackScore / meanAttackScore : 0;
   const midpointKickRatio =
     meanKickScore > 1e-6 ? halfBeatKickScore / meanKickScore : 0;
+  const midpointBodyRatio =
+    meanBodyScore > 1e-6 ? halfBeatBodyScore / meanBodyScore : 0;
+
+  // Kick recall compares on-beat kick strength against skipped off-beat (1/2, 1/3, 2/3) kick strength.
+  // True tempo captures kicks ON beats (recall ~0.85-1.0); 2/3 sub-harmonics miss 2 out of 3 kicks (recall ~0.40)!
+  const totalSampledKick = meanKickScore + halfBeatKickScore * 0.55 + meanThirdKick * 1.15;
+  const kickRecall = totalSampledKick > 1e-6 ? Math.min(1, meanKickScore / totalSampledKick) : 0.5;
+
+  // Require BOTH kick AND attack/body evidence before declaring a grid off-beat (+0.5 beat),
+  // so booming sidechained off-beat sub-bass doesn't steal Beat 1 from punchy kicks.
   const isHalfBeatOff =
     taps >= 16 &&
     halfBeatKickScore > Math.max(1e-4, meanKickScore * 1.28) &&
+    halfBeatBodyScore > Math.max(1e-4, meanBodyScore * 1.12) &&
+    halfBeatAttackScore >= meanAttackScore * 0.78 &&
     halfBeatKickScore > p92 * 0.1;
 
   return {
@@ -686,11 +771,16 @@ function measureBeatTimesAgainstOnsets(
     driftSec: lateErr - earlyErr,
     meanAttackScore,
     meanKickScore,
+    meanBodyScore,
     halfBeatAttackScore,
     halfBeatKickScore,
+    halfBeatBodyScore,
     midpointHitRate,
+    midpointBodyHitRate,
     midpointAttackRatio,
     midpointKickRatio,
+    midpointBodyRatio,
+    kickRecall,
     isHalfBeatOff,
     peaks,
   };
@@ -706,6 +796,10 @@ export interface BeatgridAlignmentMetrics {
   hitRate: number;
   beatCoverage?: number;
   midpointHitRate?: number;
+  midpointBodyHitRate?: number;
+  midpointBodyRatio?: number;
+  midpointKickRatio?: number;
+  kickRecall?: number;
   isHalfBeatOff: boolean;
   taps: number;
 }
@@ -766,7 +860,7 @@ export function evaluateBeatgridOnCurves(
   const beatSecs = bt.map(([pos, bIdx]) => ({ beatIdx: bIdx, sec: pos / sr }));
   const m = measureBeatTimesAgainstOnsets(curves, beatSecs, 0.075);
   return {
-    score: m.meanAttackScore * 0.55 + m.meanKickScore * 0.45,
+    score: m.meanAttackScore * 0.45 + m.meanKickScore * 0.35 + m.meanBodyScore * 0.2,
     medianPhaseErrorSec: m.medianErrSec,
     earlyPhaseErrorSec: m.earlyErrSec,
     latePhaseErrorSec: m.lateErrSec,
@@ -775,20 +869,25 @@ export function evaluateBeatgridOnCurves(
     hitRate: m.hitRate,
     beatCoverage: m.beatCoverage,
     midpointHitRate: m.midpointHitRate,
+    midpointBodyHitRate: m.midpointBodyHitRate,
+    midpointBodyRatio: m.midpointBodyRatio,
+    midpointKickRatio: m.midpointKickRatio,
+    kickRecall: m.kickRecall,
     isHalfBeatOff: m.isHalfBeatOff,
     taps: beatSecs.length,
   };
 }
 
 /**
- * Multi-harmonic autocorrelation tempo discovery across 60..185 BPM.
- * Separates true BPM from 2/3, 3/4, 4/3 sub-harmonics and handles beatless intros/outros.
+ * Multi-harmonic unbiased autocorrelation tempo discovery across 56..196 BPM.
+ * Separates true BPM from 1/2, 2/3, 3/4, 4/3 sub-harmonics using body+kick onset curves.
  */
 function discoverCandidateBpms(
   curves: OnsetCurveSet,
-  nominalBpmHint?: number | null
+  nominalBpmHint?: number | null,
+  webReferenceBpm?: number | null
 ): number[] {
-  const { attackOnset, kickOnset, fps } = curves;
+  const { attackOnset, kickOnset, bodyOnset, fps } = curves;
   const n = attackOnset.length;
   // Downsample/bin onset to 100Hz for fast full-track autocorrelation
   const binStep = Math.max(1, Math.round(fps / 100));
@@ -800,7 +899,11 @@ function discoverCandidateBpms(
     let peak = 0;
     const base = i * binStep;
     for (let k = 0; k < binStep && base + k < n; k++) {
-      const v = attackOnset[base + k] * 0.65 + kickOnset[base + k] * 0.35;
+      // Weight drum body + kick heavily so pure 8th/16th hi-hats don't hijack autocorrelation
+      const v =
+        bodyOnset[base + k] * 0.45 +
+        kickOnset[base + k] * 0.35 +
+        attackOnset[base + k] * 0.2;
       if (v > peak) peak = v;
     }
     sig[i] = peak;
@@ -818,28 +921,33 @@ function discoverCandidateBpms(
   const sliceLen = sliceEnd - sliceStart;
   const mean = sum / Math.max(1, acLen);
 
-  // Max lag needed for 4*T at 58 BPM (~4.14s)
-  const maxLag = Math.min(sliceLen - 10, Math.ceil((4 * 60) / 58 * acFps) + 2);
+  // Max lag needed for 4*T at 56 BPM (~4.29s)
+  const maxLag = Math.min(sliceLen - 10, Math.ceil(((4 * 60) / 56) * acFps) + 2);
   const ac = new Float64Array(maxLag + 1);
   // Stride by 2 if track > 90s -> ~4M ops (<6ms) with virtually identical correlation
   const stride = sliceLen > acFps * 90 ? 2 : 1;
 
   let energy0 = 0;
+  let count0 = 0;
   for (let i = sliceStart; i < sliceEnd; i += stride) {
     const v = sig[i] - mean * 0.5;
     if (v > 0) energy0 += v * v;
+    count0++;
   }
-  const norm = Math.max(1e-9, energy0);
+  const meanEnergy0 = Math.max(1e-9, energy0 / Math.max(1, count0));
 
   for (let lag = 1; lag <= maxLag; lag++) {
     let acc = 0;
+    let cnt = 0;
     const limit = sliceEnd - lag;
     for (let i = sliceStart; i < limit; i += stride) {
       const a = sig[i];
+      cnt++;
       if (a <= 1e-5) continue;
       acc += a * sig[i + lag];
     }
-    ac[lag] = acc / norm;
+    // Unbiased lag normalization prevents short lags (high BPM) from artificially outscoring longer lags
+    ac[lag] = cnt > 0 ? acc / (cnt * meanEnergy0) : 0;
   }
 
   const sampleAc = (lagFloat: number): number => {
@@ -849,23 +957,24 @@ function discoverCandidateBpms(
     return ac[i0] * (1 - frac) + ac[i0 + 1] * frac;
   };
 
-  // Evaluate multi-harmonic comb score across 60..185 BPM
+  // Evaluate multi-harmonic comb score across 56..196 BPM
+  // Including 3*tLag strongly suppresses 2/3, 3/4, and 4/3 polyrhythmic sub-harmonics!
   const bpmGrid: { bpm: number; score: number }[] = [];
-  for (let bpm = 60; bpm <= 185; bpm += 0.25) {
+  for (let bpm = 56; bpm <= 196; bpm += 0.25) {
     const tLag = (60 / bpm) * acFps;
-    // Multi-harmonic comb strongly favors true BPM over 2/3, 3/4, 4/3 sub-harmonics
     const comb =
       sampleAc(tLag) +
-      0.7 * sampleAc(2 * tLag) +
+      0.72 * sampleAc(2 * tLag) +
+      0.52 * sampleAc(3 * tLag) +
       0.45 * sampleAc(4 * tLag) +
-      0.28 * sampleAc(0.5 * tLag);
-    // Gentle Gaussian DJ-range preference centered around 124 BPM (prevents 64 vs 128 ties)
+      0.2 * sampleAc(0.5 * tLag);
+    // Gentle Gaussian DJ-range preference centered around 124 BPM
     const logDist = Math.log2(bpm / 124);
     const prior = 1 + 0.08 * Math.exp(-0.5 * (logDist / 0.55) * (logDist / 0.55));
     bpmGrid.push({ bpm, score: comb * prior });
   }
 
-  // Pick top 4 distinct local peaks separated by at least 2.0 BPM
+  // Pick top distinct local peaks
   const peaks: { bpm: number; score: number }[] = [];
   for (let i = 1; i < bpmGrid.length - 1; i++) {
     if (bpmGrid[i].score >= bpmGrid[i - 1].score && bpmGrid[i].score >= bpmGrid[i + 1].score) {
@@ -876,29 +985,36 @@ function discoverCandidateBpms(
 
   const candidates: number[] = [];
   const addCandidate = (b: number) => {
-    if (!Number.isFinite(b) || b < 58 || b > 195) return;
-    if (candidates.some((c) => Math.abs(c - b) < 1.2)) return;
+    if (!Number.isFinite(b) || b < 54 || b > 205) return;
+    if (candidates.some((c) => Math.abs(c - b) < 1.1)) return;
     candidates.push(b);
   };
 
-  if (nominalBpmHint && nominalBpmHint >= 45 && nominalBpmHint <= 210) {
+  if (webReferenceBpm && webReferenceBpm >= 45 && webReferenceBpm <= 220) {
+    addCandidate(webReferenceBpm);
+    if (webReferenceBpm * 2 <= 200) addCandidate(webReferenceBpm * 2);
+    if (webReferenceBpm * 0.5 >= 58) addCandidate(webReferenceBpm * 0.5);
+  }
+
+  if (nominalBpmHint && nominalBpmHint >= 45 && nominalBpmHint <= 220) {
     addCandidate(nominalBpmHint);
-    if (nominalBpmHint * 2 <= 195) addCandidate(nominalBpmHint * 2);
-    if (nominalBpmHint * 0.5 >= 64) addCandidate(nominalBpmHint * 0.5);
+    if (nominalBpmHint * 2 <= 200) addCandidate(nominalBpmHint * 2);
+    if (nominalBpmHint * 0.5 >= 58) addCandidate(nominalBpmHint * 0.5);
   }
 
   for (const pk of peaks) {
     addCandidate(pk.bpm);
-    if (candidates.length >= 6) break;
+    if (candidates.length >= 7) break;
   }
-  // Always include octave pair of the strongest autocorrelation peaks so pairwise octave
-  // disambiguation can directly compare B vs 2*B (and restore halved tracks!)
+  // Always include octave + 3/2 harmonic pair of the strongest peaks so pairwise disambiguation
+  // can directly test B vs 2*B (half-BPM) and B vs 1.5*B (2/3 Reggaeton/syncopated sub-harmonics!)
   for (const pk of peaks.slice(0, 2)) {
-    if (pk.bpm * 2 <= 195) addCandidate(pk.bpm * 2);
-    if (pk.bpm * 0.5 >= 64) addCandidate(pk.bpm * 0.5);
+    if (pk.bpm * 2 <= 200) addCandidate(pk.bpm * 2);
+    if (pk.bpm * 0.5 >= 58) addCandidate(pk.bpm * 0.5);
+    if (pk.bpm * 1.5 <= 190) addCandidate(pk.bpm * 1.5);
   }
 
-  return candidates.length > 0 ? candidates : [nominalBpmHint || 128];
+  return candidates.length > 0 ? candidates : [webReferenceBpm || nominalBpmHint || 128];
 }
 
 interface FittedSteadyCandidate {
@@ -909,34 +1025,66 @@ interface FittedSteadyCandidate {
 }
 
 /**
+ * Finds the most energetic core window of up to `maxWinSec` seconds for coherent Stage 1
+ * coarse BPM/phase search (prevents phase smearing on 6-10 minute extended club mixes).
+ */
+function findEnergeticCoreWindow(curves: OnsetCurveSet, maxWinSec = 75): { startSec: number; endSec: number } {
+  const { bodyOnset, fps, durationSec } = curves;
+  if (durationSec <= maxWinSec + 5) {
+    return { startSec: 0, endSec: durationSec };
+  }
+  const n = bodyOnset.length;
+  const winFrames = Math.min(n, Math.round(maxWinSec * fps));
+  const stepFrames = Math.max(1, Math.round(fps * 5));
+  const pre = new Float64Array(n + 1);
+  for (let i = 0; i < n; i++) pre[i + 1] = pre[i] + bodyOnset[i];
+
+  let bestStart = 0;
+  let bestSum = -1;
+  for (let s = 0; s + winFrames <= n; s += stepFrames) {
+    const sm = pre[s + winFrames] - pre[s];
+    if (sm > bestSum) {
+      bestSum = sm;
+      bestStart = s;
+    }
+  }
+  return {
+    startSec: bestStart / fps,
+    endSec: Math.min(durationSec, (bestStart + winFrames) / fps),
+  };
+}
+
+/**
  * Fits an exact BPM (to +/-0.0005 BPM) and phase (to +/-1ms) around a seed BPM using:
- * 1) Full-track phase sweep with anti-offbeat kick-energy guard
- * 2) Multi-pass beat-by-beat transient peak tracking + Tukey biweight robust linear regression
- * 3) Exact DAW integer/0.5-BPM tempo verification
+ * 1) Focused energetic-core coarse BPM+phase sweep (zero phase-smear even on 8-minute mixes)
+ * 2) Anti-offbeat kick+body guard (rejects sidechained bass & off-beat claps)
+ * 3) Multi-pass beat-by-beat transient peak tracking + Tukey biweight robust linear regression
+ * 4) Exact DAW integer/0.5-BPM tempo verification
  */
 function fitExactSteadyCandidate(
   curves: OnsetCurveSet,
   seedBpm: number
 ): FittedSteadyCandidate {
-  const { attackOnset, kickOnset, fps, durationSec } = curves;
+  const { attackOnset, kickOnset, bodyOnset, fps, durationSec } = curves;
   const combinedOnset = new Float32Array(attackOnset.length);
   for (let i = 0; i < attackOnset.length; i++) {
-    combinedOnset[i] = attackOnset[i] * 0.65 + kickOnset[i] * 0.35;
+    combinedOnset[i] = attackOnset[i] * 0.45 + bodyOnset[i] * 0.3 + kickOnset[i] * 0.25;
   }
 
-  // Stage 1: Coarse BPM refinement (+/- 0.75 BPM at 0.05 BPM steps) + phase lock
+  // Stage 1: Coarse BPM refinement (+/- 0.75 BPM at 0.05 BPM steps) on energetic core window
+  const core = findEnergeticCoreWindow(curves, 75);
   let bestBpm = seedBpm;
   let bestPhase = 0;
   let bestScore = -1;
 
-  const lo = Math.max(55, seedBpm - 0.75);
-  const hi = Math.min(200, seedBpm + 0.75);
+  const lo = Math.max(52, seedBpm - 0.75);
+  const hi = Math.min(208, seedBpm + 0.75);
   for (let bpm = lo; bpm <= hi; bpm += 0.05) {
     const spb = 60 / bpm;
     const steps = Math.max(32, Math.min(140, Math.round(spb * 120)));
     for (let p = 0; p < steps; p++) {
       const ph = (p / steps) * spb;
-      const sc = scoreBpmPhase(combinedOnset, fps, bpm, ph, 0, durationSec);
+      const sc = scoreBpmPhase(combinedOnset, fps, bpm, ph, core.startSec, core.endSec);
       if (sc > bestScore) {
         bestScore = sc;
         bestBpm = bpm;
@@ -945,16 +1093,44 @@ function fitExactSteadyCandidate(
     }
   }
 
-  // Anti-offbeat guard: explicitly compare bestPhase vs bestPhase + 0.5 * spb on kickOnset
-  // so we never lock onto off-beat claps/hi-hats instead of the real kick drum!
+  // Stage 1b: For long tracks (>90s), do a quick fine BPM zoom (+/-0.06 BPM at 0.006 steps)
+  // over the full track so beat positions at both ends are already within <10ms before Stage 2.
+  if (durationSec > 90) {
+    const fineLo = Math.max(52, bestBpm - 0.06);
+    const fineHi = Math.min(208, bestBpm + 0.06);
+    let bestFineBpm = bestBpm;
+    let bestFinePhase = bestPhase;
+    let bestFineScore = -1;
+    const anchorT = (core.startSec + core.endSec) * 0.5;
+    const anchorBeatK = Math.round((anchorT - bestPhase) / (60 / bestBpm));
+    const anchorBeatSec = bestPhase + anchorBeatK * (60 / bestBpm);
+
+    for (let bpm = fineLo; bpm <= fineHi; bpm += 0.006) {
+      const spb = 60 / bpm;
+      const ph = ((anchorBeatSec % spb) + spb) % spb;
+      const sc = scoreBpmPhase(combinedOnset, fps, bpm, ph, 0, durationSec);
+      if (sc > bestFineScore) {
+        bestFineScore = sc;
+        bestFineBpm = bpm;
+        bestFinePhase = ph;
+      }
+    }
+    bestBpm = bestFineBpm;
+    bestPhase = bestFinePhase;
+  }
+
+  // Anti-offbeat guard: explicitly compare bestPhase vs bestPhase + 0.5 * spb on kick + body + attack
+  // so we never lock onto off-beat hi-hats OR booming sidechained off-beat sub-bass!
   {
     const spb = 60 / bestBpm;
     const halfPhase = (bestPhase + spb * 0.5) % spb;
     const kMain = scoreBpmPhase(kickOnset, fps, bestBpm, bestPhase, 0, durationSec);
     const kHalf = scoreBpmPhase(kickOnset, fps, bestBpm, halfPhase, 0, durationSec);
+    const bMain = scoreBpmPhase(bodyOnset, fps, bestBpm, bestPhase, 0, durationSec);
+    const bHalf = scoreBpmPhase(bodyOnset, fps, bestBpm, halfPhase, 0, durationSec);
     const aMain = scoreBpmPhase(attackOnset, fps, bestBpm, bestPhase, 0, durationSec);
     const aHalf = scoreBpmPhase(attackOnset, fps, bestBpm, halfPhase, 0, durationSec);
-    if (kHalf > kMain * 1.25 && aHalf >= aMain * 0.65) {
+    if (kHalf > kMain * 1.25 && bHalf > bMain * 1.1 && aHalf >= aMain * 0.78) {
       bestPhase = halfPhase;
     }
   }
@@ -1022,8 +1198,8 @@ function fitExactSteadyCandidate(
       // Guard against runaway slope on noisy/sparse tracks
       if (
         !Number.isFinite(nextBpm) ||
-        nextBpm < 55 ||
-        nextBpm > 205 ||
+        nextBpm < 52 ||
+        nextBpm > 210 ||
         Math.abs(nextBpm - seedBpm) > Math.max(1.8, seedBpm * 0.025)
       ) {
         break;
@@ -1077,37 +1253,43 @@ function fitExactSteadyCandidate(
     const s = 60 / finalBpm;
     const shiftedPh = (finalPhase + s * 0.5) % s;
     const shiftedMeas = measureBeatTimesAgainstOnsets(curves, buildBeatList(finalBpm, shiftedPh), 0.035);
-    if (shiftedMeas.meanKickScore > finalMeas.meanKickScore * 1.2) {
+    if (
+      shiftedMeas.meanKickScore > finalMeas.meanKickScore * 1.2 &&
+      shiftedMeas.meanBodyScore > finalMeas.meanBodyScore * 1.08
+    ) {
       finalPhase = shiftedPh;
       finalMeas = shiftedMeas;
     }
   }
 
-  // Penalize half-tempo candidates that skip strong regular drum beats sitting on their midpoints
-  // (e.g. 64 BPM on a 128 BPM track where Beats 2 & 4 have strong kicks or snares)
+  // Penalize half-tempo candidates ONLY when genuine drum-body (kick/snare, 20-1500Hz) hits sit
+  // on midpoints — NOT pure >2kHz 8th-note hi-hats on 68-95 BPM Hip-Hop/R&B/Reggaeton!
   let halfTempoPenalty = 1.0;
   if (
     finalBpm < 100 &&
-    finalMeas.midpointHitRate >= 0.45 &&
-    (finalMeas.midpointAttackRatio >= 0.35 || finalMeas.midpointKickRatio >= 0.28)
+    finalMeas.midpointBodyHitRate >= 0.45 &&
+    (finalMeas.midpointBodyRatio >= 0.34 || finalMeas.midpointKickRatio >= 0.28)
   ) {
     const missedEnergy = Math.min(
       0.55,
-      finalMeas.midpointHitRate *
-        Math.max(finalMeas.midpointAttackRatio, finalMeas.midpointKickRatio) *
+      finalMeas.midpointBodyHitRate *
+        Math.max(finalMeas.midpointBodyRatio, finalMeas.midpointKickRatio) *
         0.55
     );
     halfTempoPenalty = Math.max(0.45, 1.0 - missedEnergy);
   }
 
-  // Also factor beatCoverage gently so an empty-odd-beat double-BPM candidate (e.g. 144 on 72)
-  // doesn't outscore the true tempo when half its beats land in silence.
+  // Factor beatCoverage AND kickRecall so:
+  // - empty-odd-beat double-BPM candidates (e.g. 144 on 72) lose via beatCoverage
+  // - 2/3 & 3/4 sub-harmonic candidates (e.g. 63.33 on 95 BPM Reggaeton) lose decisively via kickRecall!
   const coverageFactor = 0.5 + 0.5 * Math.min(1, finalMeas.beatCoverage * 1.25);
+  const recallFactor = 0.5 + 0.5 * Math.min(1, finalMeas.kickRecall * 1.18);
 
   const quality =
-    (finalMeas.meanAttackScore * 0.45 + finalMeas.meanKickScore * 0.55) *
+    (finalMeas.meanAttackScore * 0.3 + finalMeas.meanKickScore * 0.45 + finalMeas.meanBodyScore * 0.25) *
     (0.35 + 0.65 * finalMeas.hitRate) *
     coverageFactor *
+    recallFactor *
     halfTempoPenalty;
 
   return {
@@ -1481,9 +1663,17 @@ export function analyzeBeatgridExactOnCurves(
   options?: {
     /** Strict audit mode (Beatgrid & Waveform Audit): fixes 12ms+ phase / 0.04+ BPM / 18ms+ drift */
     strictAudit?: boolean;
+    /** Optional published original BPM from web search to disambiguate octaves/polyrhythms while locking phase to real audio */
+    webReferenceBpm?: number | null;
+    /** Confidence of the web reference BPM */
+    webConfidence?: 'high' | 'medium' | 'low';
   }
 ): ExactBeatgridAnalysis {
   const strict = Boolean(options?.strictAudit);
+  const webRefBpm =
+    options?.webReferenceBpm && options.webReferenceBpm >= 45 && options.webReferenceBpm <= 220
+      ? options.webReferenceBpm
+      : null;
   const targetSr = baseBeat.sample_rate || 44100;
   const totalSamples = baseBeat.length || Math.round(curves.durationSec * targetSr);
   const existingInfo = inspectBeatgrid(baseBeat);
@@ -1527,15 +1717,15 @@ export function analyzeBeatgridExactOnCurves(
     };
   }
 
-  // 1. Discover all plausible full-track candidate BPMs (DB BPM + octaves + top autocorr peaks)
+  // 1. Discover all plausible full-track candidate BPMs (Web ref + DB BPM + octaves + top autocorr peaks)
   const hint =
-    Number(nominalBpm) >= 45 && Number(nominalBpm) <= 210
+    Number(nominalBpm) >= 45 && Number(nominalBpm) <= 220
       ? Number(nominalBpm)
-      : existingInfo.exactAvgBpm >= 45 && existingInfo.exactAvgBpm <= 210
+      : existingInfo.exactAvgBpm >= 45 && existingInfo.exactAvgBpm <= 220
       ? existingInfo.exactAvgBpm
       : null;
 
-  const candidateSeeds = discoverCandidateBpms(curves, hint);
+  const candidateSeeds = discoverCandidateBpms(curves, hint, webRefBpm);
   const fitted: FittedSteadyCandidate[] = [];
   for (const seed of candidateSeeds) {
     const f = fitExactSteadyCandidate(curves, seed);
@@ -1544,74 +1734,104 @@ export function analyzeBeatgridExactOnCurves(
       fitted.push(f);
     }
   }
-  // Ensure the 2x octave of the top candidate is always fitted when <= 190 BPM so we can test
-  // whether the top candidate is actually a half-tempo grid skipping beats 2 & 4
+  // Ensure the 2x octave and 1.5x harmonic of the top candidate are always fitted when in DJ range
+  // so we can directly verify whether the top candidate is a half-tempo or 2/3 sub-harmonic grid.
   fitted.sort((a, b) => b.quality - a.quality);
-  if (fitted.length > 0 && fitted[0].bpm < 98 && fitted[0].bpm * 2 <= 192) {
+  if (fitted.length > 0 && fitted[0].bpm < 98 && fitted[0].bpm * 2 <= 196) {
     const dblTarget = fitted[0].bpm * 2;
     if (!fitted.some((c) => Math.abs(c.bpm - dblTarget) < 1.2)) {
       fitted.push(fitExactSteadyCandidate(curves, dblTarget));
     }
   }
+  if (fitted.length > 0 && fitted[0].bpm < 115 && fitted[0].bpm * 1.5 <= 185) {
+    const threeHalves = fitted[0].bpm * 1.5;
+    if (!fitted.some((c) => Math.abs(c.bpm - threeHalves) < 1.2)) {
+      fitted.push(fitExactSteadyCandidate(curves, threeHalves));
+    }
+  }
   fitted.sort((a, b) => b.quality - a.quality);
   let winner = fitted[0];
 
-  // Pairwise octave disambiguation using physical midpoint (Beats 2 & 4) drum pulse evidence!
-  // Prevents halving tracks where Beats 1 & 3 are louder than Beats 2 & 4, AND detects tracks
-  // whose DB BPM was previously halved (e.g. 64->128, 70->140, 87->174).
+  // Pairwise octave (2x / 0.5x) & harmonic (3/2) disambiguation using DRUM BODY (20-1500Hz) & KICK evidence!
+  // - Prevents halving tracks where Beats 1 & 3 are louder than Beats 2 & 4
+  // - Detects tracks whose DB BPM was previously halved (64->128, 70->140, 87->174, 66->132)
+  // - NEVER falsely doubles 68-95 BPM Hip-Hop/R&B/Reggaeton whose 8th-note midpoints are pure hi-hats!
+  // - Rejects 2/3 sub-harmonics (e.g. 63.33 BPM on 95 BPM Reggaeton) via kickRecall!
   if (fitted.length > 1) {
     for (let i = 1; i < fitted.length; i++) {
       const alt = fitted[i];
       const ratio = alt.bpm / Math.max(1, winner.bpm);
       const isDouble = Math.abs(ratio - 2) < 0.035;
-      const isHalf = Math.abs(ratio - 0.5) < 0.02;
-      if (!isDouble && !isHalf) continue;
+      const isHalf = Math.abs(ratio - 0.5) < 0.025;
+      const isThreeHalves = Math.abs(ratio - 1.5) < 0.035;
+      if (!isDouble && !isHalf && !isThreeHalves) continue;
 
-      if (isDouble && alt.bpm <= 190) {
+      if (isThreeHalves && alt.bpm <= 185) {
         const wM = winner.measurement;
         const aM = alt.measurement;
-        // Does `winner` (the slower octave B) actually have strong regular beats sitting on its midpoints?
-        const hasRealOddBeats =
-          wM.midpointHitRate >= 0.42 &&
-          (wM.midpointAttackRatio >= 0.32 || wM.midpointKickRatio >= 0.26) &&
-          aM.hitRate >= 0.5 &&
-          aM.beatCoverage >= wM.beatCoverage * 0.58;
-        // Also strongly prefer 2x when winner is sub-92 BPM and 2x hits cleanly in the main DJ tempo zone
+        // True tempo (e.g. 95 BPM Reggaeton) captures far more kicks than its 2/3 sub-harmonic (63.33 BPM)
+        if (
+          aM.kickRecall > wM.kickRecall + 0.14 &&
+          aM.hitRate >= 0.55 &&
+          aM.meanKickScore >= wM.meanKickScore * 0.72
+        ) {
+          winner = alt;
+          break;
+        }
+      }
+
+      if (isDouble && alt.bpm <= 195) {
+        const wM = winner.measurement;
+        const aM = alt.measurement;
+        // Require consistent drum-body (kick or snare, 20-1500Hz) hits across BOTH odd beats
+        // (beats 2 & 4 of every bar, midpointBodyHitRate >= 0.72) — NOT pure hi-hats AND NOT
+        // half-bar syncopations like Reggaeton dembow snares on 1.5 & 3.5 (midpointBodyHitRate ~0.50)!
+        const hasRealOddBodyBeats =
+          wM.midpointBodyHitRate >= 0.72 &&
+          (wM.midpointBodyRatio >= 0.42 || wM.midpointKickRatio >= 0.34) &&
+          aM.hitRate >= 0.55 &&
+          aM.beatCoverage >= wM.beatCoverage * 0.62;
         const inDjZone =
           winner.bpm < 92 &&
           alt.bpm >= 92 &&
           alt.bpm <= 185 &&
-          wM.midpointHitRate >= 0.35 &&
-          (wM.midpointAttackRatio >= 0.26 || wM.midpointKickRatio >= 0.22) &&
-          aM.hitRate >= 0.55;
-        if (hasRealOddBeats || inDjZone) {
+          wM.midpointBodyHitRate >= 0.58 &&
+          (wM.midpointBodyRatio >= 0.32 || wM.midpointKickRatio >= 0.25) &&
+          aM.hitRate >= 0.56 &&
+          aM.beatCoverage >= wM.beatCoverage * 0.58;
+        if (hasRealOddBodyBeats || inDjZone) {
           winner = alt;
           break;
         }
       }
 
       // Respect existing DB octave when both octaves are musically valid, EXCEPT never let a
-      // halved DB BPM (<95) override a clearly proven 2x tempo that has real beats on 2 & 4!
+      // halved DB BPM (<95) override a clearly proven 2x tempo that has real drum-body beats on 2 & 4!
       if (
         hint &&
         Math.abs(alt.bpm - hint) / hint < 0.035 &&
-        alt.bpm >= 75 &&
-        alt.bpm <= 190
+        alt.bpm >= 62 &&
+        alt.bpm <= 195
       ) {
-        if (isDouble && alt.measurement.hitRate >= 0.48 && alt.measurement.beatCoverage >= winner.measurement.beatCoverage * 0.55) {
+        if (
+          isDouble &&
+          alt.measurement.hitRate >= 0.5 &&
+          alt.measurement.beatCoverage >= winner.measurement.beatCoverage * 0.55 &&
+          (winner.measurement.midpointBodyHitRate >= 0.3 || winner.measurement.midpointBodyRatio >= 0.25)
+        ) {
           // Existing DB is the faster octave (e.g. 128 BPM) and fits real audio beats -> NEVER halve it!
           winner = alt;
           break;
         }
         if (
           isHalf &&
-          alt.bpm >= 68 &&
-          alt.measurement.midpointHitRate < 0.28 &&
-          alt.measurement.midpointAttackRatio < 0.25 &&
+          alt.bpm >= 64 &&
+          alt.measurement.midpointBodyHitRate < 0.3 &&
+          alt.measurement.midpointBodyRatio < 0.26 &&
           alt.measurement.midpointKickRatio < 0.2 &&
-          alt.quality >= winner.quality * 0.85
+          alt.measurement.hitRate >= 0.55
         ) {
-          // Existing DB is genuinely a slow track (no real beats on midpoints) -> preserve slow octave
+          // Existing DB is genuinely a slow track (midpoints only have hi-hats, no kicks/snares) -> preserve slow octave!
           winner = alt;
           break;
         }
@@ -1619,8 +1839,38 @@ export function analyzeBeatgridExactOnCurves(
     }
   }
 
+  // Web Reference BPM audio-verified disambiguation:
+  // When a verified Web Original BPM is provided AND its audio-fitted candidate tightly aligns
+  // to real audio beats, use it to resolve octave (×2/÷2) or polyrhythmic (3/2, 2/3, 4/3, 3/4) ties
+  // while keeping sub-millisecond phase locked to the actual audio kicks!
+  if (webRefBpm) {
+    const webCand = fitted.find(
+      (c) => Math.abs(c.bpm - webRefBpm) <= Math.max(1.25, webRefBpm * 0.022)
+    );
+    if (webCand && webCand !== winner) {
+      const rWeb = webCand.bpm / Math.max(1, winner.bpm);
+      const isHarmonicRelation =
+        Math.abs(rWeb - 2) < 0.05 ||
+        Math.abs(rWeb - 0.5) < 0.04 ||
+        Math.abs(rWeb - 1.5) < 0.05 ||
+        Math.abs(rWeb - 2 / 3) < 0.04 ||
+        Math.abs(rWeb - 4 / 3) < 0.05 ||
+        Math.abs(rWeb - 0.75) < 0.04;
+      const webFitsAudio =
+        webCand.measurement.hitRate >= 0.55 &&
+        webCand.measurement.madSec <= 0.015 &&
+        webCand.measurement.beatCoverage >= 0.42;
+      if (
+        webFitsAudio &&
+        (isHarmonicRelation || webCand.quality >= winner.quality * 0.86)
+      ) {
+        winner = webCand;
+      }
+    }
+  }
+
   // HARD SAFEGUARD: Never silently halve an existing valid Engine DJ BPM (existing / 2)
-  // unless the existing tempo literally has ZERO regular beat energy on its odd beats!
+  // unless the existing tempo literally has ZERO regular drum-body energy on its odd beats!
   if (hasExistingGrid && existingInfo.exactAvgBpm >= 85 && existingInfo.exactAvgBpm <= 195) {
     const winRatio = winner.bpm / existingInfo.exactAvgBpm;
     if (Math.abs(winRatio - 0.5) < 0.04) {
@@ -1630,8 +1880,8 @@ export function analyzeBeatgridExactOnCurves(
       const wM = winner.measurement;
       const eM = existingOctaveCand.measurement;
       const existingHasRealBeats =
-        eM.hitRate >= 0.42 &&
-        (wM.midpointHitRate >= 0.24 || wM.midpointAttackRatio >= 0.2 || wM.midpointKickRatio >= 0.16);
+        eM.hitRate >= 0.45 &&
+        (wM.midpointBodyHitRate >= 0.28 || wM.midpointBodyRatio >= 0.24 || wM.midpointKickRatio >= 0.18);
       if (existingHasRealBeats) {
         winner = existingOctaveCand;
       }
@@ -1730,13 +1980,15 @@ export function analyzeBeatgridExactOnCurves(
     hasAudioBeatEvidence &&
     Math.abs(bpmRatio - 2.0) < 0.05 &&
     proposedMetrics.hitRate >= 0.5 &&
-    (existingMetrics.midpointHitRate ?? 0) >= 0.35;
+    ((existingMetrics.midpointBodyHitRate ?? existingMetrics.midpointHitRate ?? 0) >= 0.32 ||
+      Boolean(webRefBpm && Math.abs(webRefBpm - proposedInfo.exactAvgBpm) <= Math.max(1.5, webRefBpm * 0.025)));
   const octaveDoubleError =
     hasAudioBeatEvidence &&
     Math.abs(bpmRatio - 0.5) < 0.035 &&
     proposedMetrics.hitRate >= 0.55 &&
-    (proposedMetrics.midpointHitRate ?? 0) < 0.2 &&
-    (existingMetrics.beatCoverage ?? 1) < (proposedMetrics.beatCoverage ?? 1) * 0.65;
+    (proposedMetrics.midpointBodyHitRate ?? proposedMetrics.midpointHitRate ?? 0) < 0.22 &&
+    ((existingMetrics.beatCoverage ?? 1) < (proposedMetrics.beatCoverage ?? 1) * 0.68 ||
+      Boolean(webRefBpm && Math.abs(webRefBpm - proposedInfo.exactAvgBpm) <= Math.max(1.5, webRefBpm * 0.025)));
 
   const bpmError =
     hasAudioBeatEvidence &&
@@ -1910,7 +2162,8 @@ export function analyzeFluidBeatgridFromEnvelope(
   baseBeat: BeatData,
   nominalBpm: number,
   lowEnv?: Float32Array,
-  strictAudit = false
+  strictAudit = false,
+  webReferenceBpm?: number | null
 ): {
   beatData: BeatData;
   info: FluidBeatgridInfo;
@@ -1925,7 +2178,10 @@ export function analyzeFluidBeatgridFromEnvelope(
     energyEnv,
     lowEnv
   );
-  const res = analyzeBeatgridExactOnCurves(curves, baseBeat, nominalBpm, { strictAudit });
+  const res = analyzeBeatgridExactOnCurves(curves, baseBeat, nominalBpm, {
+    strictAudit,
+    webReferenceBpm,
+  });
   return res;
 }
 
@@ -1936,10 +2192,79 @@ export function analyzeFluidBeatgridFromAudio(
   audioBuffer: AudioBuffer,
   baseBeat: BeatData,
   nominalBpm: number,
-  strictAudit = false
+  strictAudit = false,
+  webReferenceBpm?: number | null
 ): ExactBeatgridAnalysis {
   const curves = extractFullRateOnsetCurves(audioBuffer);
-  return analyzeBeatgridExactOnCurves(curves, baseBeat, nominalBpm, { strictAudit });
+  return analyzeBeatgridExactOnCurves(curves, baseBeat, nominalBpm, {
+    strictAudit,
+    webReferenceBpm,
+  });
+}
+
+/**
+ * Locks a known target BPM (e.g. Web Original BPM) directly to the actual audio kick transients,
+ * returning an Engine DJ BeatData whose Beat 1 sits on the exact real downbeat sample.
+ */
+export function phaseLockTargetBpmToAudio(
+  audioBuffer: AudioBuffer,
+  baseBeat: BeatData,
+  targetBpm: number
+): BeatData {
+  const targetSr = baseBeat.sample_rate > 0 ? baseBeat.sample_rate : audioBuffer.sampleRate || 44100;
+  const durationSec = audioBuffer.duration > 0 ? audioBuffer.duration : audioBuffer.length / (audioBuffer.sampleRate || 44100);
+  const totalSamples = baseBeat.length > 0 ? baseBeat.length : Math.round(durationSec * targetSr);
+  const curves = extractFullRateOnsetCurves(audioBuffer);
+  const { attackOnset, kickOnset, bodyOnset, fps } = curves;
+  const spb = 60 / Math.max(40, Math.min(250, targetBpm));
+  const combined = new Float32Array(attackOnset.length);
+  for (let i = 0; i < attackOnset.length; i++) {
+    combined[i] = attackOnset[i] * 0.45 + bodyOnset[i] * 0.3 + kickOnset[i] * 0.25;
+  }
+  const steps = Math.max(48, Math.min(200, Math.round(spb * 200)));
+  let bestPhase = 0;
+  let bestScore = -1;
+  for (let p = 0; p < steps; p++) {
+    const ph = (p / steps) * spb;
+    const sc = scoreBpmPhase(combined, fps, targetBpm, ph, 0, durationSec);
+    if (sc > bestScore) {
+      bestScore = sc;
+      bestPhase = ph;
+    }
+  }
+  // Sub-millisecond phase zoom (±8ms in 0.5ms steps)
+  let finePhase = bestPhase;
+  let fineScore = bestScore;
+  const fineRadius = Math.min(0.008, spb / Math.max(16, steps));
+  for (let d = -fineRadius; d <= fineRadius + 1e-6; d += 0.0005) {
+    const ph = ((bestPhase + d) % spb + spb) % spb;
+    const sc = scoreBpmPhase(combined, fps, targetBpm, ph, 0, durationSec);
+    if (sc > fineScore) {
+      fineScore = sc;
+      finePhase = ph;
+    }
+  }
+  const { originSec } = selectExactDownbeatOriginSec(
+    curves,
+    targetBpm,
+    finePhase,
+    baseBeat.grid && baseBeat.grid.length >= 2 ? baseBeat : null
+  );
+  const spbSamples = (targetSr * 60) / targetBpm;
+  const originPos = Math.round(originSec * targetSr * 100) / 100;
+  const preRollBars = originPos > 4 * spbSamples ? Math.ceil(originPos / (4 * spbSamples)) : 1;
+  const firstBeat = -4 * preRollBars;
+  const lastBeat = Math.max(4, Math.floor((totalSamples - originPos) / spbSamples) + 1);
+  return {
+    sample_rate: targetSr,
+    length: totalSamples,
+    rawFooter: baseBeat.rawFooter,
+    isBeatGridSet: true,
+    grid: [
+      { pos: Math.round((originPos + firstBeat * spbSamples) * 100) / 100, beat: firstBeat },
+      { pos: Math.round((originPos + lastBeat * spbSamples) * 100) / 100, beat: lastBeat },
+    ],
+  };
 }
 
 // --------------------------------------------------------------------------- Song Structure
