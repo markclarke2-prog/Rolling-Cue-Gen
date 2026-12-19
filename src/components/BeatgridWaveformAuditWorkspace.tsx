@@ -53,6 +53,14 @@ import { infoTip } from './InfoTooltip';
 import { MarqueeSelectionBox } from './MarqueeSelectionBox';
 import { WorkspaceProgressBar } from './WorkspaceProgressBar';
 import { useDragSweepList, useVirtualizedMarqueeSelect } from '../core/useMouseBulkSelect';
+import {
+  clearCheckedPlaylists,
+  loadCheckedPlaylists,
+  loadWebBpmSearchEnabled,
+  saveCheckedPlaylists,
+  saveWebBpmSearchEnabled,
+  type CheckedPlaylistMap,
+} from '../core/checkedPlaylistsStore';
 
 interface BeatgridWaveformAuditWorkspaceProps {
   isActive?: boolean;
@@ -126,14 +134,28 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
   const [playlistFilter, setPlaylistFilter] = useState<string>('');
   const [trackFilter, setTrackFilter] = useState<string>('');
   const [expandedFolders, setExpandedFolders] = useState<Set<number>>(() => new Set());
-  const [opts, setOpts] = useState<AuditOptions>({
+  const [opts, setOpts] = useState<AuditOptions>(() => ({
     checkBeatgrid: true,
     checkWaveform: true,
     checkKey: true,
     checkLoudness: true,
     defaultSnapCues: false,
-    searchWebBpm: true,
-  });
+    searchWebBpm: loadWebBpmSearchEnabled(),
+  }));
+  const [checkedPlaylists, setCheckedPlaylists] = useState<CheckedPlaylistMap>(() =>
+    loadCheckedPlaylists('audit', lib?.dbPath)
+  );
+
+  const webBpmEnabled = opts.searchWebBpm !== false;
+  const setWebBpmEnabled = (enabled: boolean) => {
+    saveWebBpmSearchEnabled(enabled);
+    setOpts((o) => ({ ...o, searchWebBpm: enabled }));
+    onStatus(
+      enabled
+        ? 'Web Original BPM Search turned ON — BPM checks will verify against online DJ databases.'
+        : 'Web Original BPM Search turned OFF — BPM checks will use local audio & database analysis only.'
+    );
+  };
 
   // Track checkboxes (usable both BEFORE scanning and AFTER scanning for files, checks, unlocks, fixes)
   const [checkedIds, setCheckedIds] = useState<Set<number>>(() => new Set());
@@ -184,6 +206,7 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
       setSelectAllLibrary(currentList === null);
       setSelectedPlaylistIds(currentList !== null ? new Set([currentList]) : new Set());
       lastPlaylistAnchorRef.current = currentList;
+      setCheckedPlaylists(loadCheckedPlaylists('audit', lib?.dbPath));
       return;
     }
     if (
@@ -620,6 +643,52 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
     });
   };
 
+  const markPlaylistsCheckedFromResults = (
+    auditOut: AuditTrackResult[],
+    mode: 'audit' | 'bpm' | 'fixed',
+    isFullScope: boolean
+  ) => {
+    if (!lib || !auditOut.length || !isFullScope) return;
+    const byId = new Map(auditOut.map((r) => [r.trackId, r]));
+    setCheckedPlaylists((prev) => {
+      const next: CheckedPlaylistMap = { ...prev };
+      const now = Date.now();
+      if (selectAllLibrary) {
+        const issueCount = auditOut.filter((r) => r.status === 'needs_fix').length;
+        next['__all__'] = {
+          checkedAt: now,
+          status: issueCount > 0 ? 'issues' : mode === 'fixed' ? 'fixed' : 'ok',
+          issueCount,
+          trackCount: auditOut.length,
+          mode,
+        };
+      } else {
+        for (const plId of selectedPlaylistIds) {
+          const plTrackIds = lib.playlistTrackIdsRecursive([plId]);
+          const matched = plTrackIds
+            .map((tid) => byId.get(tid))
+            .filter((r): r is AuditTrackResult => Boolean(r));
+          if (plTrackIds.length > 0 && matched.length === 0) continue;
+          const issueCount = matched.filter((r) => r.status === 'needs_fix').length;
+          next[String(plId)] = {
+            checkedAt: now,
+            status: issueCount > 0 ? 'issues' : mode === 'fixed' ? 'fixed' : 'ok',
+            issueCount,
+            trackCount: matched.length || plTrackIds.length,
+            mode,
+          };
+        }
+      }
+      saveCheckedPlaylists('audit', lib.dbPath, next);
+      return next;
+    });
+  };
+
+  const handleClearCheckedPlaylists = () => {
+    setCheckedPlaylists(clearCheckedPlaylists('audit', lib?.dbPath));
+    onStatus('Cleared checked playlist highlights for Beatgrid & Waveform Audit.');
+  };
+
   const handleStartBpmRestoreScan = async (explicitIds?: number[], forceWebRefresh = false) => {
     if (!lib) {
       onAlert('BPM Check & Restore', 'Load your Engine DJ database first.', 'warning');
@@ -640,7 +709,9 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
     const isSubsetReScan =
       Boolean(explicitIds && explicitIds.length > 0) ||
       (results.length > 0 && checkedInPlaylistIds.length > 0);
-    const useWebSearch = opts.searchWebBpm !== false || forceWebRefresh;
+    const isFullScope =
+      !(explicitIds && explicitIds.length > 0) && checkedInPlaylistIds.length === 0;
+    const useWebSearch = opts.searchWebBpm !== false;
 
     setScanning(true);
     cancelScanRef.current = false;
@@ -649,11 +720,11 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
       total: scanList.length,
       detail: useWebSearch
         ? 'Checking audio beatgrid & searching web for original BPM...'
-        : 'Analyzing audio tempo & detecting half/double BPMs...',
+        : 'Analyzing audio tempo & detecting half/double BPMs (Web BPM OFF)...',
     });
     onStatus(
       `Checking BPM across ${scanList.length} track(s) in ${selectedPlaylistName}${
-        useWebSearch ? ' (audio + web original BPM)' : ''
+        useWebSearch ? ' (audio + web original BPM)' : ' (audio only, web BPM off)'
       }...`
     );
 
@@ -670,12 +741,16 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
           respectBeatgridLock: cfg ? cfg.respect_beatgrid_lock !== false : true,
           bpmRestoreOnly: true,
           searchWebBpm: useWebSearch,
-          forceWebBpmRefresh: forceWebRefresh,
+          forceWebBpmRefresh: useWebSearch && forceWebRefresh,
         },
         audioSources,
         (done, total, detail) => setScanProgress({ done, total, detail }),
         () => cancelScanRef.current
       );
+
+      if (!cancelScanRef.current) {
+        markPlaylistsCheckedFromResults(auditOut, 'bpm', isFullScope);
+      }
 
       if (isSubsetReScan && results.length > 0) {
         const byId = new Map(auditOut.map((r) => [r.trackId, r]));
@@ -861,6 +936,8 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
     const isSubsetReScan =
       Boolean(explicitIds && explicitIds.length > 0) ||
       (results.length > 0 && checkedInPlaylistIds.length > 0);
+    const isFullScope =
+      !(explicitIds && explicitIds.length > 0) && checkedInPlaylistIds.length === 0;
 
     setScanning(true);
     cancelScanRef.current = false;
@@ -881,6 +958,10 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
         (done, total, detail) => setScanProgress({ done, total, detail }),
         () => cancelScanRef.current
       );
+
+      if (!cancelScanRef.current) {
+        markPlaylistsCheckedFromResults(auditOut, 'audit', isFullScope);
+      }
 
       if (isSubsetReScan && results.length > 0) {
         const byId = new Map(auditOut.map((r) => [r.trackId, r]));
@@ -1113,43 +1194,45 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
       await new Promise((r) => setTimeout(r, 150));
 
       const appliedIds = new Set(chosen.map((c) => c.trackId));
-      setResults((prev) =>
-        prev.map((r) => {
-          if (!appliedIds.has(r.trackId)) return r;
-          const snappedApplied = Boolean(r.authorizeSnapCues && r.proposedQuickCuesBlob);
-          const nextCues = snappedApplied && r.proposedCues ? r.proposedCues : r.cues;
-          const nextBars = snappedApplied ? r.proposedCueBars : r.beforeCueBars;
-          const nextKey = r.proposedKey !== null ? r.proposedKey : r.currentKey;
-          const remainingWarnings = r.issues.filter((iss) => !iss.fixable && (iss.severity === 'error' || iss.severity === 'warn'));
-          return {
-            ...r,
-            status: remainingWarnings.length > 0 ? 'needs_fix' : 'ok',
-            issues: remainingWarnings,
-            canApplyFix: false,
-            authorize: false,
-            authorizeSnapCues: false,
-            currentBpm: r.proposedBpm,
-            currentOriginMs: r.proposedOriginMs,
-            phaseDeltaMs: 0,
-            currentDurationSec: r.proposedDurationSec,
-            currentKey: nextKey,
-            proposedKey: null,
-            beforeBeat: r.proposedBeat,
-            beforeBands: r.proposedBands,
-            beforeInfo: r.proposedInfo,
-            cues: nextCues,
-            proposedCues: nextCues,
-            beforeCueBars: nextBars,
-            proposedCueBars: nextBars,
-            proposedBeatBlob: null,
-            proposedOverviewBlob: null,
-            proposedTrackDataBlob: null,
-            proposedQuickCuesBlob: null,
-            proposedTrackBpm: null,
-            proposedLengthSec: null,
-          };
-        })
-      );
+      const updatedResults = results.map((r) => {
+        if (!appliedIds.has(r.trackId)) return r;
+        const snappedApplied = Boolean(r.authorizeSnapCues && r.proposedQuickCuesBlob);
+        const nextCues = snappedApplied && r.proposedCues ? r.proposedCues : r.cues;
+        const nextBars = snappedApplied ? r.proposedCueBars : r.beforeCueBars;
+        const nextKey = r.proposedKey !== null ? r.proposedKey : r.currentKey;
+        const remainingWarnings = r.issues.filter(
+          (iss) => !iss.fixable && (iss.severity === 'error' || iss.severity === 'warn')
+        );
+        return {
+          ...r,
+          status: (remainingWarnings.length > 0 ? 'needs_fix' : 'ok') as AuditTrackResult['status'],
+          issues: remainingWarnings,
+          canApplyFix: false,
+          authorize: false,
+          authorizeSnapCues: false,
+          currentBpm: r.proposedBpm,
+          currentOriginMs: r.proposedOriginMs,
+          phaseDeltaMs: 0,
+          currentDurationSec: r.proposedDurationSec,
+          currentKey: nextKey,
+          proposedKey: null,
+          beforeBeat: r.proposedBeat,
+          beforeBands: r.proposedBands,
+          beforeInfo: r.proposedInfo,
+          cues: nextCues,
+          proposedCues: nextCues,
+          beforeCueBars: nextBars,
+          proposedCueBars: nextBars,
+          proposedBeatBlob: null,
+          proposedOverviewBlob: null,
+          proposedTrackDataBlob: null,
+          proposedQuickCuesBlob: null,
+          proposedTrackBpm: null,
+          proposedLengthSec: null,
+        };
+      });
+      setResults(updatedResults);
+      markPlaylistsCheckedFromResults(updatedResults, 'fixed', true);
       setFilterMode('all');
     } catch (e) {
       onAlert(
@@ -1364,6 +1447,9 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
       const isPartiallyChecked =
         !selectAllLibrary && checkedCountInBranch > 0 && checkedCountInBranch < branch.length;
       const isSel = !selectAllLibrary && selectedPlaylistIds.has(pl.id);
+      const checkedRec = checkedPlaylists[String(pl.id)] || null;
+      const checkedIsIssues = checkedRec?.status === 'issues';
+      const checkedIsClean = checkedRec && checkedRec.status !== 'issues';
 
       return (
         <React.Fragment key={pl.id}>
@@ -1385,9 +1471,30 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
               }
             }}
             style={{ paddingLeft: `${8 + depth * 14}px` }}
+            title={
+              checkedRec
+                ? `${pl.title} — Checked in Audit (${
+                    checkedIsIssues
+                      ? `${checkedRec.issueCount || 1} issue(s) found`
+                      : checkedRec.status === 'fixed'
+                      ? 'Fixed & verified'
+                      : 'All OK'
+                  })`
+                : pl.title
+            }
             className={`flex items-center justify-between pr-2.5 py-1 text-[12.5px] cursor-pointer select-none transition-colors ${
+              checkedIsClean
+                ? 'border-l-2 border-[#10b981] dark:border-emerald-500'
+                : checkedIsIssues
+                ? 'border-l-2 border-[#f59e0b] dark:border-amber-500'
+                : ''
+            } ${
               isSel
                 ? 'bg-[#e0f2fe] dark:bg-cyan-950/60 text-[#0c2432] dark:text-cyan-100 font-semibold'
+                : checkedIsClean
+                ? 'bg-[#ecfdf5]/85 dark:bg-emerald-950/35 hover:bg-[#d1fae5]/80 dark:hover:bg-emerald-950/55 text-[#065f46] dark:text-emerald-200'
+                : checkedIsIssues
+                ? 'bg-[#fffbeb]/85 dark:bg-amber-950/30 hover:bg-[#fef3c7]/80 dark:hover:bg-amber-950/50 text-[#92400e] dark:text-amber-200'
                 : isPartiallyChecked
                 ? 'bg-[#f0f9ff]/70 dark:bg-cyan-950/25 text-[#0c2432] dark:text-cyan-200'
                 : 'hover:bg-[#f1f5f9] dark:hover:bg-slate-800/60 text-[#141b26] dark:text-slate-200'
@@ -1446,19 +1553,46 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
               {hasKids ? (
                 <Folder size={13} className="text-[#0284c7] dark:text-cyan-400 shrink-0" />
               ) : (
-                <ListMusic size={13} className="text-[#64748b] dark:text-slate-400 shrink-0" />
+                <ListMusic
+                  size={13}
+                  className={
+                    checkedIsClean
+                      ? 'text-[#059669] dark:text-emerald-400 shrink-0'
+                      : checkedIsIssues
+                      ? 'text-[#d97706] dark:text-amber-400 shrink-0'
+                      : 'text-[#64748b] dark:text-slate-400 shrink-0'
+                  }
+                />
               )}
               <span className="truncate">{pl.title}</span>
             </div>
-            <span className="font-mono-num text-[11px] text-[#64748b] dark:text-slate-400 shrink-0">
-              {pl.count}
-            </span>
+            <div className="flex items-center gap-1 shrink-0 ml-1">
+              {checkedIsClean && (
+                <CheckCircle2
+                  size={12}
+                  className="text-[#059669] dark:text-emerald-400 shrink-0"
+                  aria-label="Playlist checked"
+                />
+              )}
+              {checkedIsIssues && (
+                <span className="inline-flex items-center gap-0.5 px-1 py-px rounded bg-[#fef3c7] dark:bg-amber-900/60 border border-[#fcd34d] dark:border-amber-700 text-[#b45309] dark:text-amber-200 font-mono-num text-[9.5px] font-semibold leading-none">
+                  <AlertTriangle size={9} />
+                  {checkedRec.issueCount || '!'}
+                </span>
+              )}
+              <span className="font-mono-num text-[11px] text-[#64748b] dark:text-slate-400 shrink-0">
+                {pl.count}
+              </span>
+            </div>
           </div>
           {kids.length > 0 && isExp && renderTree(pl.id, depth + 1)}
         </React.Fragment>
       );
     });
   };
+
+  const checkedPlaylistCount = Object.keys(checkedPlaylists).length;
+  const allLibCheckedRec = checkedPlaylists['__all__'] || null;
 
   const scanButtonCount =
     checkedInPlaylistIds.length > 0 ? checkedInPlaylistIds.length : targetTracks.length;
@@ -1566,11 +1700,26 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                     Clear
                   </button>
                 </div>
-                <span className="font-mono-num text-[#0891b2] dark:text-cyan-400 font-semibold truncate">
-                  {selectAllLibrary
-                    ? 'All Library'
-                    : `${selectedPlaylistIds.size} picked`}
-                </span>
+                <div className="flex items-center gap-1.5 min-w-0">
+                  {checkedPlaylistCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleClearCheckedPlaylists}
+                      {...infoTip(
+                        'Clear Checked Playlist Highlights',
+                        'Resets the green/amber checked markers on playlists in this workspace.'
+                      )}
+                      className="px-1.5 py-0.5 rounded bg-[#ecfdf5] dark:bg-emerald-950/50 hover:bg-[#d1fae5] dark:hover:bg-emerald-900/60 border border-[#a7f3d0] dark:border-emerald-800 text-[#047857] dark:text-emerald-300 font-medium text-[10.5px] cursor-pointer whitespace-nowrap"
+                    >
+                      {checkedPlaylistCount} done · Clear
+                    </button>
+                  )}
+                  <span className="font-mono-num text-[#0891b2] dark:text-cyan-400 font-semibold truncate">
+                    {selectAllLibrary
+                      ? 'All Library'
+                      : `${selectedPlaylistIds.size} picked`}
+                  </span>
+                </div>
               </div>
             )}
           </div>
@@ -1584,9 +1733,19 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
               <>
                 <div
                   onClick={selectEntireLibrary}
-                  className={`flex items-center justify-between px-3 py-1.5 text-[12.5px] cursor-pointer select-none border-b border-[#f1f5f9] dark:border-slate-800 ${
+                  className={`flex items-center justify-between px-3 py-1.5 text-[12.5px] cursor-pointer select-none border-b border-[#f1f5f9] dark:border-slate-800 transition-colors ${
+                    allLibCheckedRec
+                      ? allLibCheckedRec.status === 'issues'
+                        ? 'border-l-2 border-l-[#f59e0b]'
+                        : 'border-l-2 border-l-[#10b981]'
+                      : ''
+                  } ${
                     selectAllLibrary
                       ? 'bg-[#e0f2fe] dark:bg-cyan-950/60 text-[#0c2432] dark:text-cyan-100 font-semibold'
+                      : allLibCheckedRec?.status === 'issues'
+                      ? 'bg-[#fffbeb]/80 dark:bg-amber-950/25 hover:bg-[#fef3c7]/80 text-[#92400e] dark:text-amber-200'
+                      : allLibCheckedRec
+                      ? 'bg-[#ecfdf5]/80 dark:bg-emerald-950/30 hover:bg-[#d1fae5]/80 text-[#065f46] dark:text-emerald-200'
                       : 'hover:bg-[#f1f5f9] dark:hover:bg-slate-800/60 text-[#141b26] dark:text-slate-200'
                   }`}
                 >
@@ -1594,9 +1753,17 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                     <Sparkles size={13} className="text-[#0891b2] dark:text-cyan-400 shrink-0" />
                     <span className="truncate">Entire Library Collection</span>
                   </div>
-                  <span className="font-mono-num text-[11px] text-[#64748b] dark:text-slate-400 shrink-0">
-                    {rows.length}
-                  </span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {allLibCheckedRec && allLibCheckedRec.status !== 'issues' && (
+                      <CheckCircle2 size={12} className="text-[#059669] dark:text-emerald-400" />
+                    )}
+                    {allLibCheckedRec?.status === 'issues' && (
+                      <AlertTriangle size={11} className="text-[#d97706] dark:text-amber-400" />
+                    )}
+                    <span className="font-mono-num text-[11px] text-[#64748b] dark:text-slate-400 shrink-0">
+                      {rows.length}
+                    </span>
+                  </div>
                 </div>
                 {renderTree(null, 0)}
               </>
@@ -1681,24 +1848,48 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
             />
             <span>Audit Loudness (LUFS), clipping &amp; dead silence</span>
           </label>
-          <label
+          <div
             {...infoTip(
-              'Search Web for Original BPM',
-              'Looks up each track’s official original BPM on the web (Beatport, Tunebat, SongBPM, etc.) during BPM checks to catch halved/doubled or wrong tempos—even without local audio files attached.'
+              'Web Original BPM Search (ON / OFF)',
+              'Turn ON to look up each track’s official published BPM on SongBPM & Deezer during BPM checks. Turn OFF for faster offline/local-audio-only BPM analysis.'
             )}
-            className="flex items-start gap-2 text-[12px] text-[#141b26] dark:text-slate-200 cursor-pointer"
+            className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded border text-[12px] transition-colors ${
+              webBpmEnabled
+                ? 'bg-[#f0f9ff] dark:bg-cyan-950/40 border-[#7dd3fc] dark:border-cyan-800 text-[#0c4a6e] dark:text-cyan-100'
+                : 'bg-[#f8fafc] dark:bg-slate-800/60 border-[#cbd5e1] dark:border-slate-700 text-[#475569] dark:text-slate-300'
+            }`}
           >
-            <input
-              type="checkbox"
-              checked={opts.searchWebBpm !== false}
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Globe
+                size={13}
+                className={
+                  webBpmEnabled
+                    ? 'text-[#0891b2] dark:text-cyan-400 shrink-0'
+                    : 'text-[#94a3b8] dark:text-slate-500 shrink-0'
+                }
+              />
+              <span className="font-medium truncate">Web BPM Search</span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={webBpmEnabled}
               disabled={scanning || applying}
-              onChange={(e) =>
-                setOpts((o) => ({ ...o, searchWebBpm: e.target.checked }))
-              }
-              className="mt-0.5 accent-[#0891b2]"
-            />
-            <span>Search web for original track BPM (verifies half/double BPM)</span>
-          </label>
+              onClick={() => setWebBpmEnabled(!webBpmEnabled)}
+              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] font-bold tracking-wide cursor-pointer disabled:opacity-45 shrink-0 transition-colors ${
+                webBpmEnabled
+                  ? 'bg-[#0891b2] text-white'
+                  : 'bg-[#cbd5e1] dark:bg-slate-700 text-[#334155] dark:text-slate-300'
+              }`}
+            >
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  webBpmEnabled ? 'bg-emerald-300' : 'bg-slate-400 dark:bg-slate-500'
+                }`}
+              />
+              {webBpmEnabled ? 'ON' : 'OFF'}
+            </button>
+          </div>
           <label
             {...infoTip(
               'Re-Align Hot Cues',
@@ -1859,6 +2050,27 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={webBpmEnabled}
+                disabled={scanning || applying}
+                onClick={() => setWebBpmEnabled(!webBpmEnabled)}
+                {...infoTip(
+                  webBpmEnabled ? 'Web BPM Search is ON' : 'Web BPM Search is OFF',
+                  webBpmEnabled
+                    ? 'Click to turn OFF web original BPM lookups and run local audio/database BPM checks only.'
+                    : 'Click to turn ON web original BPM lookups (SongBPM & Deezer) during BPM checks.'
+                )}
+                className={`px-2 py-1 rounded border text-[11.5px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-40 whitespace-nowrap transition-colors ${
+                  webBpmEnabled
+                    ? 'bg-[#ecfdf5] dark:bg-emerald-950/50 border-[#6ee7b7] dark:border-emerald-700 text-[#065f46] dark:text-emerald-200 hover:bg-[#d1fae5] dark:hover:bg-emerald-900/60'
+                    : 'bg-[#f8fafc] dark:bg-slate-800 border-[#cbd5e1] dark:border-slate-600 text-[#64748b] dark:text-slate-400 hover:bg-[#eef2f7] dark:hover:bg-slate-700'
+                }`}
+              >
+                <Globe size={12} />
+                Web BPM: {webBpmEnabled ? 'ON' : 'OFF'}
+              </button>
               {/* Track Selection & File Linking Controls (work both BEFORE & AFTER scan) */}
               {onBindAudioFiles && (
                 <>
@@ -2882,8 +3094,10 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                     disabled={scanning || applying}
                     onClick={() => void handleStartBpmRestoreScan([inspectedResult.trackId], true)}
                     {...infoTip(
-                      'Check BPM (Audio + Web)',
-                      'Runs full-rate audio beatgrid analysis together with a fresh web search for this track’s original published BPM.'
+                      webBpmEnabled ? 'Check BPM (Audio + Web)' : 'Check BPM (Audio Only)',
+                      webBpmEnabled
+                        ? 'Runs full-rate audio beatgrid analysis together with a fresh web search for this track’s original published BPM.'
+                        : 'Runs full-rate audio beatgrid analysis only (Web BPM Search is turned OFF).'
                     )}
                     className="px-2 py-0.5 bg-[#f0f9ff] dark:bg-cyan-950/60 hover:bg-[#e0f2fe] dark:hover:bg-cyan-900/70 text-[#0c4a6e] dark:text-cyan-200 font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap disabled:opacity-40"
                   >
@@ -3170,8 +3384,10 @@ export const BeatgridWaveformAuditWorkspace: React.FC<
                       disabled={scanning || applying}
                       onClick={() => void handleStartBpmRestoreScan([preScanInspector.track.id], true)}
                       {...infoTip(
-                        'Check BPM (Audio + Web)',
-                        'Analyzes this track’s audio transients AND searches the web for its original published BPM in one click.'
+                        webBpmEnabled ? 'Check BPM (Audio + Web)' : 'Check BPM (Audio Only)',
+                        webBpmEnabled
+                          ? 'Analyzes this track’s audio transients AND searches the web for its original published BPM in one click.'
+                          : 'Analyzes this track’s audio transients only (Web BPM Search is turned OFF).'
                       )}
                       className="px-2 py-0.5 bg-[#f0f9ff] dark:bg-cyan-950/60 hover:bg-[#e0f2fe] dark:hover:bg-cyan-900/70 text-[#0c4a6e] dark:text-cyan-200 font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap disabled:opacity-40"
                     >

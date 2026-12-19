@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   Activity,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Compass,
@@ -82,6 +83,12 @@ import {
 } from './core/keyboard';
 import { useDragSweepList, useVirtualizedMarqueeSelect } from './core/useMouseBulkSelect';
 import { MarqueeSelectionBox } from './components/MarqueeSelectionBox';
+import {
+  CheckedPlaylistMap,
+  clearCheckedPlaylists,
+  loadCheckedPlaylists,
+  saveCheckedPlaylists,
+} from './core/checkedPlaylistsStore';
 import { SUPPORTED_EXTS, addFilesToLibrary } from './core/libraryImport';
 import {
   DirHandleWithPerm,
@@ -261,6 +268,7 @@ export default function App() {
   );
   const [overwrite, setOverwrite] = useState<boolean>(Boolean(cfg.overwrite));
   const [flatImport, setFlatImport] = useState<boolean>(Boolean(cfg.flat_import));
+  const [cueCheckedPlaylists, setCueCheckedPlaylists] = useState<CheckedPlaylistMap>({});
   const [fullScreen, setFullScreen] = useState<boolean>(() => isDesktopApp());
   const userExitedFsRef = useRef<boolean>(false);
 
@@ -515,6 +523,38 @@ export default function App() {
       return { allTracks, allPlaylists };
     },
     [expandAllParentPlaylists]
+  );
+
+  useEffect(() => {
+    setCueCheckedPlaylists(loadCheckedPlaylists('cue_gen', lib?.dbPath));
+  }, [lib]);
+
+  const markCuePlaylistsChecked = useCallback(
+    (listIds: number[], status: 'ok' | 'fixed' = 'ok', mode = 'cue_gen') => {
+      if (!lib || listIds.length === 0) return;
+      const now = Date.now();
+      setCueCheckedPlaylists((prev) => {
+        const next: CheckedPlaylistMap = { ...prev };
+        for (const id of listIds) {
+          const trackCount = lib.playlistTrackIdsRecursive([id]).length;
+          next[String(id)] = {
+            checkedAt: now,
+            status,
+            trackCount,
+            issueCount: 0,
+            mode,
+          };
+        }
+        saveCheckedPlaylists('cue_gen', lib.dbPath, next);
+        return next;
+      });
+    },
+    [lib]
+  );
+
+  const cueCheckedCount = useMemo(
+    () => playlists.filter((p) => Boolean(cueCheckedPlaylists[String(p.id)])).length,
+    [playlists, cueCheckedPlaylists]
   );
 
   const openLibraryBytes = useCallback(
@@ -2124,6 +2164,7 @@ export default function App() {
       const isSelected = selectedPlNode === iid;
       const isTicked = plTicks.has(p.id);
       const isFav = favPlaylistSet.has(p.id);
+      const checkedRec = cueCheckedPlaylists[String(p.id)];
       const colorHex = playlistColors[String(p.id)] || '';
       const isDropInto = dndCueOver?.kind === 'pl-into' && dndCueOver.id === p.id;
       const isDropBefore = dndCueOver?.kind === 'pl-before' && dndCueOver.id === p.id;
@@ -2187,7 +2228,11 @@ export default function App() {
               isDropInto
                 ? 'bg-[#bae6fd] dark:bg-cyan-900/70 ring-1 ring-inset ring-[#0891b2] dark:ring-cyan-400 text-[#0c2432] dark:text-cyan-100 font-medium'
                 : isSelected
-                ? 'bg-[#e0f2fe] dark:bg-cyan-950/70 text-[#0c2432] dark:text-cyan-200 font-medium'
+                ? `bg-[#e0f2fe] dark:bg-cyan-950/70 text-[#0c2432] dark:text-cyan-200 font-medium${
+                    checkedRec ? ' border-l-2 border-[#10b981]' : ''
+                  }`
+                : checkedRec
+                ? 'bg-[#ecfdf5]/85 dark:bg-emerald-950/35 hover:bg-[#d1fae5]/85 dark:hover:bg-emerald-950/55 border-l-2 border-[#10b981] text-[#065f46] dark:text-emerald-200'
                 : 'hover:bg-[#f1f5f9] dark:hover:bg-slate-800/80 text-[#141b26] dark:text-slate-200'
             }`}
             style={{
@@ -2230,7 +2275,13 @@ export default function App() {
               ) : (
                 <ListMusic
                   size={13}
-                  className={isSelected ? 'text-[#0891b2] dark:text-cyan-400 shrink-0' : 'text-[#64748b] dark:text-slate-400 shrink-0'}
+                  className={
+                    isSelected
+                      ? 'text-[#0891b2] dark:text-cyan-400 shrink-0'
+                      : checkedRec
+                      ? 'text-[#059669] dark:text-emerald-400 shrink-0'
+                      : 'text-[#64748b] dark:text-slate-400 shrink-0'
+                  }
                 />
               )}
               <span className="truncate">
@@ -2241,6 +2292,17 @@ export default function App() {
                   </span>
                 )}
               </span>
+              {checkedRec && (
+                <span
+                  {...infoTip(
+                    'Playlist Checked in Cue Generator',
+                    `Checked ${new Date(checkedRec.checkedAt).toLocaleString()} (${checkedRec.mode === 'duplicates' ? 'Duplicates check' : 'Cue pipeline'}).`
+                  )}
+                  className="inline-flex items-center shrink-0 text-[#059669] dark:text-emerald-400"
+                >
+                  <CheckCircle2 size={12} />
+                </span>
+              )}
             </div>
 
             <div className="flex items-center gap-1 shrink-0 ml-1">
@@ -3463,7 +3525,10 @@ export default function App() {
       targetListIds.length === 1
         ? `playlist "${playlists.find((p) => p.id === targetListIds[0])?.title || `#${targetListIds[0]}`}"`
         : `${targetListIds.length} ticked playlists`;
-    await runCuePipeline(targetTracks, { scopeLabel });
+    const cueRes = await runCuePipeline(targetTracks, { scopeLabel });
+    if (!cancelFlagRef.current && (cueRes.written > 0 || cueRes.skipped > 0)) {
+      markCuePlaylistsChecked(targetListIds, cueRes.written > 0 ? 'fixed' : 'ok', 'cue_gen');
+    }
   };
 
   const handleGenerateForTrackIds = async (trackIds: number[]) => {
@@ -3472,9 +3537,12 @@ export default function App() {
     const target = rows.filter((r) => pickedSet.has(r.id));
     if (!target.length) return;
     setSelectedTracks(pickedSet);
-    await runCuePipeline(target, {
+    const cueRes = await runCuePipeline(target, {
       scopeLabel: target.length === 1 ? (target[0].title || '1 track') : `${target.length} selected tracks`,
     });
+    if (!cancelFlagRef.current && currentList !== null && (cueRes.written > 0 || cueRes.skipped > 0)) {
+      markCuePlaylistsChecked([currentList], cueRes.written > 0 ? 'fixed' : 'ok', 'cue_gen');
+    }
   };
 
   const handleGenerate = async () => {
@@ -3495,7 +3563,10 @@ export default function App() {
       return;
     }
     const target = rows.filter((r) => selectedTracks.has(r.id));
-    await runCuePipeline(target);
+    const cueRes = await runCuePipeline(target);
+    if (!cancelFlagRef.current && currentList !== null && (cueRes.written > 0 || cueRes.skipped > 0)) {
+      markCuePlaylistsChecked([currentList], cueRes.written > 0 ? 'fixed' : 'ok', 'cue_gen');
+    }
   };
 
   // ------------------------------------------------------------- Import Audio
@@ -4034,7 +4105,9 @@ export default function App() {
     const scope =
       scopeIds || (plTicks.size > 0 ? Array.from(plTicks) : null);
     const dups = lib.playlistDuplicates(scope);
+    const checkedScopeIds = scope ?? playlists.map((p) => p.id);
     if (dups.size === 0) {
+      markCuePlaylistsChecked(checkedScopeIds, 'ok', 'duplicates');
       const msg = scope
         ? 'No duplicate tracks found in the ticked playlists.'
         : 'No duplicate tracks found in any playlist.';
@@ -4112,6 +4185,7 @@ export default function App() {
         ? `Removed ${removed} duplicate entr${removed === 1 ? 'y' : 'ies'} from ${touched} playlist(s) and saved m.db. Backup: ${diskRes.backupPath || backup}`
         : `Removed ${removed} duplicate entr${removed === 1 ? 'y' : 'ies'} from ${touched} playlist(s). Backup: ${backup}`
     );
+    markCuePlaylistsChecked(checkedScopeIds, 'fixed', 'duplicates');
     showAlert(
       'Duplicates',
       `Removed ${removed} duplicate playlist entr${removed === 1 ? 'y' : 'ies'} from ${touched} playlist(s).\n\nYour library and audio files were not touched.\nBackup: ${diskRes.backupPath || backup}`
@@ -5844,6 +5918,23 @@ export default function App() {
               </span>
             </div>
             <div className="flex items-center gap-1 shrink-0 text-[12px]">
+              {cueCheckedCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearCheckedPlaylists('cue_gen', lib?.dbPath);
+                    setCueCheckedPlaylists({});
+                  }}
+                  {...infoTip(
+                    'Clear Checked Highlights',
+                    `${cueCheckedCount} playlist(s) highlighted as checked in Cue Generator. Click to reset highlights.`
+                  )}
+                  className="px-1.5 py-0.5 rounded bg-[#ecfdf5] dark:bg-emerald-950/50 hover:bg-[#d1fae5] dark:hover:bg-emerald-900/60 border border-[#6ee7b7] dark:border-emerald-700 text-[#065f46] dark:text-emerald-300 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <CheckCircle2 size={10} />
+                  {cueCheckedCount} done · Clear
+                </button>
+              )}
               <button
                 type="button"
                 {...infoTip('Untick All Playlists', 'Clears all playlist [x] ticks on the left.')}
@@ -5975,6 +6066,7 @@ export default function App() {
                       const iid = `pl${fp.id}`;
                       const isSel = selectedPlNode === iid;
                       const cHex = playlistColors[String(fp.id)];
+                      const favChecked = cueCheckedPlaylists[String(fp.id)];
                       return (
                         <div
                           key={`cue-fav-${fp.id}`}
@@ -6001,7 +6093,11 @@ export default function App() {
                           onClick={() => selectPlaylistNode(iid)}
                           className={`flex items-center justify-between px-2.5 py-1 text-[12.5px] cursor-pointer transition-colors ${
                             isSel
-                              ? 'bg-[#e0f2fe] dark:bg-cyan-950/70 text-[#0c2432] dark:text-cyan-200 font-medium'
+                              ? `bg-[#e0f2fe] dark:bg-cyan-950/70 text-[#0c2432] dark:text-cyan-200 font-medium${
+                                  favChecked ? ' border-l-2 border-[#10b981]' : ''
+                                }`
+                              : favChecked
+                              ? 'bg-[#ecfdf5]/85 dark:bg-emerald-950/35 hover:bg-[#d1fae5]/85 dark:hover:bg-emerald-950/55 border-l-2 border-[#10b981] text-[#065f46] dark:text-emerald-200'
                               : 'hover:bg-[#f1f5f9] dark:hover:bg-slate-800/80 text-[#141b26] dark:text-slate-200'
                           }`}
                         >
@@ -6013,6 +6109,12 @@ export default function App() {
                               />
                             )}
                             <span className="truncate">{fp.title}</span>
+                            {favChecked && (
+                              <CheckCircle2
+                                size={11}
+                                className="text-[#059669] dark:text-emerald-400 shrink-0"
+                              />
+                            )}
                           </div>
                           <span className="font-mono-num text-[11px] text-[#4b586e] dark:text-slate-400 shrink-0">
                             {fp.count}

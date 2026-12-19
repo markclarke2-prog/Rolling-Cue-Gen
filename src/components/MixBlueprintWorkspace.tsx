@@ -40,6 +40,12 @@ import {
 import { EngineLibrary, PlaylistRow, TrackRow } from '../core/engineLib';
 import { AudioSourceMap, KEY_NAMES, camelotRelation, fmtTime, keyName } from '../core/planRunner';
 import { AppSettings } from '../core/settingsStore';
+import {
+  CheckedPlaylistMap,
+  clearCheckedPlaylists,
+  loadCheckedPlaylists,
+  saveCheckedPlaylists,
+} from '../core/checkedPlaylistsStore';
 import { exportM3u8 } from '../core/lexiconEngine';
 import {
   AnalyzedTrackMixItem,
@@ -688,6 +694,20 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
     [leafPlaylists, selectedPlaylistId]
   );
 
+  const [checkedPlaylists, setCheckedPlaylists] = useState<CheckedPlaylistMap>({});
+
+  useEffect(() => {
+    setCheckedPlaylists(loadCheckedPlaylists('mix_blueprint', lib?.dbPath));
+  }, [lib]);
+
+  const checkedPlaylistCount = useMemo(
+    () => leafPlaylists.filter((p) => Boolean(checkedPlaylists[String(p.id)])).length,
+    [leafPlaylists, checkedPlaylists]
+  );
+
+  const selectedPlaylistChecked =
+    selectedPlaylistId !== null ? checkedPlaylists[String(selectedPlaylistId)] : undefined;
+
   const playlistTracks = useMemo(() => {
     if (!lib || selectedPlaylistId === null) return [];
     const ids = lib.playlistTracks(selectedPlaylistId);
@@ -1030,6 +1050,20 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
       setShowMixRules(false);
       if (selectedPlaylist) {
         setSaveTitle(`${selectedPlaylist.title} (Mix Blueprint)`);
+        setCheckedPlaylists((prev) => {
+          const next: CheckedPlaylistMap = {
+            ...prev,
+            [String(selectedPlaylist.id)]: {
+              checkedAt: Date.now(),
+              status: 'ok',
+              trackCount: solved.entries.length,
+              issueCount: 0,
+              mode: 'blueprint',
+            },
+          };
+          saveCheckedPlaylists('mix_blueprint', lib.dbPath, next);
+          return next;
+        });
       }
       const solverTag =
         solved.solverUsed === 'exact_dp'
@@ -1756,16 +1790,20 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
                 disabled={analyzing || leafPlaylists.length === 0}
                 {...infoTip(
                   'Source Engine DJ Playlist',
-                  'Pick any synced Engine DJ playlist to calculate an optimal mix order and exact Mix-Out / Mix-In cue points for every transition.'
+                  'Pick any synced Engine DJ playlist to calculate an optimal mix order and exact Mix-Out / Mix-In cue points for every transition. Playlists marked with ✓ have already been checked.'
                 )}
-                className="h-7 px-2.5 rounded-md border border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[12px] font-medium max-w-[240px]"
+                className={`h-7 px-2.5 rounded-md border text-[12px] font-medium max-w-[240px] transition-colors ${
+                  selectedPlaylistChecked
+                    ? 'border-[#10b981] dark:border-emerald-600 bg-[#ecfdf5] dark:bg-emerald-950/40 text-[#065f46] dark:text-emerald-200'
+                    : 'border-[#c8d2e1] dark:border-slate-700 bg-white dark:bg-slate-800'
+                }`}
               >
                 {leafPlaylists.length === 0 ? (
                   <option value="">No playlists loaded</option>
                 ) : (
                   leafPlaylists.map((p) => (
                     <option key={p.id} value={p.id}>
-                      {p.title}
+                      {checkedPlaylists[String(p.id)] ? `✓ ${p.title}` : p.title}
                     </option>
                   ))
                 )}
@@ -1773,6 +1811,34 @@ export const MixBlueprintWorkspace: React.FC<MixBlueprintWorkspaceProps> = ({
               <span className="px-1.5 py-0.5 rounded bg-[#f1f5f9] dark:bg-slate-800 text-[11px] font-mono-num font-semibold text-[#475569] dark:text-slate-300 whitespace-nowrap">
                 {playlistTracks.length} track{playlistTracks.length === 1 ? '' : 's'}
               </span>
+              {selectedPlaylistChecked && (
+                <span
+                  {...infoTip(
+                    'Playlist Checked',
+                    `Mix Blueprint analyzed ${new Date(selectedPlaylistChecked.checkedAt).toLocaleString()}.`
+                  )}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#ecfdf5] dark:bg-emerald-950/50 border border-[#6ee7b7] dark:border-emerald-700 text-[#065f46] dark:text-emerald-300 text-[11px] font-semibold whitespace-nowrap"
+                >
+                  <CheckCircle2 size={11} />
+                  Checked
+                </span>
+              )}
+              {checkedPlaylistCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearCheckedPlaylists('mix_blueprint', lib?.dbPath);
+                    setCheckedPlaylists({});
+                  }}
+                  {...infoTip(
+                    'Clear Checked Highlights',
+                    `${checkedPlaylistCount} playlist(s) marked checked in Mix Blueprint. Click to clear.`
+                  )}
+                  className="px-1.5 py-0.5 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-600 text-[10.5px] font-medium text-[#475569] dark:text-slate-300 cursor-pointer whitespace-nowrap"
+                >
+                  {checkedPlaylistCount} done · Clear
+                </button>
+              )}
             </div>
 
             {/* Collapsible Mix Rules Toggle */}

@@ -60,6 +60,12 @@ import {
 } from '../core/engineLib';
 import { detectMusicalKeyFromAudio } from '../core/audioAnalysis';
 import {
+  CheckedPlaylistMap,
+  clearCheckedPlaylists,
+  loadCheckedPlaylists,
+  saveCheckedPlaylists,
+} from '../core/checkedPlaylistsStore';
+import {
   PLAYLIST_COLOR_SWATCHES,
   buildTrackPlaylistsIndex,
   evaluateSmartlist,
@@ -248,6 +254,63 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
   const [sortCol, setSortCol] = useState<SortColumn>('order');
   const [sortAsc, setSortAsc] = useState(true);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
+  const [dexCheckedPlaylists, setDexCheckedPlaylists] = useState<CheckedPlaylistMap>({});
+
+  useEffect(() => {
+    setDexCheckedPlaylists(loadCheckedPlaylists('dexicon', lib?.dbPath));
+  }, [lib]);
+
+  const markDexPlaylistsChecked = (listIds: number[], mode: string) => {
+    if (!lib || listIds.length === 0) return;
+    const now = Date.now();
+    setDexCheckedPlaylists((prev) => {
+      const next: CheckedPlaylistMap = { ...prev };
+      for (const id of listIds) {
+        const trackCount = lib.playlistTrackIdsRecursive([id]).length;
+        next[String(id)] = {
+          checkedAt: now,
+          status: 'ok',
+          trackCount,
+          issueCount: 0,
+          mode,
+        };
+      }
+      saveCheckedPlaylists('dexicon', lib.dbPath, next);
+      return next;
+    });
+  };
+
+  const toggleDexPlaylistChecked = (listId: number) => {
+    if (!lib) return;
+    setDexCheckedPlaylists((prev) => {
+      const next: CheckedPlaylistMap = { ...prev };
+      const key = String(listId);
+      if (next[key]) {
+        delete next[key];
+      } else {
+        next[key] = {
+          checkedAt: Date.now(),
+          status: 'ok',
+          trackCount: lib.playlistTrackIdsRecursive([listId]).length,
+          issueCount: 0,
+          mode: 'manual',
+        };
+      }
+      saveCheckedPlaylists('dexicon', lib.dbPath, next);
+      return next;
+    });
+  };
+
+  const activeScopeListIds = (): number[] => {
+    if (viewTickedPlaylists && plTicks.size > 0) return Array.from(plTicks);
+    if (currentList !== null && auditBucket === 'playlist') return [currentList];
+    return [];
+  };
+
+  const dexCheckedCount = useMemo(
+    () => playlists.filter((p) => Boolean(dexCheckedPlaylists[String(p.id)])).length,
+    [playlists, dexCheckedPlaylists]
+  );
 
   useEffect(() => {
     onSelectedIdsChange?.(selectedIds);
@@ -1073,6 +1136,10 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
         await new Promise((r) => setTimeout(r, 12));
       }
       const res = lib.updateTracksMetadata(updates);
+      const scopeIds = activeScopeListIds();
+      if (res.updated > 0 && scopeIds.length > 0) {
+        markDexPlaylistsChecked(scopeIds, 'tags');
+      }
       updated = res.updated;
       backup = res.backup;
       onRefreshLibrary(currentList);
@@ -1338,6 +1405,10 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
       }
 
       setDiffPreview(null);
+      const scopeIds = activeScopeListIds();
+      if (updated > 0 && scopeIds.length > 0) {
+        markDexPlaylistsChecked(scopeIds, 'cleanup');
+      }
       onRefreshLibrary(currentList);
       onStatus(
         `Staged ${updated} tag update(s) in session — Engine DJ m.db not updated yet (click Save changes to m.db when ready).`
@@ -1392,6 +1463,10 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
         await new Promise((r) => setTimeout(r, 10));
       }
 
+      const scopeIds = activeScopeListIds();
+      if (updated > 0 && scopeIds.length > 0) {
+        markDexPlaylistsChecked(scopeIds, 'cue_shift');
+      }
       onRefreshLibrary(currentList);
       onStatus(
         `Shifted cues & beatgrids by ${ms > 0 ? '+' : ''}${ms} ms across ${updated} track(s) in session (click Save changes to m.db to update Engine DJ).`
@@ -1648,6 +1723,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
       const isActive = !activeSmartlist && auditBucket === 'playlist' && currentList === p.id;
       const isTicked = plTicks.has(p.id);
       const isFav = favSet.has(p.id);
+      const checkedRec = dexCheckedPlaylists[String(p.id)];
       const colorHex = playlistColors[String(p.id)] || '';
       const isDropInto = dndOver?.kind === 'pl-into' && dndOver.id === p.id;
       const isDropBefore = dndOver?.kind === 'pl-before' && dndOver.id === p.id;
@@ -1709,7 +1785,11 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               isDropInto
                 ? 'bg-[#bae6fd] dark:bg-cyan-900/60 ring-1 ring-inset ring-[#0891b2] text-[#0c2432] dark:text-cyan-100 font-semibold'
                 : isActive || (viewTickedPlaylists && isTicked)
-                ? 'bg-[#e0f2fe] dark:bg-cyan-950/60 text-[#0c2432] dark:text-cyan-100 font-semibold'
+                ? `bg-[#e0f2fe] dark:bg-cyan-950/60 text-[#0c2432] dark:text-cyan-100 font-semibold${
+                    checkedRec ? ' border-l-2 border-[#10b981]' : ''
+                  }`
+                : checkedRec
+                ? 'bg-[#ecfdf5]/85 dark:bg-emerald-950/35 hover:bg-[#d1fae5]/85 dark:hover:bg-emerald-950/55 border-l-2 border-[#10b981] text-[#065f46] dark:text-emerald-200'
                 : isTicked
                 ? 'bg-[#f0f9ff] dark:bg-cyan-950/30 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/50 text-[#141b26] dark:text-slate-100'
                 : 'hover:bg-[#f1f5f9] dark:hover:bg-slate-800/70 text-[#141b26] dark:text-slate-200'
@@ -1751,12 +1831,38 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               ) : (
                 <ListMusic
                   size={13}
-                  className={isActive ? 'text-[#0891b2] dark:text-cyan-400 shrink-0' : 'text-[#64748b] dark:text-slate-400 shrink-0'}
+                  className={
+                    isActive
+                      ? 'text-[#0891b2] dark:text-cyan-400 shrink-0'
+                      : checkedRec
+                      ? 'text-[#059669] dark:text-emerald-400 shrink-0'
+                      : 'text-[#64748b] dark:text-slate-400 shrink-0'
+                  }
                 />
               )}
               <span className="truncate">{p.title}</span>
             </div>
-            <div className="flex items-center gap-1.5 shrink-0 ml-1">
+            <div className="flex items-center gap-1 shrink-0 ml-1">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleDexPlaylistChecked(p.id);
+                }}
+                {...infoTip(
+                  checkedRec ? 'Checked in Dexicon (click to clear)' : 'Mark Playlist Checked',
+                  checkedRec
+                    ? `Checked ${new Date(checkedRec.checkedAt).toLocaleString()}. Click to clear this playlist's checked highlight.`
+                    : 'Highlights this playlist as checked in Dexicon.'
+                )}
+                className={`p-0.5 cursor-pointer transition-opacity ${
+                  checkedRec
+                    ? 'text-[#059669] dark:text-emerald-400 opacity-100'
+                    : 'text-[#cbd5e1] dark:text-slate-600 opacity-0 group-hover:opacity-100 hover:text-[#059669]'
+                }`}
+              >
+                <CheckCircle2 size={11} />
+              </button>
               <button
                 type="button"
                 onClick={(e) => {
@@ -2223,6 +2329,25 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               </button>
             </div>
           </div>
+          {dexCheckedCount > 0 && (
+            <div className="px-2.5 py-1 bg-[#ecfdf5] dark:bg-emerald-950/40 border-b border-[#a7f3d0] dark:border-emerald-800/70 flex items-center justify-between gap-1 shrink-0 text-[11px] text-[#065f46] dark:text-emerald-300">
+              <span className="inline-flex items-center gap-1 font-medium">
+                <CheckCircle2 size={11} className="shrink-0" />
+                {dexCheckedCount} checked
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  clearCheckedPlaylists('dexicon', lib?.dbPath);
+                  setDexCheckedPlaylists({});
+                }}
+                {...infoTip('Clear Checked Highlights', 'Resets all checked playlist highlights in Dexicon.')}
+                className="text-[10.5px] font-semibold underline hover:text-[#047857] dark:hover:text-emerald-200 cursor-pointer"
+              >
+                Clear
+              </button>
+            </div>
+          )}
           {(activePlaylist || plTicks.size > 0) && (
             <div className="px-2.5 py-1 bg-[#f8fafc] dark:bg-[#0d1522] border-b border-[#e2e8f0] dark:border-slate-700 flex items-center justify-between gap-1 shrink-0 text-[11px]">
               <span className="text-[#64748b] dark:text-slate-400 truncate">
@@ -2334,6 +2459,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                   const isActive =
                     !activeSmartlist && auditBucket === 'playlist' && currentList === fp.id;
                   const cHex = playlistColors[String(fp.id)];
+                  const favChecked = dexCheckedPlaylists[String(fp.id)];
                   return (
                     <div
                       key={`fav-${fp.id}`}
@@ -2365,7 +2491,11 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                       }}
                       className={`flex items-center justify-between px-2.5 py-1 text-[12px] cursor-pointer transition-colors ${
                         isActive
-                          ? 'bg-[#e0f2fe] dark:bg-cyan-950/60 text-[#0c2432] dark:text-cyan-100 font-semibold'
+                          ? `bg-[#e0f2fe] dark:bg-cyan-950/60 text-[#0c2432] dark:text-cyan-100 font-semibold${
+                              favChecked ? ' border-l-2 border-[#10b981]' : ''
+                            }`
+                          : favChecked
+                          ? 'bg-[#ecfdf5]/85 dark:bg-emerald-950/35 hover:bg-[#d1fae5]/85 dark:hover:bg-emerald-950/55 border-l-2 border-[#10b981] text-[#065f46] dark:text-emerald-200'
                           : 'hover:bg-[#f1f5f9] dark:hover:bg-slate-800/70 text-[#141b26] dark:text-slate-200'
                       }`}
                     >
@@ -2377,6 +2507,12 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                           />
                         )}
                         <span className="truncate">{fp.title}</span>
+                        {favChecked && (
+                          <CheckCircle2
+                            size={11}
+                            className="text-[#059669] dark:text-emerald-400 shrink-0"
+                          />
+                        )}
                       </div>
                       <span className="font-mono-num text-[11px] text-[#4b586e] dark:text-slate-400 shrink-0">
                         {fp.count}
@@ -2437,7 +2573,12 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 <button
                   type="button"
                   disabled={busy || plTicks.size === 0}
-                  onClick={() => void onCuePlaylists(Array.from(plTicks))}
+                  onClick={() => {
+                    const targetIds = Array.from(plTicks);
+                    void onCuePlaylists(targetIds).then(() => {
+                      markDexPlaylistsChecked(targetIds, 'cue_batch');
+                    });
+                  }}
                   {...infoTip('Cue Ticked Playlists', 'Generates hot cues across every unique track inside all checked playlists.')}
                   className={`px-2 py-0.5 rounded border font-medium flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-40 whitespace-nowrap ${
                     plTicks.size > 0
