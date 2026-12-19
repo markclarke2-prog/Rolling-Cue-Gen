@@ -1,9 +1,10 @@
 {
   "version": "3.3.7",
-  "buildTime": "2026-12-19T11:56:03.381Z",
-  "url": "Rollin Cue Generator Setup 3.3.7.exe",
-  "sha256": "10d3be798a59201a3d1660f9d793cc28a7d4689c3e091c5ada247cd9ec08bf03",
-  "size": 975978,
-  "releasePage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v3.3.4",
-  "notes": "Rollin Cue Generator v3.3.4 — Engine DJ Database Write Fix for Mix Blueprint (atomic playlist + track linked-list inserts, automatic duplicate title disambiguation, databaseUuid fallback, Windows Defender rename retry, and 1-click saving of ordered playlists + Mix-In/Mix-Out cues & Smart Outro Loops), plus inline Mix Blueprint Track Editing (metadata editing, drag-and-drop reordering, undo history, and compatibility-ranked Add/Insert/Replace Track Picker) and Beatmatched Mix Blueprint Preview."
+  "buildTime": "12/19/2026 14:14:10",
+  "url": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/download/v3.3.7/Rollin.Cue.Generator.Setup.3.3.7.exe",
+  "sha256": "ae967441c408ea63fb23a2ae827d9c3d2cd710f185d822f325fe4a125d18521c",
+  "size": 88858277,
+  "releasePage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v3.3.7",
+  "notes": "Rollin Cue Generator v3.3.7 — High-accuracy Beatgrid & BPM analyzer upgrade (20–1500Hz drum-body crossover, kick-recall sub-harmonic guard, sub-millisecond phase locking & energetic-core tracking across 35 verified test cases), Web Original BPM Search integrated directly into Check BPM (with DJ BPM/Camelot filename parsing & native Windows Desktop IPC support), and mouse drag Bulk Select."
 }
+
