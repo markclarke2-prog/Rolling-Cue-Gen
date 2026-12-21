@@ -1992,16 +1992,49 @@ export class EngineLibrary {
     shouldStop?: () => boolean
   ): number {
     if (updates.size === 0) return 0;
+    const pdCols = this.tableColumns('PerformanceData');
     const total = updates.size;
     let done = 0;
     this.db.run('BEGIN');
     try {
       for (const [trackId, blob] of updates.entries()) {
         if (shouldStop && shouldStop()) break;
-        this.db.run(`UPDATE PerformanceData SET quickCues=? WHERE trackId=?`, [
-          blob,
-          trackId,
-        ]);
+        const existingPd = this.queryOne(
+          `SELECT trackId FROM PerformanceData WHERE trackId=?`,
+          [trackId]
+        );
+        if (!existingPd && pdCols.size > 0) {
+          const insertMap: [string, string | number | Uint8Array | null][] = [
+            ['trackId', trackId],
+          ];
+          if (pdCols.has('trackdata')) {
+            insertMap.push(['trackData', buildTrackData(44100, 0)]);
+          }
+          if (pdCols.has('beatdata')) {
+            insertMap.push(['beatData', new Uint8Array(0)]);
+          }
+          if (pdCols.has('quickcues')) {
+            insertMap.push(['quickCues', blob]);
+          }
+          if (pdCols.has('overviewwaveformdata')) {
+            insertMap.push(['overviewWaveFormData', null]);
+          }
+          if (pdCols.has('loops')) {
+            insertMap.push(['loops', new Uint8Array(0)]);
+          }
+          if (pdCols.has('activeonloadloops')) {
+            insertMap.push(['activeOnLoadLoops', 0]);
+          }
+          this.db.run(
+            `INSERT INTO PerformanceData (${insertMap.map(([k]) => k).join(',')}) VALUES (${insertMap.map(() => '?').join(',')})`,
+            insertMap.map(([, v]) => v)
+          );
+        } else {
+          this.db.run(`UPDATE PerformanceData SET quickCues=? WHERE trackId=?`, [
+            blob,
+            trackId,
+          ]);
+        }
         done += 1;
         if (progress) progress(done, total);
       }
@@ -2125,7 +2158,35 @@ export class EngineLibrary {
     this.db.run('BEGIN');
     try {
       for (const [trackId, payload] of updates.entries()) {
-        if (activeCol) {
+        const existingPd = this.queryOne(
+          `SELECT trackId FROM PerformanceData WHERE trackId=?`,
+          [trackId]
+        );
+        if (!existingPd && pdCols.size > 0) {
+          const insertMap: [string, string | number | Uint8Array | null][] = [
+            ['trackId', trackId],
+          ];
+          if (pdCols.has('trackdata')) {
+            insertMap.push(['trackData', buildTrackData(44100, 0)]);
+          }
+          if (pdCols.has('beatdata')) {
+            insertMap.push(['beatData', new Uint8Array(0)]);
+          }
+          if (pdCols.has('quickcues')) {
+            insertMap.push(['quickCues', encodeQuickCues(emptyCues(), -1.0, 0)]);
+          }
+          if (pdCols.has('overviewwaveformdata')) {
+            insertMap.push(['overviewWaveFormData', null]);
+          }
+          insertMap.push([loopsCol, payload.loops]);
+          if (activeCol) {
+            insertMap.push([activeCol, payload.activeOnLoadMask ?? 0]);
+          }
+          this.db.run(
+            `INSERT INTO PerformanceData (${insertMap.map(([k]) => k).join(',')}) VALUES (${insertMap.map(() => '?').join(',')})`,
+            insertMap.map(([, v]) => v)
+          );
+        } else if (activeCol) {
           this.db.run(
             `UPDATE PerformanceData SET ${loopsCol}=?, ${activeCol}=? WHERE trackId=?`,
             [payload.loops, payload.activeOnLoadMask ?? 0, trackId]

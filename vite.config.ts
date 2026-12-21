@@ -177,7 +177,29 @@ export default defineConfig(() => {
             // Only update update.json to point at the .zip if a Windows .exe installer isn't already present here
             const hasExe = fs.existsSync(path.join(targetDir, exeName));
             const manifestPath = path.join(targetDir, 'update.json');
-            const defaultNotes = `Rollin Cue Generator v${appVersion} — High-accuracy Beatgrid & BPM analyzer upgrade (20–1500Hz drum-body crossover, kick-recall sub-harmonic guard, sub-millisecond phase locking & energetic-core tracking across 35 verified test cases), Web Original BPM Search integrated directly into Check BPM (with DJ BPM/Camelot filename parsing & native Windows Desktop IPC support), and mouse drag Bulk Select.`;
+            const defaultNotes = `Rollin Cue Generator v${appVersion} — Full Memory Cues workflow (Hot Cues, Memory Cues, or Both in Cue Generator, Memory Cues workspace with direct Engine DJ m.db sync, Engine DJ Main Load Cue, Live CDJ Bar Countdown, Rekordbox XML Memory Cue round-trip & Cue Normalizer), PerformanceData upsert & CueCanvas stability fixes, streamlined logical workspace layout with global Save m.db access, and automatic manifest/version syncing.`;
+            let resolvedNotes = defaultNotes;
+            for (const candidatePath of [
+              path.resolve(__dirname, 'updates/update.json'),
+              manifestPath,
+            ]) {
+              if (fs.existsSync(candidatePath)) {
+                try {
+                  const prev = JSON.parse(fs.readFileSync(candidatePath, 'utf8'));
+                  if (
+                    prev &&
+                    prev.version === appVersion &&
+                    typeof prev.notes === 'string' &&
+                    prev.notes.trim().length > 0
+                  ) {
+                    resolvedNotes = prev.notes.trim();
+                    break;
+                  }
+                } catch {
+                  // ignore invalid json
+                }
+              }
+            }
             const releasePageUrl = `https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v${appVersion}`;
 
             if (!hasExe) {
@@ -191,7 +213,7 @@ export default defineConfig(() => {
               if (relDir !== 'windows-installer/updates') {
                 manifest.releasePage = releasePageUrl;
               }
-              manifest.notes = defaultNotes;
+              manifest.notes = resolvedNotes;
               fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
             }
 

@@ -6,7 +6,7 @@
 
 export const APP_NAME = 'Rollin Cue Generator';
 export const APP_VERSION =
-  typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '3.3.8';
+  typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '3.3.10';
 export const APP_BUILD_TIME =
   typeof __APP_BUILD_TIME__ !== 'undefined' ? __APP_BUILD_TIME__ : '';
 export const SETTINGS_KEY = 'AutoCueEngineDJ_settings_v1';
@@ -89,6 +89,7 @@ export const DEFAULT_PLAYLIST_CREATOR_SETTINGS: PlaylistCreatorSettings = {
 
 export type AppTheme = 'light' | 'dark';
 export type WaveformTheme = 'club_rgb' | 'rekordbox_blue' | 'serato_rgb' | 'monochrome';
+export type CueTargetMode = 'hot_cues' | 'memory_cues' | 'both';
 
 export interface AppSettings {
   db_path: string;
@@ -117,6 +118,8 @@ export interface AppSettings {
   show_cue_bars: boolean;
   respect_beatgrid_lock: boolean;
   auto_loops: boolean;
+  auto_memory_cues: boolean;
+  cue_target: CueTargetMode;
   genre_auto_profiles: boolean;
   watch_folder: string;
   favorite_playlists: number[];
@@ -193,6 +196,8 @@ export const DEFAULTS: AppSettings = {
   show_cue_bars: true,
   respect_beatgrid_lock: true,
   auto_loops: true,
+  auto_memory_cues: true,
+  cue_target: 'hot_cues',
   genre_auto_profiles: false,
   watch_folder: '',
   favorite_playlists: [],
@@ -299,6 +304,14 @@ export function loadSettings(): AppSettings {
   data.show_cue_bars = data.show_cue_bars !== false;
   data.respect_beatgrid_lock = data.respect_beatgrid_lock !== false;
   data.auto_loops = data.auto_loops !== false;
+  data.auto_memory_cues = data.auto_memory_cues !== false;
+  if (
+    data.cue_target !== 'hot_cues' &&
+    data.cue_target !== 'memory_cues' &&
+    data.cue_target !== 'both'
+  ) {
+    data.cue_target = 'hot_cues';
+  }
   data.watch_folder = typeof data.watch_folder === 'string' ? data.watch_folder : '';
   if (!data.learned_style || !Array.isArray(data.learned_style.pads) || !data.learned_style.pads.length) {
     data.use_style = false;

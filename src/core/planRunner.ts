@@ -21,6 +21,7 @@ import { AppSettings } from './settingsStore';
 import { styleCues } from './styleLearner';
 import { analyzeFluidBeatgridFromEnvelope, inspectBeatgrid } from './djayPro';
 import { resolveGenreCueProfile } from './genreCueProfiles';
+import { loadMemoryCuesMap } from './memoryCuesStore';
 
 export const MODES = [
   'arrangement',
@@ -319,6 +320,9 @@ export async function buildPlan(
     cue_colours: cfg.cue_colours,
   };
 
+  const cueTarget = cfg.cue_target || 'hot_cues';
+  const existingMemMap = cueTarget === 'memory_cues' ? loadMemoryCuesMap(lib.dbPath) : {};
+
   for (let idx = 0; idx < tracks.length; idx++) {
     if (shouldStop && shouldStop()) break;
     const t = tracks[idx];
@@ -332,12 +336,18 @@ export async function buildPlan(
       continue;
     }
 
-    const existingN = existingCueCount(pd);
+    const existingN =
+      cueTarget === 'memory_cues'
+        ? (existingMemMap[String(tid)] || []).length
+        : existingCueCount(pd);
     if (existingN && !overwrite) {
       report.push({
         trackId: tid,
         title,
-        status: `skipped - has ${existingN} cue(s)`,
+        status:
+          cueTarget === 'memory_cues'
+            ? `skipped - has ${existingN} memory cue(s)`
+            : `skipped - has ${existingN} cue(s)`,
         cueCount: 0,
         existingCount: existingN,
       });

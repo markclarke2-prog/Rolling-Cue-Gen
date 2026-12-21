@@ -1,10 +1,8 @@
 {
-  "version": "3.3.8",
-  "buildTime": "12/19/2026 16:57:09",
-  "url": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/download/v3.3.8/Rollin.Cue.Generator.Setup.3.3.8.exe",
-  "sha256": "8d488881e8bd9184e18dfff0dd95fb3d3fd99439b8691df5abb0512270040a6b",
-  "size": 88849560,
-  "releasePage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v3.3.8",
-  "notes": "Rollin Cue Generator v3.3.8 — High-accuracy Beatgrid & BPM analyzer upgrade (20–1500Hz drum-body crossover, kick-recall sub-harmonic guard, sub-millisecond phase locking & energetic-core tracking across 35 verified test cases), Web Original BPM Search integrated directly into Check BPM (with DJ BPM/Camelot filename parsing & native Windows Desktop IPC support), and mouse drag Bulk Select."
+  "version": "3.3.10",
+  "buildTime": "2026-12-20T23:18:34.249Z",
+  "url": "Rollin Cue Generator Setup 3.3.10.exe",
+  "sha256": "482c94b0a51c230d45c5118e0f5da2a72d5ba3e019c05e142ec6038b80a491eb",
+  "size": 1006214,
+  "notes": "Rollin Cue Generator v3.3.10 — High-accuracy Beatgrid & BPM analyzer upgrade (20–1500Hz drum-body crossover, kick-recall sub-harmonic guard, sub-millisecond phase locking & energetic-core tracking across 35 verified test cases), Web Original BPM Search integrated directly into Check BPM (with DJ BPM/Camelot filename parsing & native Windows Desktop IPC support), and mouse drag Bulk Select."
 }
-

@@ -3,6 +3,7 @@ import {
   CUE_PALETTES,
   CueNormalizeOptions,
   CuePaletteId,
+  MainCueAlignMode,
   applyCueNormalization,
   previewCueNormalization,
 } from '../core/cueNormalizer';
@@ -58,10 +59,16 @@ export const CueNormalizerModal: React.FC<CueNormalizerModalProps> = ({
     sortChronological: true,
     dedupeWithinBeat: true,
     standardizeGenericLabels: true,
+    removeLabelPattern: '',
+    mainCueMode: 'keep',
+    copyHotToMemory: false,
+    promoteMemoryToHot: false,
     palette: 'role_semantic',
     addOutroSafetyLoop: true,
     outroLoopBars: 8,
     outroLoopActiveOnLoad: false,
+    addMixInLoop: false,
+    mixInLoopBars: 8,
   });
 
   useEffect(() => {
@@ -80,30 +87,52 @@ export const CueNormalizerModal: React.FC<CueNormalizerModalProps> = ({
 
   if (!open || !lib || !preview) return null;
 
-  const totalActions = preview.cueTracksModified + preview.outroLoopsAdded;
+  const totalActions =
+    preview.cueTracksModified +
+    preview.memoryCueTracksSynced +
+    preview.outroLoopsAdded +
+    preview.mixInLoopsAdded;
 
   const handleApply = async () => {
     if (totalActions === 0) return;
     const ok = await onConfirm(
-      'Stage Cue & Loop Normalization in Session?',
+      'Stage Cue, Memory Cue & Loop Updates?',
       [
         `Scope: ${scopeLabel} (${preview.totalTracks} tracks)`,
         `• Hot cue sets to update: ${preview.cueTracksModified}`,
         `• Cues reordered chronologically: ${preview.reorderedTracks} track(s)`,
         `• Near-duplicate cues removed: ${preview.dedupedCueCount}`,
+        ...(preview.removedByLabelCount > 0
+          ? [`• Cues removed by label: ${preview.removedByLabelCount}`]
+          : []),
         `• Generic labels cleaned: ${preview.relabeledCueCount}`,
         `• Cue sets recolored: ${preview.recoloredTracks}`,
+        ...(preview.mainCueUpdatedTracks > 0
+          ? [`• Main Load Cues aligned: ${preview.mainCueUpdatedTracks} track(s)`]
+          : []),
+        ...(preview.memoryCueTracksSynced > 0
+          ? [`• Tracks copied Hot → Memory Cues: ${preview.memoryCueTracksSynced}`]
+          : []),
+        ...(preview.promotedFromMemoryCount > 0
+          ? [`• Memory Cues promoted to free Hot Pads: ${preview.promotedFromMemoryCount}`]
+          : []),
         `• Outro safety loops added: ${preview.outroLoopsAdded}`,
+        ...(preview.mixInLoopsAdded > 0
+          ? [`• Mix-In intro loops added: ${preview.mixInLoopsAdded}`]
+          : []),
         '',
-        'All edits stage in your Dexicon session first — m.db on disk is NOT overwritten until you click Save changes to m.db.',
+        'All Engine DJ edits stage in your Dexicon session first — m.db on disk is NOT overwritten until you click Save changes to m.db.',
       ].join('\n'),
       { confirmLabel: `Stage ${totalActions} Update(s)` }
     );
     if (!ok) return;
     const res = applyCueNormalization(lib, tracks, opts);
-    onApplied(
-      `Normalized ${res.cueTracksModified} cue set(s) (${res.dedupedCueCount} deduped, ${res.relabeledCueCount} relabeled) & added ${res.outroLoopsAdded} Outro safety loop(s) in session.`
-    );
+    const parts: string[] = [];
+    if (res.cueTracksModified > 0) parts.push(`${res.cueTracksModified} cue set(s)`);
+    if (res.memoryCueTracksSynced > 0) parts.push(`${res.memoryCueTracksSynced} track(s) synced to Memory Cues`);
+    if (res.outroLoopsAdded > 0) parts.push(`${res.outroLoopsAdded} Outro loop(s)`);
+    if (res.mixInLoopsAdded > 0) parts.push(`${res.mixInLoopsAdded} Mix-In loop(s)`);
+    onApplied(`Updated ${parts.join(', ') || 'cues'} in session.`);
     onClose();
   };
 
@@ -179,6 +208,78 @@ export const CueNormalizerModal: React.FC<CueNormalizerModalProps> = ({
                 <strong>Standardize generic labels</strong> (replaces blank / &ldquo;HOT CUE 1&rdquo; / &ldquo;Cue A&rdquo; with Intro / Build / Drop / Break / Mix Out)
               </span>
             </label>
+            <div className="pt-1 flex flex-wrap items-center gap-2">
+              <label className="text-[11.5px] font-medium text-[#334155] dark:text-slate-300 shrink-0">
+                Remove cues matching label:
+              </label>
+              <input
+                type="text"
+                value={opts.removeLabelPattern || ''}
+                onChange={(e) =>
+                  setOpts((p) => ({ ...p, removeLabelPattern: e.target.value }))
+                }
+                placeholder="e.g. Scratch, Test, Old Cue (comma-separated)"
+                className="flex-1 min-w-[200px] px-2 py-1 rounded border border-[#cbd5e1] dark:border-slate-600 bg-white dark:bg-slate-800 text-[11.5px] text-[#0f172a] dark:text-slate-100"
+              />
+            </div>
+          </div>
+
+          {/* Memory Cues <-> Hot Cues Converter & Main Load Cue */}
+          <div className="space-y-2.5 p-3 rounded border border-[#e2e8f0] dark:border-slate-700 bg-[#f8fafc] dark:bg-slate-900/60">
+            <div className="text-[11px] font-bold uppercase tracking-wider text-rose-700 dark:text-rose-400">
+              Memory Cues &amp; Main Load Cue (Rekordbox / CDJ / Engine OS)
+            </div>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(opts.copyHotToMemory)}
+                onChange={(e) =>
+                  setOpts((p) => ({ ...p, copyHotToMemory: e.target.checked }))
+                }
+                className="accent-rose-600"
+              />
+              <span>
+                <strong>Copy Hot Cues &rarr; Memory Cues</strong> (up to 10 markers per track for live CDJ bar countdowns &amp; Rekordbox XML export)
+              </span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(opts.promoteMemoryToHot)}
+                onChange={(e) =>
+                  setOpts((p) => ({ ...p, promoteMemoryToHot: e.target.checked }))
+                }
+                className="accent-rose-600"
+              />
+              <span>
+                <strong>Promote Memory Cues &rarr; free Hot Cue pads (1–8)</strong> so imported Rekordbox Memory Cues play on Denon Prime hardware
+              </span>
+            </label>
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              <span className="text-[11.5px] font-medium text-[#334155] dark:text-slate-300">
+                Engine DJ Main Load Cue:
+              </span>
+              {(
+                [
+                  { id: 'keep', label: 'Keep Existing' },
+                  { id: 'first_cue', label: 'First Hot Cue' },
+                  { id: 'beat_one', label: 'Beatgrid Beat 1' },
+                ] as { id: MainCueAlignMode; label: string }[]
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setOpts((p) => ({ ...p, mainCueMode: m.id }))}
+                  className={`px-2 py-0.5 rounded border text-[11px] font-medium cursor-pointer ${
+                    (opts.mainCueMode || 'keep') === m.id
+                      ? 'bg-[#0891b2] text-white border-[#0891b2]'
+                      : 'bg-white dark:bg-slate-800 border-[#cbd5e1] dark:border-slate-600 text-[#334155] dark:text-slate-300'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
           </div>
 
           {/* Cue Colour Palette Selector */}
@@ -284,42 +385,77 @@ export const CueNormalizerModal: React.FC<CueNormalizerModalProps> = ({
                     }
                     className="accent-emerald-600"
                   />
-                  <span>Auto-arm Active on Load (Engine OS)</span>
+                  <span>Auto-arm Active on Load (Engine OS &amp; Rekordbox)</span>
                 </label>
+              </div>
+            )}
+
+            <label className="flex items-center gap-2 cursor-pointer pt-1">
+              <input
+                type="checkbox"
+                checked={Boolean(opts.addMixInLoop)}
+                onChange={(e) =>
+                  setOpts((p) => ({ ...p, addMixInLoop: e.target.checked }))
+                }
+                className="accent-[#0891b2]"
+              />
+              <span>
+                <strong>Write Saved Mix-In Intro Loop</strong> starting at Beat 1 (skips tracks that already have a Mix-In/Intro loop)
+              </span>
+            </label>
+            {opts.addMixInLoop && (
+              <div className="flex items-center gap-1.5 pl-5">
+                <span className="text-[#475569] dark:text-slate-400">Mix-In length:</span>
+                {([4, 8, 16] as const).map((b) => (
+                  <button
+                    key={b}
+                    type="button"
+                    onClick={() => setOpts((p) => ({ ...p, mixInLoopBars: b }))}
+                    className={`px-2 py-0.5 rounded border text-[11px] font-semibold cursor-pointer ${
+                      (opts.mixInLoopBars || 8) === b
+                        ? 'bg-[#0891b2] text-white border-[#0891b2]'
+                        : 'bg-white dark:bg-slate-800 border-[#cbd5e1] dark:border-slate-600'
+                    }`}
+                  >
+                    {b} bars
+                  </button>
+                ))}
               </div>
             )}
           </div>
 
           {/* Live Dry-Run Preview Summary */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center font-mono-num">
             <div className="p-2 rounded border border-[#e2e8f0] dark:border-slate-700 bg-white dark:bg-slate-900">
-              <div className="text-[10px] uppercase text-[#64748b] dark:text-slate-400">
-                Cue Sets Changed
+              <div className="text-[10px] font-sans text-[#64748b] dark:text-slate-400">
+                Hot Cue Sets
               </div>
               <div className="text-[16px] font-bold text-[#0891b2] dark:text-cyan-400">
                 {preview.cueTracksModified}
               </div>
             </div>
-            <div className="p-2 rounded border border-[#e2e8f0] dark:border-slate-700 bg-white dark:bg-slate-900">
-              <div className="text-[10px] uppercase text-[#64748b] dark:text-slate-400">
-                Dupes Stripped
+            <div className="p-2 rounded border border-rose-200 dark:border-rose-900/70 bg-rose-50/40 dark:bg-rose-950/25">
+              <div className="text-[10px] font-sans text-rose-700 dark:text-rose-400">
+                Memory Synced
               </div>
-              <div className="text-[16px] font-bold">{preview.dedupedCueCount}</div>
+              <div className="text-[16px] font-bold text-rose-700 dark:text-rose-300">
+                {preview.memoryCueTracksSynced}
+              </div>
             </div>
             <div className="p-2 rounded border border-[#e2e8f0] dark:border-slate-700 bg-white dark:bg-slate-900">
-              <div className="text-[10px] uppercase text-[#64748b] dark:text-slate-400">
-                Labels / Recolored
+              <div className="text-[10px] font-sans text-[#64748b] dark:text-slate-400">
+                Cleaned / Stripped
               </div>
               <div className="text-[16px] font-bold">
-                {preview.relabeledCueCount} / {preview.recoloredTracks}
+                {preview.relabeledCueCount} / {preview.dedupedCueCount + preview.removedByLabelCount}
               </div>
             </div>
             <div className="p-2 rounded border border-emerald-300 dark:border-emerald-800 bg-emerald-50/50 dark:bg-emerald-950/30">
-              <div className="text-[10px] uppercase text-emerald-700 dark:text-emerald-400">
-                Safety Loops Added
+              <div className="text-[10px] font-sans text-emerald-700 dark:text-emerald-400">
+                Loops Added
               </div>
               <div className="text-[16px] font-bold text-emerald-700 dark:text-emerald-300">
-                {preview.outroLoopsAdded}
+                {preview.outroLoopsAdded + preview.mixInLoopsAdded}
               </div>
             </div>
           </div>

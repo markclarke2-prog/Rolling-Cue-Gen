@@ -2,10 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   Activity,
+  Bookmark,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Compass,
+  Database,
   Disc3,
   Download,
   Folder,
@@ -19,6 +21,7 @@ import {
   Pause,
   Pin,
   Play,
+  Plus,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -89,6 +92,18 @@ import {
   loadCheckedPlaylists,
   saveCheckedPlaylists,
 } from './core/checkedPlaylistsStore';
+import {
+  MAX_MEMORY_CUES,
+  MemoryCueDbSyncMode,
+  MemoryCueItem,
+  batchUpdateMemoryCues,
+  loadMemoryCuesMap,
+  makeMemoryCueId,
+  mergeHotCuesIntoMemoryCues,
+  mirrorTracksHotCuesToMemoryCues,
+  setTrackMemoryCues,
+  syncMemoryCuesToEngineDb,
+} from './core/memoryCuesStore';
 import { SUPPORTED_EXTS, addFilesToLibrary } from './core/libraryImport';
 import {
   DirHandleWithPerm,
@@ -133,6 +148,7 @@ import {
   APP_NAME,
   APP_VERSION,
   AppSettings,
+  CueTargetMode,
   DEFAULTS,
   DEFAULT_SMARTLISTS,
   DEFAULT_UPDATE_URL,
@@ -314,6 +330,8 @@ export default function App() {
   const singlePlaySeqRef = useRef<number>(0);
   const [previewEndedNonce, setPreviewEndedNonce] = useState<number>(0);
   const [showRadarDrawer, setShowRadarDrawer] = useState<boolean>(false);
+  const [showMemoryCuesDrawer, setShowMemoryCuesDrawer] = useState<boolean>(false);
+  const [memoryDbSyncMode, setMemoryDbSyncMode] = useState<MemoryCueDbSyncMode>('fill_empty');
   const [activeCueIdx, setActiveCueIdx] = useState<number | null>(null);
   const cueHitTimerRef = useRef<number | null>(null);
 
@@ -1666,6 +1684,11 @@ export default function App() {
     onChange: setSelectedTracks,
   });
 
+  const memoryCuesMap = useMemo(
+    () => (lib ? loadMemoryCuesMap(lib.dbPath) : {}),
+    [lib, bandVersion]
+  );
+
   const selectedTrackCuePreview = useMemo(() => {
     const empty = {
       cues: [] as ReturnType<typeof trackCuePreview>['cues'],
@@ -1679,6 +1702,8 @@ export default function App() {
       trackSense: null as TrackSenseProfile | null,
       phraseSyncMatch: null as PhraseSyncMatch | null,
       loops: [] as LoopPreviewItem[],
+      memoryCues: [] as MemoryCueItem[],
+      mainCueSec: null as number | null,
       rawCueSlots: [] as QuickCueSlot[],
       rawLoopSlots: [] as LoopSlot[],
       sampleRate: 44100,
@@ -1692,7 +1717,10 @@ export default function App() {
     const pd = lib.performanceData(tid);
     const beat = pd?.beatData ? decodeBeatData(pd.beatData) : null;
     const sr = beat?.sample_rate || track?.sample_rate || 44100;
-    const rawCueSlots = decodeQuickCues(pd?.quickCues).cues;
+    const decodedQc = decodeQuickCues(pd?.quickCues);
+    const rawCueSlots = decodedQc.cues;
+    const mainCueSec = decodedQc.main >= 0 && sr > 0 ? decodedQc.main / sr : null;
+    const memoryCues = memoryCuesMap[String(tid)] || [];
     const rawLoopSlots = decodeLoops(pd?.loops, pd?.activeOnLoadLoops ?? 0);
     const loops: LoopPreviewItem[] = rawLoopSlots
       .filter((lp) => lp.isStartSet && lp.isEndSet && lp.startPos >= 0 && lp.endPos > lp.startPos)
@@ -1770,6 +1798,8 @@ export default function App() {
         trackSense,
         phraseSyncMatch,
         loops,
+        memoryCues,
+        mainCueSec,
         rawCueSlots,
         rawLoopSlots,
         sampleRate: sr,
@@ -1788,6 +1818,8 @@ export default function App() {
       trackSense,
       phraseSyncMatch,
       loops,
+      memoryCues,
+      mainCueSec,
       rawCueSlots,
       rawLoopSlots,
       sampleRate: sr,
@@ -1801,6 +1833,7 @@ export default function App() {
     playingTrackId,
     trackViewMap,
     bandVersion,
+    memoryCuesMap,
     phraseSyncDeckId,
     phraseBars,
     cfg.tracksense_auto,
@@ -2805,12 +2838,18 @@ export default function App() {
       showAlert(APP_NAME, 'Load your Engine DJ database first.');
       return;
     }
+    const targetMode: CueTargetMode = cfg.cue_target || 'hot_cues';
     const picks = visibleTracks
-      .filter((t) => existingCueCount(lib.performanceData(t.id)) === 0)
+      .filter((t) =>
+        targetMode === 'memory_cues'
+          ? (memoryCuesMap[String(t.id)] || []).length === 0
+          : existingCueCount(lib.performanceData(t.id)) === 0
+      )
       .map((t) => t.id);
     setSelectedTracks(new Set(picks));
     const where = tracksHeader.split('  -  ')[0] || 'this view';
-    setStatus(`Selected ${picks.length} track(s) with no cues in ${where}.`);
+    const cueNoun = targetMode === 'memory_cues' ? 'memory cues' : 'hot cues';
+    setStatus(`Selected ${picks.length} track(s) with no ${cueNoun} in ${where}.`);
   };
 
   const selectWholePlaylist = () => {
@@ -2902,13 +2941,24 @@ export default function App() {
       return next;
     });
 
+    const cueTarget: CueTargetMode = cfg.cue_target || 'hot_cues';
+    const writeHot = cueTarget === 'hot_cues' || cueTarget === 'both';
+    const writeMemory = cueTarget === 'memory_cues' || cueTarget === 'both';
+    const targetNoun =
+      cueTarget === 'memory_cues'
+        ? 'Memory Cues (+ Main Load Cue)'
+        : cueTarget === 'both'
+        ? 'Hot Cues + Memory Cues'
+        : 'Hot Cues';
+
     if (updates.size === 0) {
+      const existingNoun = cueTarget === 'memory_cues' ? 'Memory Cues' : 'Hot Cues';
       setStatus(
-        `Nothing to write${scopeSuffix} - ${skipped} track(s) skipped because they already have cues. Tick 'Overwrite existing cues' to replace them.`
+        `Nothing to write${scopeSuffix} - ${skipped} track(s) skipped because they already have ${existingNoun}. Tick 'Overwrite existing cues' to replace them.`
       );
       showAlert(
         APP_NAME,
-        `Nothing to write${scopeSuffix}.\n\n${skipped} track(s) already have hot cues.\nEnable "Overwrite existing cues" to replace existing cues.`
+        `Nothing to write${scopeSuffix}.\n\n${skipped} track(s) already have ${existingNoun}.\nEnable "Overwrite existing cues" to replace existing cues.`
       );
       return { written: 0, skipped };
     }
@@ -2940,7 +2990,10 @@ export default function App() {
         return { written: 0, skipped };
       }
     } else {
-      let msg = `${updates.size} unique track(s)${scopeSuffix} will get new hot cues.`;
+      let msg = `${updates.size} unique track(s)${scopeSuffix} will get new ${targetNoun}.`;
+      if (cueTarget === 'memory_cues') {
+        msg += `\nExisting Engine DJ Hot Cue pads (1–8) will be preserved untouched; Engine DJ Main Load Cue will align to Memory Cue #1.`;
+      }
       if (beatUpdates.size > 0) {
         msg += `\n${beatUpdates.size} track(s) will also get Fluid Beatgrid multi-anchor timing.`;
       }
@@ -2960,7 +3013,7 @@ export default function App() {
     cancelFlagRef.current = false;
     setProgressState({
       active: true,
-      label: 'Writing cues',
+      label: cueTarget === 'memory_cues' ? 'Writing Memory Cues' : 'Writing cues',
       done: 0,
       total: updates.size,
       detail: '',
@@ -2973,19 +3026,57 @@ export default function App() {
     if (loopUpdates.size > 0) {
       loopsWritten = lib.writeLoops(loopUpdates);
     }
-    const written = lib.writeQuickCues(
-      updates,
-      (done, total) => {
-        setProgressState({
-          active: true,
-          label: 'Writing cues',
-          done,
-          total,
-          detail: '',
-        });
-      },
-      () => cancelFlagRef.current
-    );
+
+    let written = 0;
+    let memoryTracksWritten = 0;
+    const trackById = new Map(targetTracks.map((tr) => [tr.id, tr]));
+
+    if (writeHot) {
+      written = lib.writeQuickCues(
+        updates,
+        (done, total) => {
+          setProgressState({
+            active: true,
+            label: 'Writing cues',
+            done,
+            total,
+            detail: '',
+          });
+        },
+        () => cancelFlagRef.current
+      );
+    }
+
+    if (writeMemory && updates.size > 0) {
+      const existingMemMap = loadMemoryCuesMap(lib.dbPath);
+      const memUpdates = new Map<number, MemoryCueItem[]>();
+      const mainOnlyDbUpdates = new Map<number, Uint8Array>();
+
+      for (const [tid, blob] of updates.entries()) {
+        const tr = trackById.get(tid);
+        const sr = tr && tr.sample_rate > 0 ? tr.sample_rate : 44100;
+        const decoded = decodeQuickCues(blob);
+        const baseExisting = overwrite ? [] : existingMemMap[String(tid)] || [];
+        const merged = mergeHotCuesIntoMemoryCues(decoded.cues, sr, baseExisting);
+        if (merged.next.length > 0) {
+          memUpdates.set(tid, merged.next);
+          if (!writeHot) {
+            // Preserve existing Engine DJ Hot Cue pads (1–8), only align native Main Load Cue
+            const curQc = decodeQuickCues(lib.performanceData(tid)?.quickCues);
+            const firstMemSample = Math.max(0, merged.next[0].posSec) * sr;
+            mainOnlyDbUpdates.set(tid, encodeQuickCues(curQc.cues, firstMemSample, 1));
+          }
+        }
+      }
+      memoryTracksWritten = batchUpdateMemoryCues(lib.dbPath, memUpdates);
+      if (!writeHot && mainOnlyDbUpdates.size > 0) {
+        lib.writeQuickCues(mainOnlyDbUpdates);
+      }
+      if (!writeHot) {
+        written = memoryTracksWritten;
+      }
+    }
+
     setProgressState((p) => ({ ...p, active: false }));
     const diskRes = await persistDbChanges(bak, {
       quiet: true,
@@ -2998,21 +3089,29 @@ export default function App() {
       beatUpdates.size > 0 ? ` + ${beatUpdates.size} Fluid Beatgrid(s)` : '';
     const loopSuffix =
       loopsWritten > 0 ? ` + ${loopsWritten} saved loop set(s)` : '';
+    const memorySuffix =
+      writeHot && memoryTracksWritten > 0
+        ? ` + ${memoryTracksWritten} Memory Cue set(s)`
+        : '';
     const tail = skipped ? ` (${skipped} skipped)` : '';
     const savedNote = diskRes.saved
       ? `Saved directly to ${lib.dbPath}.`
       : diskRes.downloaded
       ? `Updated m.db was downloaded — replace Engine Library/Database2/m.db.`
       : `Use Export m.db in the Update menu to save to disk.`;
+    const writeSummaryLabel =
+      cueTarget === 'memory_cues'
+        ? `Memory Cues (+ Main Load Cue)`
+        : `hot cues`;
     setStatus(
       diskRes.saved
-        ? `Wrote cues to ${written} track(s)${scopeSuffix}${fluidSuffix}${loopSuffix}${tail} and saved m.db. Backup: ${diskRes.backupPath || bak}`
-        : `Wrote cues to ${written} track(s)${scopeSuffix}${fluidSuffix}${loopSuffix}${tail}. Backup: ${bak}`
+        ? `Wrote ${writeSummaryLabel} to ${written} track(s)${scopeSuffix}${fluidSuffix}${loopSuffix}${memorySuffix}${tail} and saved m.db. Backup: ${diskRes.backupPath || bak}`
+        : `Wrote ${writeSummaryLabel} to ${written} track(s)${scopeSuffix}${fluidSuffix}${loopSuffix}${memorySuffix}${tail}. Backup: ${bak}`
     );
-    if (written === updates.size) {
+    if (written === updates.size || (!writeHot && written > 0)) {
       showAlert(
         APP_NAME,
-        `Wrote hot cues to ${written} track(s)${scopeSuffix}${fluidSuffix}${loopSuffix}${tail}.\n\nBackup created: ${diskRes.backupPath || bak}\n${savedNote}`
+        `Wrote ${writeSummaryLabel} to ${written} track(s)${scopeSuffix}${fluidSuffix}${loopSuffix}${memorySuffix}${tail}.\n\nBackup created: ${diskRes.backupPath || bak}\n${savedNote}`
       );
     }
     return { written, skipped };
@@ -3216,6 +3315,83 @@ export default function App() {
     setStatus(
       `Updated saved loops for "${primarySelectedTrack.title || primarySelectedTrack.filename}" in session (click Save m.db to write).`
     );
+  };
+
+  const handleUpdateSelectedMemoryCues = (nextCues: MemoryCueItem[]) => {
+    if (!lib || !primarySelectedTrack) return;
+    setTrackMemoryCues(lib.dbPath, primarySelectedTrack.id, nextCues);
+    setBandVersion((v) => v + 1);
+    setStatus(
+      `Saved ${nextCues.length} Memory Cue(s) for "${primarySelectedTrack.title || primarySelectedTrack.filename}" (exported to Rekordbox XML as Num="-1").`
+    );
+  };
+
+  const handleSetSelectedMainCue = (seconds: number) => {
+    if (!lib || !primarySelectedTrack) return;
+    const tid = primarySelectedTrack.id;
+    const existing = decodeQuickCues(lib.performanceData(tid)?.quickCues);
+    const sr = selectedTrackCuePreview.sampleRate || 44100;
+    const mainPos = Math.max(0, seconds) * sr;
+    lib.backup(`Set Main Load Cue (${primarySelectedTrack.title || primarySelectedTrack.filename})`);
+    const blob = encodeQuickCues(existing.cues, mainPos, 1);
+    lib.writeQuickCues(new Map([[tid, blob]]));
+    refreshLibraryState(lib, currentList);
+    setBandVersion((v) => v + 1);
+    setStatus(
+      `Set Engine DJ Main Load Cue to ${fmtTime(seconds * 1000)} for "${primarySelectedTrack.title || primarySelectedTrack.filename}" in session.`
+    );
+  };
+
+  const handleSyncMemoryCuesToEngineDb = async (
+    targetTracks: TrackRow[],
+    scopeLabel: string
+  ) => {
+    if (!lib || targetTracks.length === 0) return;
+    if (memoryDbSyncMode === 'replace_all') {
+      const ok = await askConfirm(
+        'Replace Engine DJ Hot Pads with Memory Cues?',
+        `This will replace Engine DJ Hot Cue pads 1–8 and update the Main Load Cue on ${targetTracks.length} track(s) (${scopeLabel}) that have Memory Cues.\n\nA backup of m.db is created first. Continue?`
+      );
+      if (!ok) return;
+    }
+    const res = syncMemoryCuesToEngineDb(lib, targetTracks, memoryDbSyncMode);
+    if (res.tracksUpdated === 0) {
+      setStatus(
+        `No Engine DJ m.db changes needed for ${scopeLabel} (add or copy Memory Cues first, or existing pads already match).`
+      );
+      return;
+    }
+    const diskRes = await persistDbChanges(res.backup, {
+      quiet: true,
+      downloadFallbackOnReadonly: true,
+    });
+    refreshLibraryState(lib, currentList);
+    setBandVersion((v) => v + 1);
+    const parts: string[] = [];
+    if (res.padsWritten > 0) parts.push(`${res.padsWritten} Hot Cue pad(s)`);
+    if (res.mainCuesSet > 0) parts.push(`${res.mainCuesSet} Main Load Cue(s)`);
+    if (res.loopsWritten > 0) parts.push(`${res.loopsWritten} Active Loop(s)`);
+    const diskNote = diskRes.saved
+      ? `Saved directly to ${lib.dbPath}`
+      : diskRes.downloaded
+      ? `Downloaded updated m.db`
+      : `Updated in session (click Save m.db to export)`;
+    setStatus(
+      `Synced Memory Cues to Engine DJ m.db for ${res.tracksUpdated} track(s) (${parts.join(', ')}). ${diskNote}.`
+    );
+  };
+
+  const handleBatchMirrorHotToMemory = (targetTracks: TrackRow[], scopeLabel: string) => {
+    if (!lib || targetTracks.length === 0) return;
+    const res = mirrorTracksHotCuesToMemoryCues(lib, targetTracks);
+    setBandVersion((v) => v + 1);
+    if (res.tracksUpdated === 0) {
+      setStatus(`All active Hot Cues in ${scopeLabel} are already mirrored to Memory Cues.`);
+    } else {
+      setStatus(
+        `Copied ${res.cuesAdded} Hot Cue(s) into Memory Cues across ${res.tracksUpdated} track(s) (${scopeLabel}).`
+      );
+    }
   };
 
   const handleMoveSelectedCue = (shownIdx: number, newSec: number) => {
@@ -5218,20 +5394,15 @@ export default function App() {
 
       {/* Header */}
       <header className="px-4 pt-2.5 pb-1 flex items-center justify-between shrink-0">
-        <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-center gap-2 min-w-0">
           <div className="w-7 h-7 rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#0891b2]/35 dark:border-cyan-500/40 flex items-center justify-center shrink-0 shadow-2xs">
             <Disc3 size={16} className="text-[#0891b2] dark:text-cyan-400" />
           </div>
-          <div className="flex items-baseline gap-2.5 min-w-0">
-            <h1 className="text-[17px] font-bold tracking-tight text-[#141b26] dark:text-slate-100 whitespace-nowrap">
-              {APP_NAME}
-            </h1>
-            <span className="text-[12px] text-[#4b586e] dark:text-slate-400 truncate">
-              hot cues straight into your Engine DJ library
-            </span>
-          </div>
+          <h1 className="text-[16px] font-bold tracking-tight text-[#141b26] dark:text-slate-100 whitespace-nowrap">
+            {APP_NAME}
+          </h1>
         </div>
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => {
@@ -5266,7 +5437,7 @@ export default function App() {
             <span className="font-mono-num">?</span>
           </button>
           <PWAInstallButton />
-          <div className="text-[12px] text-[#4b586e] dark:text-slate-400 font-mono-num shrink-0">
+          <div className="text-[12px] text-[#4b586e] dark:text-slate-400 font-mono-num shrink-0 pl-0.5">
             v{APP_VERSION}
           </div>
         </div>
@@ -5274,19 +5445,20 @@ export default function App() {
 
       {/* Top Database Bar */}
       <div className="mx-4 mt-1 px-3 py-1.5 rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 flex flex-wrap items-center gap-2 shrink-0 text-[13px] shadow-2xs">
-        <label className="text-[#141b26] dark:text-slate-200 whitespace-nowrap shrink-0 flex items-center gap-1.5 font-medium">
-          <span
-            {...infoTip(
-              lib ? 'Connected Engine DJ Library' : 'No Library Connected',
-              lib
-                ? 'Active Engine DJ SQLite session ready for reading, editing, and saving.'
-                : 'Locate or browse your Engine Library/Database2/m.db file to begin.'
-            )}
-            className={`inline-block w-2 h-2 rounded-full ${
-              lib ? 'bg-[#059669]' : 'bg-[#94a3b8]'
-            }`}
+        <label
+          {...infoTip(
+            lib ? 'Connected Engine DJ Library' : 'No Library Connected',
+            lib
+              ? 'Active Engine DJ SQLite session ready for reading, editing, and saving.'
+              : 'Locate or browse your Engine Library/Database2/m.db file to begin.'
+          )}
+          className="text-[#141b26] dark:text-slate-200 whitespace-nowrap shrink-0 flex items-center gap-1.5 font-medium"
+        >
+          <Database
+            size={14}
+            className={lib ? 'text-[#059669] dark:text-emerald-400' : 'text-[#94a3b8] dark:text-slate-500'}
           />
-          Library / folder:
+          <span>Engine DJ:</span>
         </label>
         <select
           aria-label="Library or folder location"
@@ -5339,6 +5511,17 @@ export default function App() {
         >
           Auto-locate library
         </button>
+        {lib?.dirty && (
+          <button
+            type="button"
+            onClick={() => void handleExportDb()}
+            {...infoTip('Save / Export Updated m.db', 'Commits all unsaved cue, beatgrid, tag, and playlist edits from any workspace directly to m.db (or downloads updated m.db in browser).')}
+            className="px-3 py-1 rounded bg-[#059669] hover:bg-[#047857] text-white font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors shadow-2xs"
+          >
+            <Download size={13} />
+            Save m.db
+          </button>
+        )}
         <button
           type="button"
           {...infoTip('Program Settings', 'Configure cue colours, labels, waveform theme, djay Pro 6 Engine toggles, Playlist Creator rules, and updates.')}
@@ -5444,14 +5627,14 @@ export default function App() {
       {/* Workspace Mode Switcher Bar */}
       <div className="mx-4 mt-1.5 px-3 py-1.5 rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 flex flex-wrap items-center justify-between gap-2 shrink-0 text-[12.5px] shadow-2xs">
         <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-          <span className="text-[11px] font-semibold uppercase tracking-wider text-[#4b586e] dark:text-slate-400 mr-1">
-            Workspace:
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-[#4b586e] dark:text-slate-400 mr-0.5">
+            Workflow:
           </span>
           <button
             type="button"
             onClick={() => setWorkspaceMode('cue_gen')}
-            {...infoTip('Cue Generator Workspace', 'Analyse playlists or tracks to generate beat-locked hot cues, saved loops, and Fluid Beatgrids straight into Engine DJ.')}
-            className={`px-3 py-1 rounded font-medium flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+            {...infoTip('1. Cue Generator', 'Analyse playlists or tracks to generate beat-locked Hot Cues, Memory Cues, saved loops, and Fluid Beatgrids straight into Engine DJ.')}
+            className={`px-2.5 py-1 rounded font-medium flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
               workspaceMode === 'cue_gen'
                 ? 'bg-[#0891b2] text-white'
                 : 'bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200'
@@ -5462,22 +5645,35 @@ export default function App() {
           </button>
           <button
             type="button"
+            onClick={() => setWorkspaceMode('beatgrid_audit')}
+            {...infoTip('2. Beatgrid & Waveform Audit', 'Scans playlists or library for off-grid anchors, BPM accuracy (with optional web lookup), missing waveforms, and shifted cues.')}
+            className={`px-2.5 py-1 rounded font-medium flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+              workspaceMode === 'beatgrid_audit'
+                ? 'bg-[#0891b2] text-white'
+                : 'bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200'
+            }`}
+          >
+            <Activity size={13} />
+            Beatgrid Audit
+          </button>
+          <button
+            type="button"
             onClick={() => setWorkspaceMode('dexicon')}
-            {...infoTip('Dexicon Library Manager', 'Edit track tags, star ratings, Smartlists, playlist order, cleanup recipes, deduplication, and Rekordbox XML / JSON sync.')}
-            className={`px-3 py-1 rounded font-medium flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+            {...infoTip('3. Dexicon Library Manager', 'Edit track tags, ratings, Smartlists, Memory Cues & Engine DJ sync, Cue Normalizer, deduplication, and Rekordbox XML / JSON transfer.')}
+            className={`px-2.5 py-1 rounded font-medium flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
               workspaceMode === 'dexicon'
                 ? 'bg-[#0891b2] text-white'
                 : 'bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200'
             }`}
           >
             <ListMusic size={13} />
-            Dexicon Library Manager
+            Dexicon Library
           </button>
           <button
             type="button"
             onClick={() => setWorkspaceMode('playlist_creator')}
-            {...infoTip('Playlist Creator', 'Builds harmonic & energy-curved DJ set orders, auditions transitions on Dual Deck A/B, and writes Mix #01 marks or playlists to m.db.')}
-            className={`px-3 py-1 rounded font-medium flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+            {...infoTip('4. Playlist Creator', 'Builds harmonic & energy-curved DJ set orders, auditions transitions on Dual Deck A/B, and writes Mix #01 marks or playlists to m.db.')}
+            className={`px-2.5 py-1 rounded font-medium flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
               workspaceMode === 'playlist_creator'
                 ? 'bg-[#0891b2] text-white'
                 : 'bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200'
@@ -5489,8 +5685,8 @@ export default function App() {
           <button
             type="button"
             onClick={() => setWorkspaceMode('mix_blueprint')}
-            {...infoTip('Mix Blueprint', 'Takes any playlist, builds an optimal harmonic/energy mix order, and calculates exact phrase-locked Mix-Out & Mix-In points with Dual Deck audition and Engine DJ cue stamping.')}
-            className={`px-3 py-1 rounded font-medium flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+            {...infoTip('5. Mix Blueprint', 'Takes any playlist, builds an optimal harmonic/energy mix order, and calculates exact phrase-locked Mix-Out & Mix-In points with Dual Deck audition.')}
+            className={`px-2.5 py-1 rounded font-medium flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
               workspaceMode === 'mix_blueprint'
                 ? 'bg-[#0891b2] text-white'
                 : 'bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200'
@@ -5499,28 +5695,15 @@ export default function App() {
             <GitMerge size={13} />
             Mix Blueprint
           </button>
-          <button
-            type="button"
-            onClick={() => setWorkspaceMode('beatgrid_audit')}
-            {...infoTip('Beatgrid & Waveform Audit', 'Scans playlists or library for off-grid anchors, missing/compressed waveforms, length mismatches, and shifted cues with Before/After inspection.')}
-            className={`px-3 py-1 rounded font-medium flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
-              workspaceMode === 'beatgrid_audit'
-                ? 'bg-[#0891b2] text-white'
-                : 'bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200'
-            }`}
-          >
-            <Activity size={13} />
-            Beatgrid &amp; Waveform Audit
-          </button>
         </div>
 
-        <div className="flex items-center gap-3 text-[12px] text-[#4b586e] dark:text-slate-400">
+        <div className="flex items-center gap-2.5 text-[12px] text-[#4b586e] dark:text-slate-400">
           {lib && (
-            <span className="font-mono-num">
-              {rows.length} track(s) · {playlists.length} playlist(s)
-              {lib.dirty ? ' · Unsaved m.db edits' : ''}
+            <span className="font-mono-num whitespace-nowrap">
+              {rows.length} tracks · {playlists.length} playlists
             </span>
           )}
+          <div className="h-3.5 w-px bg-[#e2e8f0] dark:bg-slate-700 hidden sm:block" />
           <button
             type="button"
             onClick={() => setShowMidiMapper(true)}
@@ -5528,19 +5711,20 @@ export default function App() {
               'USB MIDI Controller Mapping',
               'Connect a USB DJ controller or pad grid via Web MIDI and map pads/buttons to Hot Cues 1–8, Transport, Phrase Jumps, Beatgrid Nudges, and Dual Deck.'
             )}
-            className="px-2 py-0.5 rounded border border-[#cbd5e1] dark:border-slate-700 bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-slate-700 text-[#141b26] dark:text-slate-200 font-medium flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            className={`px-2 py-0.5 rounded border font-medium flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors ${
+              midiConnected && midiDevices.length > 0
+                ? 'border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
+                : 'border-[#cbd5e1] dark:border-slate-700 bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-slate-700 text-[#141b26] dark:text-slate-200'
+            }`}
           >
-            <span
-              className={`inline-block w-2 h-2 rounded-full ${
-                midiConnected && midiDevices.length > 0
-                  ? 'bg-emerald-500'
-                  : midiConnected
-                    ? 'bg-amber-400'
-                    : 'bg-slate-400'
-              }`}
-            />
             <SlidersHorizontal size={12} />
-            <span>MIDI</span>
+            <span>
+              {midiConnected && midiDevices.length > 0
+                ? 'MIDI On'
+                : midiConnected
+                  ? 'MIDI Ready'
+                  : 'MIDI'}
+            </span>
           </button>
           <label
             {...infoTip('Full Screen Mode (F11)', 'Toggles fullscreen presentation while keeping the top database bar and workspace switcher accessible.')}
@@ -5757,16 +5941,82 @@ export default function App() {
       )}
 
       <div className={workspaceMode === 'cue_gen' ? 'flex-1 min-h-0 flex flex-col overflow-hidden' : 'hidden'}>
-      {/* Options Row */}
-      <div className="px-4 py-1.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 shrink-0 text-[13px]">
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-          <div className="flex items-center gap-2">
+      {/* Unified Cue Generator Options Toolbar */}
+      <div className="mx-4 mt-1.5 mb-1.5 px-3 py-1.5 rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 shrink-0 text-[12.5px] shadow-2xs">
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
+          {/* Group 1: Target Cue Type */}
+          <div className="flex items-center gap-1.5">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-[#4b586e] dark:text-slate-400 whitespace-nowrap">
+              Generate
+            </span>
+            <div
+              role="group"
+              aria-label="Cue generation target"
+              className="inline-flex items-center rounded border border-[#cbd5e1] dark:border-slate-700 bg-[#f8fafc] dark:bg-slate-800/80 p-0.5"
+            >
+              {(
+                [
+                  {
+                    id: 'hot_cues' as const,
+                    label: 'Hot Cues',
+                    tip: 'Writes beat-locked Hot Cues (Pads 1–8) + Main Load Cue into Engine DJ m.db.',
+                  },
+                  {
+                    id: 'memory_cues' as const,
+                    label: 'Memory Cues',
+                    tip: 'Writes Rekordbox/CDJ Memory Cues (up to 10) + aligns Engine DJ Main Load Cue while keeping existing Hot Cue pads untouched.',
+                  },
+                  {
+                    id: 'both' as const,
+                    label: 'Both',
+                    tip: 'Writes Engine DJ Hot Cues (Pads 1–8) into m.db AND mirrors them to Rekordbox/CDJ Memory Cues.',
+                  },
+                ]
+              ).map((opt) => {
+                const active = (cfg.cue_target || 'hot_cues') === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      persistConfig({
+                        cue_target: opt.id,
+                        auto_memory_cues: opt.id !== 'hot_cues',
+                      });
+                      setStatus(
+                        opt.id === 'memory_cues'
+                          ? 'Cue Generator set to Memory Cues (writes Memory Cues + Main Load Cue, preserves Hot Pads).'
+                          : opt.id === 'both'
+                          ? 'Cue Generator set to Hot Cues + Memory Cues (writes both).'
+                          : 'Cue Generator set to Hot Cues (writes Engine DJ Hot Cue pads 1–8).'
+                      );
+                    }}
+                    {...infoTip(`Generate ${opt.label}`, opt.tip)}
+                    className={`px-2 py-0.5 rounded text-[12px] font-medium cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+                      active
+                        ? opt.id === 'memory_cues'
+                          ? 'bg-[#e11d48] text-white'
+                          : 'bg-[#0891b2] text-white'
+                        : 'text-[#334155] dark:text-slate-300 hover:bg-[#e2e8f0]/70 dark:hover:bg-slate-700/70'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="h-4 w-px bg-[#e2e8f0] dark:bg-slate-700 hidden md:block" />
+
+          {/* Group 2: Placement Strategy */}
+          <div className="flex items-center gap-1.5">
             <label className="text-[#4b586e] dark:text-slate-400 whitespace-nowrap">Mode:</label>
             <select
               value={currentModeLabel}
               onChange={(e) => handleModeChange(e.target.value)}
-              {...infoTip('Cue Generation Mode', 'Selects how hot cues are placed (DJ Arrangement, djay Pro 6 TrackSense, Mixed In Key 11, rekordbox, Serato, or Custom Template).')}
-              className="bg-[#ffffff] dark:bg-slate-900 border border-[#cbd5e1] dark:border-slate-700 rounded px-2.5 py-1 text-[13px] text-[#141b26] dark:text-slate-100 focus:outline-none focus:border-[#0891b2] dark:focus:border-cyan-400"
+              {...infoTip('Cue Generation Mode', 'Selects how cues are placed (DJ Arrangement, djay Pro 6 TrackSense, Mixed In Key 11, rekordbox, Serato, or Custom Template).')}
+              className="bg-[#f8fafc] dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 rounded px-2 py-0.5 text-[12.5px] text-[#141b26] dark:text-slate-100 focus:outline-none focus:border-[#0891b2] dark:focus:border-cyan-400"
             >
               {MODE_LABELS.map((lbl) => (
                 <option key={lbl} value={lbl}>
@@ -5776,21 +6026,8 @@ export default function App() {
             </select>
           </div>
 
-          {cfg.use_style && cfg.learned_style?.pads?.length && (
-            <button
-              type="button"
-              onClick={() => setShowSettings(true)}
-              className="text-[12px] font-medium text-[#0891b2] dark:text-cyan-400 hover:underline whitespace-nowrap cursor-pointer"
-              {...infoTip('Using Learned Cue Style', 'Custom personal pad positions learned from your hand-cued tracks. Click to inspect or disable in Settings.')}
-            >
-              Using my style ({cfg.learned_style.pads.length} pads)
-            </button>
-          )}
-
-          <div className="flex items-center gap-2">
-            <label className="text-[#4b586e] dark:text-slate-400 whitespace-nowrap">
-              Phrase length (bars):
-            </label>
+          <div className="flex items-center gap-1.5">
+            <label className="text-[#4b586e] dark:text-slate-400 whitespace-nowrap">Bars:</label>
             <input
               type="number"
               min={1}
@@ -5802,25 +6039,9 @@ export default function App() {
                 persistConfig({ phrase_bars: v });
               }}
               {...infoTip('Phrase Length (Bars)', 'Number of musical bars per phrase step (typically 8 or 16 bars for dance/club tracks).')}
-              className="w-14 bg-[#ffffff] dark:bg-slate-900 border border-[#cbd5e1] dark:border-slate-700 rounded px-2 py-1 text-[#141b26] dark:text-slate-100 font-mono-num focus:outline-none focus:border-[#0891b2] dark:focus:border-cyan-400"
+              className="w-12 bg-[#f8fafc] dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 rounded px-1.5 py-0.5 text-[12.5px] text-[#141b26] dark:text-slate-100 font-mono-num focus:outline-none focus:border-[#0891b2] dark:focus:border-cyan-400"
             />
           </div>
-
-          <label
-            {...infoTip('Overwrite Existing Cues', 'When ticked, replaces existing hot cues on tracks. Leave off to skip tracks that are already cued.')}
-            className="flex items-center gap-1.5 cursor-pointer whitespace-nowrap text-[#141b26] dark:text-slate-200"
-          >
-            <input
-              type="checkbox"
-              checked={overwrite}
-              onChange={(e) => {
-                setOverwrite(e.target.checked);
-                persistConfig({ overwrite: e.target.checked });
-              }}
-              className="accent-[#0891b2]"
-            />
-            <span>Overwrite existing cues</span>
-          </label>
 
           <label
             {...infoTip('Genre-Aware Auto-Cue Profiles', GENRE_CUE_PROFILE_SUMMARY)}
@@ -5839,65 +6060,59 @@ export default function App() {
               }}
               className="accent-[#0891b2]"
             />
-            <span>Genre-Aware Cues</span>
+            <span>Genre-Aware</span>
           </label>
 
-          <div className="flex items-center gap-2">
-            <label className="text-[#4b586e] dark:text-slate-400 whitespace-nowrap">Filter:</label>
+          <label
+            {...infoTip('Overwrite Existing Cues', 'When ticked, replaces existing cues on tracks. Leave off to skip tracks that already have cues.')}
+            className="flex items-center gap-1.5 cursor-pointer whitespace-nowrap text-[#141b26] dark:text-slate-200"
+          >
+            <input
+              type="checkbox"
+              checked={overwrite}
+              onChange={(e) => {
+                setOverwrite(e.target.checked);
+                persistConfig({ overwrite: e.target.checked });
+              }}
+              className="accent-[#0891b2]"
+            />
+            <span>Overwrite</span>
+          </label>
+
+          {cfg.use_style && cfg.learned_style?.pads?.length && (
+            <button
+              type="button"
+              onClick={() => setShowSettings(true)}
+              className="text-[12px] font-medium text-[#0891b2] dark:text-cyan-400 hover:underline whitespace-nowrap cursor-pointer"
+              {...infoTip('Using Learned Cue Style', 'Custom personal pad positions learned from your hand-cued tracks. Click to inspect or disable in Settings.')}
+            >
+              My style ({cfg.learned_style.pads.length})
+            </button>
+          )}
+        </div>
+
+        {/* Group 3: Quick Track Filter */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <div className="relative flex items-center">
             <input
               type="text"
               value={filterText}
               onChange={(e) => setFilterText(e.target.value)}
               {...infoTip('Track List Filter', 'Filter visible tracks by title, artist, genre, BPM range (124-128), Camelot key (8A), or "no cues".')}
-              placeholder='Title, artist, "124-128 8A no cues"...'
-              className="w-56 bg-[#ffffff] dark:bg-slate-900 border border-[#cbd5e1] dark:border-slate-700 rounded px-2.5 py-1 text-[13px] text-[#141b26] dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#0891b2] dark:focus:border-cyan-400"
+              placeholder='Filter title, 124-128, 8A, no cues...'
+              className="w-56 bg-[#f8fafc] dark:bg-slate-800 border border-[#cbd5e1] dark:border-slate-700 rounded pl-2.5 pr-6 py-0.5 text-[12.5px] text-[#141b26] dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#0891b2] dark:focus:border-cyan-400"
             />
+            {filterText && (
+              <button
+                type="button"
+                onClick={() => setFilterText('')}
+                title="Clear filter"
+                className="absolute right-1.5 text-[#64748b] hover:text-[#141b26] dark:hover:text-slate-200 cursor-pointer"
+              >
+                <X size={12} />
+              </button>
+            )}
           </div>
-        </div>
-
-        <div className="text-[12px] text-[#4b586e] dark:text-slate-400 font-mono-num">
-          {playlists.length} synced playlist(s)
-        </div>
-      </div>
-
-      <div className="px-4 pb-1.5 flex items-center justify-between text-[12px] shrink-0">
-        <label
-          {...infoTip('Flat Folder Import', 'When ticked, "Add folder..." imports only audio files directly inside the chosen folder and skips subfolders.')}
-          className="flex items-center gap-1.5 cursor-pointer text-[#141b26] dark:text-slate-200"
-        >
-          <input
-            type="checkbox"
-            checked={flatImport}
-            onChange={(e) => {
-              setFlatImport(e.target.checked);
-              persistConfig({ flat_import: e.target.checked });
-            }}
-            className="accent-[#0891b2]"
-          />
-          <span>Add folder: this folder only (no subfolders)</span>
-        </label>
-
-        <div className="flex items-center gap-3">
-          {lib?.dirty && (
-            <button
-              type="button"
-              {...infoTip('Save / Export Updated m.db', 'Commits unsaved session database changes to disk (or downloads m.db if read-only in browser).')}
-              onClick={() => void handleExportDb()}
-              className="text-[#059669] dark:text-emerald-400 hover:underline font-medium flex items-center gap-1 cursor-pointer"
-            >
-              <Download size={12} />
-              Save / Export updated m.db
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => attachAudioInputRef.current?.click()}
-            className="text-[#4b586e] dark:text-slate-400 hover:text-[#0891b2] dark:hover:text-cyan-400 flex items-center gap-1 cursor-pointer transition-colors"
-            {...infoTip('Attach Local Audio Files', 'Links audio files from your computer to tracks in an external m.db so full Web Audio analysis and playback work in browser.')}
-          >
-            <Music2 size={12} />
-            Attach audio files...
-          </button>
         </div>
       </div>
 
@@ -6155,7 +6370,38 @@ export default function App() {
               )}
               <button
                 type="button"
-                onClick={() => setShowRadarDrawer((v) => !v)}
+                onClick={() => {
+                  setShowMemoryCuesDrawer((v) => {
+                    const next = !v;
+                    if (next) setShowRadarDrawer(false);
+                    return next;
+                  });
+                }}
+                {...infoTip(
+                  'Memory Cues & Engine DJ Sync',
+                  'Opens the Memory Cues panel to edit Rekordbox/CDJ Memory Cues and write them into Engine DJ m.db (Hot Cue pads 1–8 + Main Load Cue).'
+                )}
+                className={`px-2 py-0.5 rounded text-[11px] border flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+                  showMemoryCuesDrawer
+                    ? 'bg-[#e11d48] border-[#e11d48] text-white font-medium'
+                    : 'bg-[#ffffff] dark:bg-slate-800 hover:bg-[#fff1f2] dark:hover:bg-rose-950/50 border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200'
+                }`}
+              >
+                <Bookmark size={11} />
+                Memory Cues
+                {selectedTrackCuePreview.memoryCues.length > 0
+                  ? ` (${selectedTrackCuePreview.memoryCues.length})`
+                  : ''}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowRadarDrawer((v) => {
+                    const next = !v;
+                    if (next) setShowMemoryCuesDrawer(false);
+                    return next;
+                  });
+                }}
                 {...infoTip('Collection Radar Drawer', 'Shows compatible harmonic/tempo matches across your collection and which playlists contain the selected track.')}
                 className={`px-2 py-0.5 rounded text-[11px] border flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
                   showRadarDrawer
@@ -6295,6 +6541,7 @@ export default function App() {
                     const isSelected = selectedTracks.has(t.id);
                     const view = trackViewMap.get(t.id);
                     const dbCueCnt = lib ? existingCueCount(lib.performanceData(t.id)) : 0;
+                    const memCueCnt = (memoryCuesMap[String(t.id)] || []).length;
                     const cueCol = view?.cueCount ?? (dbCueCnt > 0 ? dbCueCnt : '');
                     const statusCol = view?.status || '';
                     const bpmVal = t.bpmAnalyzed ? Math.round(t.bpmAnalyzed * 10) / 10 : '';
@@ -6435,10 +6682,21 @@ export default function App() {
                           className={`text-center font-mono-num ${
                             Number(cueCol) > 0
                               ? 'text-[#059669] dark:text-emerald-400 font-semibold'
+                              : memCueCnt > 0
+                              ? 'text-[#e11d48] dark:text-rose-400 font-semibold'
                               : 'text-[#64748b] dark:text-slate-500'
                           }`}
+                          title={
+                            memCueCnt > 0
+                              ? `${Number(cueCol) || 0} Engine DJ Hot Cue(s) · ${memCueCnt} Memory Cue(s)`
+                              : undefined
+                          }
                         >
-                          {cueCol}
+                          {Number(cueCol) > 0 && memCueCnt > 0
+                            ? `${cueCol}/${memCueCnt}M`
+                            : memCueCnt > 0
+                            ? `${memCueCnt}M`
+                            : cueCol}
                         </div>
                         <div className={`truncate text-[12px] ${statusColorClass}`}>
                           {statusCol}
@@ -6634,32 +6892,287 @@ export default function App() {
             </div>
           </aside>
         )}
+
+        {/* Memory Cues & Engine DJ m.db Sync Side Panel */}
+        {showMemoryCuesDrawer && (
+          <aside className="ml-2.5 w-[315px] shrink-0 bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 rounded-md flex flex-col h-full overflow-hidden shadow-2xs">
+            <div className="px-2.5 py-1.5 bg-[#eef2f7] dark:bg-slate-950 border-b border-[#d6deea] dark:border-slate-800 flex items-center justify-between shrink-0">
+              <span className="text-[11px] font-semibold tracking-wider text-[#e11d48] dark:text-rose-400 uppercase flex items-center gap-1">
+                <Bookmark size={12} />
+                Memory Cues
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowMemoryCuesDrawer(false)}
+                className="p-0.5 text-[#4b586e] dark:text-slate-400 hover:text-[#141b26] dark:hover:text-slate-100 cursor-pointer"
+                {...infoTip('Close Memory Cues', 'Closes the Memory Cues workspace panel.')}
+              >
+                <X size={13} />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-2.5 space-y-3 text-[12px]">
+              {/* Engine DJ m.db Compatibility & Direct Sync Controls */}
+              <div className="p-2 rounded bg-[#f8fafc] dark:bg-slate-800/70 border border-[#e2e8f0] dark:border-slate-700 space-y-2">
+                <div className="flex items-center gap-1.5 font-semibold text-[#141b26] dark:text-slate-100 text-[11.5px]">
+                  <Database size={12} className="text-[#0891b2] dark:text-cyan-400 shrink-0" />
+                  <span>Write Memory Cues to Engine DJ m.db</span>
+                </div>
+                <p className="text-[11px] leading-snug text-[#4b586e] dark:text-slate-400">
+                  Engine DJ <span className="font-mono-num">m.db</span> stores 8 Hot Cue pads, 1 Main Load Cue, and 8 Loops (no separate Memory Cue layer). Sync writes your Memory Cues into Engine DJ&rsquo;s native database while preserving up to 10 Memory Cues for Rekordbox XML &amp; CDJ countdowns.
+                </p>
+                <div className="space-y-1">
+                  <label className="text-[10.5px] font-semibold text-[#4b586e] dark:text-slate-400 block">
+                    Engine DJ m.db write mode
+                  </label>
+                  <select
+                    value={memoryDbSyncMode}
+                    onChange={(e) => setMemoryDbSyncMode(e.target.value as MemoryCueDbSyncMode)}
+                    className="w-full rounded border border-[#cbd5e1] dark:border-slate-600 bg-[#ffffff] dark:bg-slate-900 px-2 py-1 text-[11.5px] text-[#141b26] dark:text-slate-100"
+                  >
+                    <option value="fill_empty">Fill empty Hot Pads + set Main Load Cue</option>
+                    <option value="replace_all">Replace Hot Pads 1–8 + set Main Load Cue</option>
+                    <option value="main_cue_only">Set Engine DJ Main Load Cue only</option>
+                  </select>
+                </div>
+                <div className="flex flex-col gap-1.5 pt-0.5">
+                  <button
+                    type="button"
+                    disabled={!lib || !primarySelectedTrack || selectedTrackCuePreview.memoryCues.length === 0}
+                    onClick={() => {
+                      if (primarySelectedTrack) {
+                        void handleSyncMemoryCuesToEngineDb(
+                          [primarySelectedTrack],
+                          primarySelectedTrack.title || primarySelectedTrack.filename || 'selected track'
+                        );
+                      }
+                    }}
+                    className="w-full px-2.5 py-1 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:opacity-40 text-white text-[11.5px] font-semibold cursor-pointer transition-colors"
+                  >
+                    Write Selected Track to m.db
+                  </button>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      disabled={!lib || (selectedTracks.size === 0 && visibleTracks.length === 0)}
+                      onClick={() => {
+                        const batch =
+                          selectedTracks.size > 0
+                            ? visibleTracks.filter((tr) => selectedTracks.has(tr.id))
+                            : visibleTracks;
+                        const label =
+                          selectedTracks.size > 0
+                            ? `${batch.length} selected track(s)`
+                            : `${batch.length} playlist track(s)`;
+                        void handleSyncMemoryCuesToEngineDb(batch, label);
+                      }}
+                      className="px-2 py-1 rounded border border-[#7dd3fc] dark:border-cyan-700 bg-[#e0f2fe] dark:bg-cyan-950/60 hover:bg-[#bae6fd] dark:hover:bg-cyan-900/70 disabled:opacity-40 text-[#0c4a6e] dark:text-cyan-200 text-[11px] font-medium cursor-pointer"
+                    >
+                      Write {selectedTracks.size > 0 ? `Selected (${selectedTracks.size})` : 'Playlist'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!lib || (selectedTracks.size === 0 && visibleTracks.length === 0)}
+                      onClick={() => {
+                        const batch =
+                          selectedTracks.size > 0
+                            ? visibleTracks.filter((tr) => selectedTracks.has(tr.id))
+                            : visibleTracks;
+                        const label =
+                          selectedTracks.size > 0
+                            ? `${batch.length} selected track(s)`
+                            : `${batch.length} playlist track(s)`;
+                        handleBatchMirrorHotToMemory(batch, label);
+                      }}
+                      className="px-2 py-1 rounded border border-[#cbd5e1] dark:border-slate-700 bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 disabled:opacity-40 text-[#141b26] dark:text-slate-200 text-[11px] font-medium cursor-pointer"
+                    >
+                      Hot &rarr; Memory Batch
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Selected Track Memory Cues List */}
+              {!primarySelectedTrack ? (
+                <div className="py-6 text-center text-[#4b586e] dark:text-slate-400 text-[11.5px]">
+                  Select any track to view, add, or edit its Memory Cues and Main Load Cue.
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-semibold text-[#141b26] dark:text-slate-100 truncate">
+                        {primarySelectedTrack.title || primarySelectedTrack.filename}
+                      </div>
+                      <div className="text-[11px] font-mono-num text-[#4b586e] dark:text-slate-400">
+                        {selectedTrackCuePreview.memoryCues.length}/{MAX_MEMORY_CUES} Memory Cues
+                        {selectedTrackCuePreview.mainCueSec !== null
+                          ? ` · Main ${fmtTime(selectedTrackCuePreview.mainCueSec * 1000)}`
+                          : ''}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={selectedTrackCuePreview.memoryCues.length >= MAX_MEMORY_CUES}
+                      onClick={() => {
+                        const posSec =
+                          playingTrackId === primarySelectedTrack.id && playPosMs > 0
+                            ? playPosMs / 1000
+                            : 0;
+                        const next: MemoryCueItem[] = [
+                          ...selectedTrackCuePreview.memoryCues,
+                          {
+                            id: makeMemoryCueId(),
+                            label: `Memory ${selectedTrackCuePreview.memoryCues.length + 1}`,
+                            posSec,
+                            colour: '#ef4444',
+                          },
+                        ];
+                        handleUpdateSelectedMemoryCues(next);
+                      }}
+                      className="px-2 py-1 rounded border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 hover:brightness-95 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                    >
+                      <Plus size={11} />
+                      Add at Playhead
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!selectedTrackCuePreview.rawCueSlots.some((s) => s.pos >= 0)}
+                      onClick={() => {
+                        const res = mergeHotCuesIntoMemoryCues(
+                          selectedTrackCuePreview.rawCueSlots,
+                          selectedTrackCuePreview.sampleRate || 44100,
+                          selectedTrackCuePreview.memoryCues
+                        );
+                        if (res.added > 0) {
+                          handleUpdateSelectedMemoryCues(res.next);
+                        } else {
+                          setStatus('All active Hot Cues on this track are already in Memory Cues.');
+                        }
+                      }}
+                      className="px-2 py-1 rounded border border-[#cbd5e1] dark:border-slate-700 bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 text-[#141b26] dark:text-slate-200 text-[11px] font-medium cursor-pointer disabled:opacity-40"
+                    >
+                      Hot &rarr; Memory
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const sec =
+                          playingTrackId === primarySelectedTrack.id && playPosMs > 0
+                            ? playPosMs / 1000
+                            : selectedTrackCuePreview.memoryCues[0]?.posSec ?? 0;
+                        handleSetSelectedMainCue(sec);
+                      }}
+                      className="px-2 py-1 rounded border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 hover:brightness-95 text-[11px] font-medium cursor-pointer"
+                    >
+                      Set Main Cue
+                    </button>
+                  </div>
+
+                  {selectedTrackCuePreview.memoryCues.length === 0 ? (
+                    <div className="p-2.5 rounded border border-dashed border-[#cbd5e1] dark:border-slate-700 text-[11px] text-[#64748b] dark:text-slate-400">
+                      No Memory Cues yet. Click <strong>Hot &rarr; Memory</strong> to copy this track&rsquo;s Hot Cues or <strong>Add at Playhead</strong> to mark a phrase point.
+                    </div>
+                  ) : (
+                    <div className="space-y-1">
+                      {selectedTrackCuePreview.memoryCues.map((mc, idx) => (
+                        <div
+                          key={mc.id}
+                          className="flex items-center gap-1.5 px-1.5 py-1 rounded border border-[#e2e8f0] dark:border-slate-700 bg-[#f8fafc] dark:bg-slate-800/60"
+                        >
+                          <input
+                            type="color"
+                            value={mc.colour || '#ef4444'}
+                            onChange={(e) => {
+                              const next = selectedTrackCuePreview.memoryCues.map((item) =>
+                                item.id === mc.id ? { ...item, colour: e.target.value } : item
+                              );
+                              handleUpdateSelectedMemoryCues(next);
+                            }}
+                            className="w-4 h-4 rounded border-0 bg-transparent cursor-pointer shrink-0 p-0"
+                            title="Memory Cue color"
+                          />
+                          <span className="font-mono-num text-[10.5px] text-[#64748b] dark:text-slate-400 w-4 text-center shrink-0">
+                            {idx + 1}
+                          </span>
+                          <input
+                            type="text"
+                            value={mc.label}
+                            onChange={(e) => {
+                              const next = selectedTrackCuePreview.memoryCues.map((item) =>
+                                item.id === mc.id ? { ...item, label: e.target.value } : item
+                              );
+                              handleUpdateSelectedMemoryCues(next);
+                            }}
+                            placeholder={`Memory ${idx + 1}`}
+                            className="flex-1 min-w-0 bg-transparent text-[11.5px] text-[#141b26] dark:text-slate-100 focus:outline-none focus:bg-white dark:focus:bg-slate-900 rounded px-1"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => playTrackAt(primarySelectedTrack, mc.posSec)}
+                            className="font-mono-num text-[10.5px] text-[#0891b2] dark:text-cyan-400 hover:underline cursor-pointer shrink-0"
+                            title="Jump to Memory Cue"
+                          >
+                            {fmtTime(mc.posSec * 1000)}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const next = selectedTrackCuePreview.memoryCues.filter(
+                                (item) => item.id !== mc.id
+                              );
+                              handleUpdateSelectedMemoryCues(next);
+                            }}
+                            className="p-0.5 text-[#64748b] hover:text-[#dc2626] dark:hover:text-red-400 cursor-pointer shrink-0"
+                            title="Delete Memory Cue"
+                          >
+                            <Trash2 size={11} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </aside>
+        )}
       </div>
 
       {/* Action Buttons Row */}
-      <div className="px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 shrink-0 text-[13px]">
+      <div className="mx-4 mb-1.5 px-3 py-1.5 rounded-md bg-[#ffffff] dark:bg-slate-900 border border-[#d6deea] dark:border-slate-700 flex flex-wrap items-center justify-between gap-2 shrink-0 text-[12.5px] shadow-2xs">
         <div className="flex flex-wrap items-center gap-1.5">
+          {/* Selection group */}
           <button
             type="button"
             {...infoTip('Select All', 'Selects all visible tracks in the current playlist table.')}
             onClick={selectAll}
-            className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer whitespace-nowrap shrink-0"
+            className="px-2 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer whitespace-nowrap shrink-0"
           >
-            Select all
+            All
           </button>
           <button
             type="button"
             {...infoTip('Select None', 'Clears track selection.')}
             onClick={selectNone}
-            className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer whitespace-nowrap shrink-0"
+            className="px-2 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer whitespace-nowrap shrink-0"
           >
-            Select none
+            None
           </button>
           <button
             type="button"
-            {...infoTip('Select Without Cues', 'Selects only visible tracks that currently have 0 Engine DJ hot cues.')}
+            {...infoTip(
+              cfg.cue_target === 'memory_cues'
+                ? 'Select Without Memory Cues'
+                : 'Select Without Hot Cues',
+              cfg.cue_target === 'memory_cues'
+                ? 'Selects only visible tracks that currently have 0 Memory Cues.'
+                : 'Selects only visible tracks that currently have 0 Engine DJ Hot Cues.'
+            )}
             onClick={selectWithoutCues}
-            className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer whitespace-nowrap shrink-0"
+            className="px-2 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer whitespace-nowrap shrink-0"
           >
             Without cues
           </button>
@@ -6667,35 +7180,64 @@ export default function App() {
             type="button"
             {...infoTip('Select Whole Playlist', 'Selects all tracks inside the active playlist (including nested sub-playlists).')}
             onClick={selectWholePlaylist}
-            className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer whitespace-nowrap shrink-0"
+            className="px-2 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer whitespace-nowrap shrink-0"
           >
             Whole playlist
           </button>
+
+          <div className="h-4 w-px bg-[#e2e8f0] dark:bg-slate-700 mx-0.5 hidden sm:block" />
+
+          {/* Import & Audio Link group */}
           <button
             type="button"
             {...infoTip('Add Audio Files...', 'Imports individual audio tracks into your Engine DJ library and current playlist.')}
             onClick={() => addFilesInputRef.current?.click()}
-            className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer ml-1 whitespace-nowrap shrink-0"
+            className="px-2.5 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer whitespace-nowrap shrink-0"
           >
             Add files...
           </button>
           <button
             type="button"
-            {...infoTip('Add Folder...', 'Imports an entire folder of audio tracks (and creates mirrored playlists if "this folder only" is off).')}
+            {...infoTip('Add Folder...', 'Imports an entire folder of audio tracks (and creates mirrored playlists unless "No subfolders" is ticked).')}
             onClick={() => addFolderInputRef.current?.click()}
-            className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+            className="px-2.5 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
           >
             <FolderOpen size={13} className="text-[#0891b2] dark:text-cyan-400" />
             Add folder...
           </button>
+          <label
+            {...infoTip('Flat Folder Import (No Subfolders)', 'When ticked, "Add folder..." imports only audio files directly inside the chosen folder and skips subfolders.')}
+            className="flex items-center gap-1 cursor-pointer text-[12px] text-[#4b586e] dark:text-slate-400 hover:text-[#141b26] dark:hover:text-slate-200 whitespace-nowrap shrink-0 px-1"
+          >
+            <input
+              type="checkbox"
+              checked={flatImport}
+              onChange={(e) => {
+                setFlatImport(e.target.checked);
+                persistConfig({ flat_import: e.target.checked });
+              }}
+              className="accent-[#0891b2]"
+            />
+            <span>No subfolders</span>
+          </label>
+          <button
+            type="button"
+            onClick={() => attachAudioInputRef.current?.click()}
+            className="px-2 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#4b586e] dark:text-slate-300 hover:text-[#0891b2] dark:hover:text-cyan-400 flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+            {...infoTip('Attach Local Audio Files', 'Links audio files from your computer to tracks in an external m.db so full Web Audio analysis and playback work in browser.')}
+          >
+            <Music2 size={12} />
+            Attach audio...
+          </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {/* Cleanup group */}
           <button
             type="button"
             {...infoTip('Remove Playlists...', 'Removes ticked (or active) playlists from m.db while leaving tracks and files safe unless chosen.')}
             onClick={() => handleDeletePlaylists()}
-            className="px-2.5 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer whitespace-nowrap shrink-0"
+            className="px-2.5 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200 cursor-pointer whitespace-nowrap shrink-0"
           >
             Remove playlists...
           </button>
@@ -6706,14 +7248,18 @@ export default function App() {
             className="px-2.5 py-1 rounded bg-[#fee2e2] dark:bg-red-950/60 hover:bg-[#fecaca] dark:hover:bg-red-900/70 border border-[#fca5a5] dark:border-red-700 text-[#b91c1c] dark:text-red-300 flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
           >
             <Trash2 size={13} />
-            Delete selected...
+            Delete...
           </button>
+
+          <div className="h-4 w-px bg-[#e2e8f0] dark:bg-slate-700 mx-0.5 hidden sm:block" />
+
+          {/* Analyze & Generate group */}
           <button
             type="button"
             disabled={busy}
             onClick={handleAnalyzeFluidBeatgrid}
             {...infoTip('Fluid Beatgrid Analysis', 'Detects multi-segment tempo shifts across selected tracks and writes Fluid Beatgrid anchors to m.db.')}
-            className="px-3 py-1 rounded bg-[#ffffff] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-300 font-medium flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+            className="px-2.5 py-1 rounded bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 border border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-300 font-medium flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             <Waves size={13} className="text-[#0891b2] dark:text-cyan-400" />
             Fluid Beatgrid
@@ -6722,27 +7268,46 @@ export default function App() {
             type="button"
             disabled={busy}
             onClick={() => void handleGenerateTickedPlaylists()}
-            {...infoTip('Cue Ticked Playlists', 'Generates hot cues across every unique track inside all ticked [x] playlists on the left.')}
-            className={`px-3 py-1 rounded border font-medium flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+            {...infoTip('Cue Ticked Playlists', 'Generates cues across every unique track inside all ticked [x] playlists on the left using the selected Generate target (Hot Cues, Memory Cues, or Both).')}
+            className={`px-2.5 py-1 rounded border font-medium flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
               plTicks.size > 0
                 ? 'bg-[#e0f2fe] dark:bg-cyan-950/70 hover:bg-[#bae6fd] dark:hover:bg-cyan-900 border-[#7dd3fc] dark:border-cyan-700 text-[#0c4a6e] dark:text-cyan-300'
-                : 'bg-[#ffffff] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200'
+                : 'bg-[#f8fafc] dark:bg-slate-800 hover:bg-[#eef2f7] dark:hover:bg-slate-700 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-200'
             }`}
           >
             <ListMusic size={13} className="text-[#0891b2] dark:text-cyan-400" />
             {plTicks.size > 0
               ? `Cue ${plTicks.size} Ticked (${tickedPlaylistSummary.tracks.length})`
-              : 'Cue Ticked Playlists'}
+              : 'Cue Ticked'}
           </button>
           <button
             type="button"
             disabled={busy}
-            {...infoTip('Generate Hot Cues', 'Analyses selected tracks (or active playlist) and writes beat-locked hot cues, loops, and Fluid Beatgrids into m.db.')}
+            {...infoTip(
+              cfg.cue_target === 'memory_cues'
+                ? 'Generate Memory Cues'
+                : cfg.cue_target === 'both'
+                ? 'Generate Hot + Memory Cues'
+                : 'Generate Hot Cues',
+              cfg.cue_target === 'memory_cues'
+                ? 'Analyses selected tracks (or active playlist) and writes Rekordbox/CDJ Memory Cues + Main Load Cue while keeping existing Hot Cue pads intact.'
+                : cfg.cue_target === 'both'
+                ? 'Analyses selected tracks (or active playlist) and writes both Engine DJ Hot Cues and Rekordbox/CDJ Memory Cues.'
+                : 'Analyses selected tracks (or active playlist) and writes beat-locked hot cues, loops, and Fluid Beatgrids into m.db.'
+            )}
             onClick={handleGenerate}
-            className="px-4 py-1.5 rounded bg-[#0891b2] hover:bg-[#0e7490] disabled:bg-[#cbd5e1] dark:disabled:bg-slate-700 disabled:text-[#64748b] dark:disabled:text-slate-500 text-white font-semibold flex items-center gap-1.5 cursor-pointer shadow-xs transition-colors whitespace-nowrap shrink-0"
+            className={`px-3.5 py-1 rounded disabled:bg-[#cbd5e1] dark:disabled:bg-slate-700 disabled:text-[#64748b] dark:disabled:text-slate-500 text-white font-semibold flex items-center gap-1.5 cursor-pointer shadow-xs transition-colors whitespace-nowrap shrink-0 ${
+              cfg.cue_target === 'memory_cues'
+                ? 'bg-[#e11d48] hover:bg-[#be123c]'
+                : 'bg-[#0891b2] hover:bg-[#0e7490]'
+            }`}
           >
             <Sparkles size={14} />
-            Generate cues
+            {cfg.cue_target === 'memory_cues'
+              ? 'Generate Memory Cues'
+              : cfg.cue_target === 'both'
+              ? 'Generate Hot + Memory'
+              : 'Generate Hot Cues'}
           </button>
         </div>
       </div>
@@ -6945,6 +7510,8 @@ export default function App() {
               trackSense={selectedTrackCuePreview.trackSense}
               phraseSyncMatch={selectedTrackCuePreview.phraseSyncMatch}
               loops={selectedTrackCuePreview.loops}
+              memoryCues={selectedTrackCuePreview.memoryCues}
+              mainCueSec={selectedTrackCuePreview.mainCueSec}
               rawCueSlots={selectedTrackCuePreview.rawCueSlots}
               rawLoopSlots={selectedTrackCuePreview.rawLoopSlots}
               sampleRate={selectedTrackCuePreview.sampleRate}
@@ -6970,6 +7537,8 @@ export default function App() {
               onAdjustBeatgrid={primarySelectedTrack ? handleAdjustSelectedBeatgrid : undefined}
               onUpdateCues={primarySelectedTrack ? handleUpdateSelectedCues : undefined}
               onUpdateLoops={primarySelectedTrack ? handleUpdateSelectedLoops : undefined}
+              onUpdateMemoryCues={primarySelectedTrack ? handleUpdateSelectedMemoryCues : undefined}
+              onSetMainCue={primarySelectedTrack ? handleSetSelectedMainCue : undefined}
             />
           </div>
         )

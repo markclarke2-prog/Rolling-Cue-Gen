@@ -7,6 +7,7 @@ const rootDir = path.resolve(__dirname, '..');
 const rootPkgPath = path.join(rootDir, 'package.json');
 const instPkgPath = path.join(rootDir, 'windows-installer/package.json');
 const instReadmePath = path.join(rootDir, 'windows-installer/README.md');
+const settingsStorePath = path.join(rootDir, 'src/core/settingsStore.ts');
 
 const rootPkg = JSON.parse(fs.readFileSync(rootPkgPath, 'utf8'));
 const current = String(rootPkg.version || '1.7.2');
@@ -41,6 +42,15 @@ if (fs.existsSync(instReadmePath)) {
   fs.writeFileSync(instReadmePath, readme);
 }
 
+if (fs.existsSync(settingsStorePath)) {
+  let storeSrc = fs.readFileSync(settingsStorePath, 'utf8');
+  storeSrc = storeSrc.replace(
+    /(typeof __APP_VERSION__ !== 'undefined' \? __APP_VERSION__ : ')\d+\.\d+\.\d+(')/,
+    `$1${next}$2`
+  );
+  fs.writeFileSync(settingsStorePath, storeSrc);
+}
+
 for (const rel of [
   'updates/update.json',
   'public/updates/update.json',
@@ -52,8 +62,11 @@ for (const rel of [
       const m = JSON.parse(fs.readFileSync(p, 'utf8'));
       m.version = next;
       m.url = `Rollin Cue Generator Setup ${next}.exe`;
-      if (!m.releasePage && rel !== 'windows-installer/updates/update.json') {
-        m.releasePage = 'https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases';
+      if (rel !== 'windows-installer/updates/update.json') {
+        m.releasePage = `https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v${next}`;
+      }
+      if (typeof m.notes === 'string') {
+        m.notes = m.notes.replace(/Rollin Cue Generator v\d+\.\d+\.\d+/g, `Rollin Cue Generator v${next}`);
       }
       fs.writeFileSync(p, JSON.stringify(m, null, 2) + '\n');
     } catch {

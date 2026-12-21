@@ -254,6 +254,8 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
   const [sortCol, setSortCol] = useState<SortColumn>('order');
   const [sortAsc, setSortAsc] = useState(true);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
+  const [mirrorHotToMemoryOnExport, setMirrorHotToMemoryOnExport] = useState(true);
+  const [fillHotFromMemoryOnImport, setFillHotFromMemoryOnImport] = useState(true);
   const [dexCheckedPlaylists, setDexCheckedPlaylists] = useState<CheckedPlaylistMap>({});
 
   useEffect(() => {
@@ -1990,7 +1992,8 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 `• Matched in Engine DJ m.db: ${plan.matchedTracks}`,
                 `• Metadata/tag updates: ${plan.metadataTracks}`,
                 `• Hot cue sets to import: ${plan.cueTracks}`,
-                `• Saved loop sets to import: ${plan.loopTracks}`,
+                `• Memory cues found (Num="-1"): ${plan.memoryCuesTotal} across ${plan.memoryCueTracks} track(s)${fillHotFromMemoryOnImport ? ' (also fills empty Engine DJ Hot Pads)' : ''}`,
+                `• Saved / Active loop sets to import: ${plan.loopTracks}`,
                 `• Beatgrids to import (unlocked tracks): ${plan.beatgridTracks}`,
                 `• Playlists / folders to create: ${plan.playlistCount}`,
                 '',
@@ -2007,11 +2010,13 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
               label: 'Importing Rekordbox XML',
               done: 2,
               total: 3,
-              detail: 'Staging tags, hot cues, saved loops, beatgrids, and playlists...',
+              detail: 'Staging tags, hot cues, memory cues, loops, beatgrids, and playlists...',
               tone: 'cyan',
             });
             await new Promise((r) => setTimeout(r, 12));
-            const res = importRekordboxXmlIntoLibrary(lib, text);
+            const res = importRekordboxXmlIntoLibrary(lib, text, {
+              fillHotCuesFromMemoryCues: fillHotFromMemoryOnImport,
+            });
             setLexProgress({
               label: 'Importing Rekordbox XML',
               done: 3,
@@ -2021,11 +2026,11 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
             });
             onRefreshLibrary(currentList);
             onStatus(
-              `Imported Rekordbox XML into session: ${res.matchedTracks} track(s), ${res.updatedMetadata} tag(s), ${res.updatedCues} cue set(s), ${res.updatedLoops} loop set(s), ${res.updatedBeatgrids} beatgrid(s), ${res.createdPlaylists} playlist(s).`
+              `Imported Rekordbox XML into session: ${res.matchedTracks} track(s), ${res.updatedMetadata} tag(s), ${res.updatedCues} cue set(s), ${res.updatedMemoryCueTracks} Memory Cue track(s), ${res.updatedLoops} loop set(s), ${res.updatedBeatgrids} beatgrid(s), ${res.createdPlaylists} playlist(s).`
             );
             onAlert(
               'Rekordbox XML Staged in Session',
-              `Matched ${res.matchedTracks} track(s) in Engine DJ.\n• Metadata updated: ${res.updatedMetadata}\n• Hot cue sets written: ${res.updatedCues}\n• Saved loop sets written: ${res.updatedLoops}\n• Beatgrids written: ${res.updatedBeatgrids}\n• Playlists/folders created: ${res.createdPlaylists}\n\nClick Save changes to m.db when ready to update Engine DJ.`,
+              `Matched ${res.matchedTracks} track(s) in Engine DJ.\n• Metadata updated: ${res.updatedMetadata}\n• Hot cue sets written: ${res.updatedCues}\n• Memory Cue tracks imported: ${res.updatedMemoryCueTracks}\n• Saved/Active loop sets written: ${res.updatedLoops}\n• Beatgrids written: ${res.updatedBeatgrids}\n• Playlists/folders created: ${res.createdPlaylists}\n\nClick Save changes to m.db when ready to update Engine DJ.`,
               'info'
             );
           } catch (err) {
@@ -4293,9 +4298,27 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 <div className="text-[11px] font-semibold uppercase tracking-wider text-[#0891b2] dark:text-cyan-400">
                   Rekordbox / Dexicon XML
                 </div>
+                <label className="flex items-center gap-1.5 text-[11px] text-[#334155] dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={mirrorHotToMemoryOnExport}
+                    onChange={(e) => setMirrorHotToMemoryOnExport(e.target.checked)}
+                    className="accent-rose-600"
+                  />
+                  <span>Mirror Hot Cues &rarr; Memory Cues on export (CDJ countdowns)</span>
+                </label>
+                <label className="flex items-center gap-1.5 text-[11px] text-[#334155] dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={fillHotFromMemoryOnImport}
+                    onChange={(e) => setFillHotFromMemoryOnImport(e.target.checked)}
+                    className="accent-rose-600"
+                  />
+                  <span>Fill empty Engine DJ Hot Pads from Rekordbox Memory Cues</span>
+                </label>
                 <button
                   type="button"
-                  {...infoTip('Export Rekordbox XML', 'Exports tracks, BPM, keys, hot cues, saved loops, multi-anchor Fluid Beatgrids, and nested playlists into a standard Rekordbox XML file.')}
+                  {...infoTip('Export Rekordbox XML', 'Exports tracks, BPM, keys, hot cues, Memory Cues (Num="-1"), Active/Saved loops, multi-anchor Fluid Beatgrids, and nested playlists into a standard Rekordbox XML file.')}
                   onClick={async () => {
                     setLexProgress({
                       label: 'Exporting XML',
@@ -4305,7 +4328,10 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                       tone: 'cyan',
                     });
                     await new Promise((r) => setTimeout(r, 12));
-                    const xml = exportRekordboxXml(lib, rows, playlists);
+                    const xml = exportRekordboxXml(lib, rows, playlists, {
+                      mirrorHotCuesToMemoryCues: mirrorHotToMemoryOnExport,
+                      exportActiveLoopsAsMemory: true,
+                    });
                     setLexProgress({
                       label: 'Exporting XML',
                       done: 2,
@@ -4315,7 +4341,9 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                     });
                     triggerTextDownload('engine-dj-rekordbox.xml', xml, 'application/xml;charset=utf-8');
                     setLexProgress(null);
-                    onStatus(`Exported Rekordbox XML (${rows.length} tracks, ${playlists.length} playlists).`);
+                    onStatus(
+                      `Exported Rekordbox XML (${rows.length} tracks, ${playlists.length} playlists${mirrorHotToMemoryOnExport ? ', Memory Cues mirrored' : ''}).`
+                    );
                   }}
                   className="w-full py-1.5 px-3 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 font-medium flex items-center justify-center gap-1.5 cursor-pointer"
                 >
@@ -4324,7 +4352,7 @@ export const DexiconWorkspace: React.FC<DexiconWorkspaceProps> = ({
                 </button>
                 <button
                   type="button"
-                  {...infoTip('Import Rekordbox XML', 'Imports tags, hot cues, and playlist trees from a Rekordbox XML file into your Engine DJ library.')}
+                  {...infoTip('Import Rekordbox XML', 'Imports tags, hot cues, Memory Cues (Num="-1"), Active/Saved loops, beatgrids, and playlist trees from a Rekordbox XML file into your Engine DJ library.')}
                   onClick={() => xmlImportRef.current?.click()}
                   className="w-full py-1.5 px-3 rounded bg-[#ffffff] dark:bg-slate-900 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 border border-[#cbd5e1] dark:border-slate-700 text-[#141b26] dark:text-slate-100 font-medium flex items-center justify-center gap-1.5 cursor-pointer"
                 >

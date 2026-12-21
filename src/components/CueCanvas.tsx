@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Lock, Pencil, Plus, Repeat, Trash2, ZoomIn, ZoomOut } from 'lucide-react';
+import { ArrowLeftRight, Bookmark, Lock, Pencil, Plus, Repeat, Trash2, ZoomIn, ZoomOut } from 'lucide-react';
 import { argbHex } from '../core/autocue';
 import type { BandCurves } from '../core/energy';
 import {
@@ -15,6 +15,14 @@ import {
   LoopSlot,
   QuickCueSlot,
 } from '../core/engineLib';
+import {
+  MAX_MEMORY_CUES,
+  MemoryCueItem,
+  computeNextCueCountdown,
+  makeMemoryCueId,
+  mergeHotCuesIntoMemoryCues,
+  promoteMemoryCuesToHotSlots,
+} from '../core/memoryCuesStore';
 import { CuePreviewTuple, fmtTime, LoopPreviewItem } from '../core/planRunner';
 import type { WaveformTheme } from '../core/settingsStore';
 import { infoTip } from './InfoTooltip';
@@ -44,6 +52,8 @@ interface CueCanvasProps {
   waveformTheme?: WaveformTheme;
   showCueBars?: boolean;
   loops?: LoopPreviewItem[];
+  memoryCues?: MemoryCueItem[];
+  mainCueSec?: number | null;
   rawCueSlots?: QuickCueSlot[];
   rawLoopSlots?: LoopSlot[];
   sampleRate?: number;
@@ -54,6 +64,8 @@ interface CueCanvasProps {
   onAdjustBeatgrid?: (action: BeatgridAdjustAction) => void;
   onUpdateCues?: (slots: QuickCueSlot[]) => void;
   onUpdateLoops?: (slots: LoopSlot[]) => void;
+  onUpdateMemoryCues?: (cues: MemoryCueItem[]) => void;
+  onSetMainCue?: (seconds: number) => void;
 }
 
 const ZOOM_STEPS = [1, 2, 4, 8, 16] as const;
@@ -100,6 +112,10 @@ function colorForWaveColumn(
   return `rgb(${r}, ${g}, ${b})`;
 }
 
+const EMPTY_SECTIONS: SongSectionSpan[] = [];
+const EMPTY_LOOPS: LoopPreviewItem[] = [];
+const EMPTY_MEMORY_CUES: MemoryCueItem[] = [];
+
 export const CueCanvas: React.FC<CueCanvasProps> = ({
   cues,
   total,
@@ -111,14 +127,16 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
   beat = null,
   bands = null,
   energyRating = null,
-  sections = [],
+  sections = EMPTY_SECTIONS,
   fluidInfo = null,
   trackSense = null,
   phraseSyncMatch = null,
   activeCueIdx = null,
   waveformTheme = 'club_rgb',
   showCueBars = true,
-  loops = [],
+  loops = EMPTY_LOOPS,
+  memoryCues = EMPTY_MEMORY_CUES,
+  mainCueSec = null,
   rawCueSlots,
   rawLoopSlots,
   sampleRate = 44100,
@@ -129,6 +147,8 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
   onAdjustBeatgrid,
   onUpdateCues,
   onUpdateLoops,
+  onUpdateMemoryCues,
+  onSetMainCue,
 }) => {
   const ts = Math.max(10, fontSize || 11);
   const shown = cues.slice(0, 8);
@@ -140,21 +160,26 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
   const [hoverCueIdx, setHoverCueIdx] = useState<number | null>(null);
   const [draggingCue, setDraggingCue] = useState<{ idx: number; sec: number } | null>(null);
   const [showPadEditor, setShowPadEditor] = useState(false);
-  const [editorTab, setEditorTab] = useState<'cues' | 'loops'>('cues');
+  const [editorTab, setEditorTab] = useState<'cues' | 'memory' | 'loops'>('cues');
   const [cueLabelDrafts, setCueLabelDrafts] = useState<Record<number, string>>({});
   const [loopLabelDrafts, setLoopLabelDrafts] = useState<Record<number, string>>({});
+  const [memLabelDrafts, setMemLabelDrafts] = useState<Record<string, string>>({});
 
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const suppressClickRef = useRef(false);
 
   // Sync inline label drafts whenever the underlying track cue/loop slots change
   useEffect(() => {
-    setCueLabelDrafts({});
+    setCueLabelDrafts((prev) => (Object.keys(prev).length === 0 ? prev : {}));
   }, [rawCueSlots]);
 
   useEffect(() => {
-    setLoopLabelDrafts({});
+    setLoopLabelDrafts((prev) => (Object.keys(prev).length === 0 ? prev : {}));
   }, [rawLoopSlots]);
+
+  useEffect(() => {
+    setMemLabelDrafts((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+  }, [memoryCues]);
 
   const effectiveSr = beat?.sample_rate && beat.sample_rate > 0 ? beat.sample_rate : sampleRate || 44100;
   const effectiveBpm = fluidInfo?.avgBpm && fluidInfo.avgBpm > 30 ? fluidInfo.avgBpm : 128;
@@ -287,6 +312,51 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
       colour: new Uint8Array(DEFAULT_COLOURS[targetIdx % DEFAULT_COLOURS.length]),
     });
   };
+
+  const addMemoryCueAtPlayhead = () => {
+    if (!onUpdateMemoryCues || total <= 0 || memoryCues.length >= MAX_MEMORY_CUES) return;
+    const rawStart = playheadSec !== null && playheadSec >= 0 ? playheadSec : 0;
+    const posSec = snapSecToBeat(rawStart);
+    const next: MemoryCueItem[] = [
+      ...memoryCues,
+      {
+        id: makeMemoryCueId(),
+        label: `Memory ${memoryCues.length + 1}`,
+        posSec,
+        colour: '#ef4444',
+      },
+    ].sort((a, b) => a.posSec - b.posSec);
+    onUpdateMemoryCues(next.slice(0, MAX_MEMORY_CUES));
+  };
+
+  const updateMemoryCueItem = (id: string, patch: Partial<MemoryCueItem>) => {
+    if (!onUpdateMemoryCues) return;
+    const next = memoryCues
+      .map((m) => (m.id === id ? { ...m, ...patch } : m))
+      .sort((a, b) => a.posSec - b.posSec);
+    onUpdateMemoryCues(next);
+  };
+
+  const deleteMemoryCueItem = (id: string) => {
+    if (!onUpdateMemoryCues) return;
+    onUpdateMemoryCues(memoryCues.filter((m) => m.id !== id));
+  };
+
+  const nextCueCountdown = useMemo(
+    () =>
+      computeNextCueCountdown(
+        playheadSec,
+        memoryCues,
+        shown.map(([label, sec, rgba]) => ({
+          label,
+          sec,
+          colour: argbHex(rgba),
+        })),
+        beat,
+        effectiveBpm
+      ),
+    [playheadSec, memoryCues, shown, beat, effectiveBpm]
+  );
 
   const windowSpanRatio = 1 / Math.max(1, zoomLevel);
   const maxStartRatio = Math.max(0, 1 - windowSpanRatio);
@@ -609,13 +679,44 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
             Keys 1–8 · [/] Phrase · M Mix
           </span>
         )}
-        {total > 0 && (onUpdateCues || onUpdateLoops) && (
+        {nextCueCountdown && (
+          <span
+            {...infoTip(
+              nextCueCountdown.source === 'memory'
+                ? 'CDJ Memory Cue Bar Countdown'
+                : 'Next Hot Cue Bar Countdown',
+              `Live phrase countdown to "${nextCueCountdown.label}" at ${fmtTime(nextCueCountdown.targetSec * 1000)} (${nextCueCountdown.remainingSec.toFixed(1)}s remaining).`
+            )}
+            className={`text-[11px] font-mono-num font-semibold whitespace-nowrap shrink-0 ${
+              nextCueCountdown.remainingBars <= 4
+                ? 'text-[#dc2626] dark:text-[#f87171]'
+                : nextCueCountdown.source === 'memory'
+                ? 'text-[#be123c] dark:text-[#fb7185]'
+                : 'text-[#0891b2] dark:text-[#22d3ee]'
+            }`}
+          >
+            {nextCueCountdown.source === 'memory' ? 'MEM ' : 'NEXT '}
+            {nextCueCountdown.label} · {nextCueCountdown.remainingBars.toFixed(1)}b
+          </span>
+        )}
+        {memoryCues.length > 0 && !nextCueCountdown && (
+          <span
+            {...infoTip(
+              'Rekordbox Memory Cues',
+              `${memoryCues.length} Memory Cue marker(s) on this track (exported to Rekordbox XML as Num="-1" for CDJ bar countdowns).`
+            )}
+            className="text-[11px] font-mono-num text-[#be123c] dark:text-[#fb7185] font-medium whitespace-nowrap shrink-0"
+          >
+            {memoryCues.length} Mem
+          </span>
+        )}
+        {total > 0 && (onUpdateCues || onUpdateLoops || onUpdateMemoryCues) && (
           <button
             type="button"
             onClick={() => setShowPadEditor((v) => !v)}
             {...infoTip(
-              'Inline Cue & Loop Pad Editor',
-              'Edit hot-cue labels, pad colors, beat nudges, clear/set pads, or create & resize 4/8/16/32-bar saved loops directly in session.'
+              'Inline Hot Cues, Memory Cues & Loop Editor',
+              'Edit hot-cue pads, Rekordbox-style Memory Cues, Engine DJ Main Load Cue, or 4/8/16/32-bar saved loops directly in session.'
             )}
             className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10.5px] font-medium cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
               showPadEditor
@@ -624,7 +725,7 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
             }`}
           >
             <Pencil className="w-3 h-3" />
-            {showPadEditor ? 'Hide Pad Editor' : 'Edit Pads & Loops'}
+            {showPadEditor ? 'Hide Pad Editor' : 'Edit Cues & Loops'}
           </button>
         )}
         {total > 0 && (
@@ -874,6 +975,61 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
                 })}
             </div>
 
+            {mainCueSec !== null &&
+              mainCueSec >= viewStartSec &&
+              mainCueSec <= viewEndSec &&
+              viewDurSec > 0 && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSeek && onSeek(mainCueSec);
+                  }}
+                  {...infoTip(
+                    'Engine DJ Main Load Cue',
+                    `Track loads paused at ${fmtTime(mainCueSec * 1000)}. Click to seek, or open Edit Cues & Loops → Memory Cues to reposition.`
+                  )}
+                  className="absolute top-0 bottom-0 -translate-x-1/2 z-[12] group cursor-pointer"
+                  style={{ left: `${Math.min(99.5, Math.max(0.5, toViewPct(mainCueSec)))}%` }}
+                >
+                  <span className="block w-[1.5px] h-full bg-[#f59e0b]/85 mx-auto" />
+                  <span className="absolute -top-0.5 left-1/2 -translate-x-1/2 px-1 py-0 text-[8.5px] leading-tight font-bold rounded-[2px] bg-[#f59e0b] text-[#111827] shadow-xs">
+                    M
+                  </span>
+                </button>
+              )}
+
+            {/* Pioneer CDJ / Rekordbox-style Memory Cue Top Triangles */}
+            {memoryCues.map((mc) => {
+              if (mc.posSec < viewStartSec || mc.posSec > viewEndSec || viewDurSec <= 0) return null;
+              const pct = Math.min(99.2, Math.max(0.8, toViewPct(mc.posSec)));
+              return (
+                <button
+                  key={mc.id}
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSeek && onSeek(mc.posSec);
+                  }}
+                  {...infoTip(
+                    `Memory Cue: ${mc.label || 'Memory'}`,
+                    `${fmtTime(mc.posSec * 1000)}${mc.endSec ? ` → ${fmtTime(mc.endSec * 1000)} (Active Loop)` : ''}. Click to jump.`
+                  )}
+                  className="absolute top-0 bottom-0 -translate-x-1/2 z-[11] cursor-pointer group"
+                  style={{ left: `${pct}%` }}
+                >
+                  <span
+                    className="block w-px h-full mx-auto opacity-65 group-hover:opacity-100"
+                    style={{ backgroundColor: mc.colour || '#ef4444' }}
+                  />
+                  <span
+                    className="absolute top-0 left-1/2 -translate-x-1/2 w-0 h-0 border-l-[5px] border-r-[5px] border-t-[7px] border-l-transparent border-r-transparent drop-shadow-xs group-hover:scale-125 transition-transform"
+                    style={{ borderTopColor: mc.colour || '#ef4444' }}
+                  />
+                </button>
+              );
+            })}
+
             {playheadSec !== null &&
               playheadSec >= viewStartSec &&
               playheadSec <= viewEndSec &&
@@ -1063,11 +1219,11 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
               {message || 'No hot cues written yet — press Generate cues'}
             </div>
           )}
-          {/* Collapsible Inline Cue & Loop Pad Editor */}
-          {showPadEditor && total > 0 && (onUpdateCues || onUpdateLoops) && (
+          {/* Collapsible Inline Cue, Memory Cue & Loop Pad Editor */}
+          {showPadEditor && total > 0 && (onUpdateCues || onUpdateLoops || onUpdateMemoryCues) && (
             <div className="mt-2 pt-2 border-t border-[#d6deea] dark:border-[#334155] flex flex-col gap-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1">
+                <div className="flex flex-wrap items-center gap-1">
                   {onUpdateCues && (
                     <button
                       type="button"
@@ -1079,6 +1235,20 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
                       }`}
                     >
                       Hot Cues ({normalizedCueSlots.filter((s) => s.pos >= 0).length}/8)
+                    </button>
+                  )}
+                  {onUpdateMemoryCues && (
+                    <button
+                      type="button"
+                      onClick={() => setEditorTab('memory')}
+                      className={`px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer inline-flex items-center gap-1 ${
+                        editorTab === 'memory'
+                          ? 'bg-[#be123c] text-white'
+                          : 'bg-[#f1f5f9] dark:bg-[#1e293b] text-[#475569] dark:text-[#cbd5e1] hover:bg-[#e2e8f0] dark:hover:bg-[#334155]'
+                      }`}
+                    >
+                      <Bookmark className="w-3 h-3" />
+                      Memory Cues ({memoryCues.length}/{MAX_MEMORY_CUES})
                     </button>
                   )}
                   {onUpdateLoops && (
@@ -1234,6 +1404,160 @@ export const CueCanvas: React.FC<CueCanvasProps> = ({
                       </div>
                     );
                   })}
+                </div>
+              )}
+
+              {editorTab === 'memory' && onUpdateMemoryCues && (
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <button
+                      type="button"
+                      disabled={memoryCues.length >= MAX_MEMORY_CUES}
+                      onClick={addMemoryCueAtPlayhead}
+                      className="px-2 py-0.5 rounded border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 hover:brightness-95 font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                    >
+                      <Plus className="w-3 h-3" />
+                      Add Memory Cue ({fmtTime((playheadSec ?? 0) * 1000)})
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!normalizedCueSlots.some((s) => s.pos >= 0)}
+                      onClick={() => {
+                        const res = mergeHotCuesIntoMemoryCues(normalizedCueSlots, effectiveSr, memoryCues);
+                        if (res.added > 0) onUpdateMemoryCues(res.next);
+                      }}
+                      {...infoTip(
+                        'Copy Hot Cues → Memory Cues',
+                        'Copies this track’s active Hot Cue pads into Rekordbox-style Memory Cues for CDJ phrase countdowns and XML export.'
+                      )}
+                      className="px-2 py-0.5 rounded border border-[#cbd5e1] dark:border-[#334155] bg-[#f8fafc] dark:bg-[#1e293b] text-[#334155] dark:text-[#e2e8f0] hover:bg-[#e2e8f0] dark:hover:bg-[#334155] font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                    >
+                      <ArrowLeftRight className="w-3 h-3" />
+                      Hot &rarr; Memory
+                    </button>
+                    {onUpdateCues && (
+                      <button
+                        type="button"
+                        disabled={memoryCues.length === 0}
+                        onClick={() => {
+                          const res = promoteMemoryCuesToHotSlots(memoryCues, normalizedCueSlots, effectiveSr);
+                          if (res.promoted > 0) onUpdateCues(res.nextSlots);
+                        }}
+                        {...infoTip(
+                          'Promote Memory Cues → Free Hot Pads',
+                          'Copies Memory Cues into any empty Engine DJ Hot Cue pads (1–8) so they trigger directly on Denon hardware.'
+                        )}
+                        className="px-2 py-0.5 rounded border border-[#cbd5e1] dark:border-[#334155] bg-[#f8fafc] dark:bg-[#1e293b] text-[#334155] dark:text-[#e2e8f0] hover:bg-[#e2e8f0] dark:hover:bg-[#334155] font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                      >
+                        <ArrowLeftRight className="w-3 h-3" />
+                        Memory &rarr; Hot Pads
+                      </button>
+                    )}
+                    {onSetMainCue && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const targetSec = snapSecToBeat(
+                            playheadSec !== null && playheadSec >= 0 ? playheadSec : 0
+                          );
+                          onSetMainCue(targetSec);
+                        }}
+                        {...infoTip(
+                          'Set Engine DJ Main Load Cue',
+                          `Sets the track’s default Engine DJ Load Point (quickCues.main) to the beat-snapped playhead.${mainCueSec !== null ? ` Current: ${fmtTime(mainCueSec * 1000)}.` : ''}`
+                        )}
+                        className="px-2 py-0.5 rounded border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 hover:brightness-95 font-medium cursor-pointer whitespace-nowrap ml-auto"
+                      >
+                        Set Main Cue Here{mainCueSec !== null ? ` (${fmtTime(mainCueSec * 1000)})` : ''}
+                      </button>
+                    )}
+                  </div>
+                  <div className="max-h-[175px] overflow-y-auto pr-1 space-y-1">
+                    {memoryCues.map((mc, idx) => {
+                      const draftVal = memLabelDrafts[mc.id] ?? mc.label;
+                      return (
+                        <div
+                          key={mc.id}
+                          className="flex flex-wrap items-center gap-1.5 px-2 py-1 rounded border border-[#e2e8f0] dark:border-[#334155] bg-[#f8fafc] dark:bg-[#0f172a] text-[11px]"
+                        >
+                          <span
+                            className="w-5 h-5 rounded flex items-center justify-center text-[10px] font-bold text-white shrink-0"
+                            style={{ backgroundColor: mc.colour || '#ef4444' }}
+                          >
+                            M{idx + 1}
+                          </span>
+                          <input
+                            type="color"
+                            value={mc.colour || '#ef4444'}
+                            onChange={(e) => updateMemoryCueItem(mc.id, { colour: e.target.value })}
+                            title="Memory cue colour"
+                            className="w-5 h-5 p-0 border-0 bg-transparent cursor-pointer shrink-0"
+                          />
+                          <input
+                            type="text"
+                            value={draftVal}
+                            onChange={(e) =>
+                              setMemLabelDrafts((prev) => ({ ...prev, [mc.id]: e.target.value }))
+                            }
+                            onBlur={() => {
+                              if (draftVal !== mc.label) {
+                                updateMemoryCueItem(mc.id, { label: draftVal.trim() || `Memory ${idx + 1}` });
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur();
+                            }}
+                            className="min-w-0 flex-1 px-1.5 py-0.5 rounded border border-[#cbd5e1] dark:border-[#334155] bg-white dark:bg-[#1e293b] text-[#141b26] dark:text-[#f1f5f9] text-[11px]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => onSeek && onSeek(mc.posSec)}
+                            className="font-mono-num text-[10.5px] text-[#be123c] dark:text-[#fb7185] hover:underline cursor-pointer shrink-0"
+                            title="Seek to Memory Cue"
+                          >
+                            {fmtTime(mc.posSec * 1000)}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateMemoryCueItem(mc.id, {
+                                posSec: snapSecToBeat(Math.max(0, mc.posSec - secPerBeat)),
+                              })
+                            }
+                            title="Nudge back 1 beat"
+                            className="px-1 py-0.5 rounded border border-[#cbd5e1] dark:border-[#334155] hover:bg-[#e2e8f0] dark:hover:bg-[#334155] font-mono-num text-[10px] cursor-pointer"
+                          >
+                            -1b
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateMemoryCueItem(mc.id, {
+                                posSec: snapSecToBeat(Math.min(total, mc.posSec + secPerBeat)),
+                              })
+                            }
+                            title="Nudge forward 1 beat"
+                            className="px-1 py-0.5 rounded border border-[#cbd5e1] dark:border-[#334155] hover:bg-[#e2e8f0] dark:hover:bg-[#334155] font-mono-num text-[10px] cursor-pointer"
+                          >
+                            +1b
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => deleteMemoryCueItem(mc.id)}
+                            title="Delete Memory Cue"
+                            className="p-0.5 rounded text-[#dc2626] dark:text-[#f87171] hover:bg-[#fee2e2] dark:hover:bg-red-950/50 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                    {memoryCues.length === 0 && (
+                      <div className="text-[11px] text-[#64748b] dark:text-[#94a3b8] py-1">
+                        No Memory Cues yet. Click <strong>Add Memory Cue</strong> at the playhead or <strong>Hot &rarr; Memory</strong> to copy this track&rsquo;s Hot Cues for Rekordbox/CDJ countdowns.
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
 

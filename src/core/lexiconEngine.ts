@@ -25,6 +25,15 @@ import {
 } from './engineLib';
 import { KEY_NAMES, existingCueCount, keyName } from './planRunner';
 import { APP_VERSION } from './settingsStore';
+import {
+  MAX_MEMORY_CUES,
+  MemoryCueItem,
+  batchUpdateMemoryCues,
+  hexToRgbTuple,
+  loadMemoryCuesMap,
+  makeMemoryCueId,
+  promoteMemoryCuesToHotSlots,
+} from './memoryCuesStore';
 
 export type EditableTagField =
   | 'title'
@@ -46,7 +55,8 @@ export type DexiconRecipeId =
   | 'strip_promo_junk'
   | 'strip_bitrate_clutter'
   | 'normalize_genres'
-  | 'extract_year';
+  | 'extract_year'
+  | 'stamp_key_bpm_comment';
 
 export interface DexiconRecipeInfo {
   id: DexiconRecipeId;
@@ -104,6 +114,11 @@ export const DEXICON_RECIPES: DexiconRecipeInfo[] = [
     id: 'extract_year',
     label: 'Fill missing Year from Album / Title',
     description: 'Detects 4-digit release years like (2024) or [1998] in Album, Title, or Comment when Year is empty.',
+  },
+  {
+    id: 'stamp_key_bpm_comment',
+    label: 'Stamp Camelot Key & BPM into Comment',
+    description: 'Mixed In Key style: prepends [8A · 128 BPM] into Comment (without duplicating) so CDJs and Engine OS show key & tempo in every browser column.',
   },
 ];
 
@@ -311,6 +326,22 @@ function applySingleRecipeToTrack(
     const yr = extractReleaseYear(t);
     if (yr !== null) {
       patch.year = yr;
+    }
+  } else if (recipe === 'stamp_key_bpm_comment') {
+    const k = keyName(t.key);
+    const bpm = t.bpmAnalyzed > 30 && t.bpmAnalyzed < 280 ? Math.round(t.bpmAnalyzed) : 0;
+    const parts: string[] = [];
+    if (k) parts.push(k);
+    if (bpm > 0) parts.push(`${bpm} BPM`);
+    if (parts.length > 0) {
+      const badge = `[${parts.join(' · ')}]`;
+      const existing = String(t.comment ?? '').trim();
+      const cleaned = existing
+        .replace(/^\[[0-9]{1,2}[AB](?:\s*[·/-]\s*\d+\s*BPM)?\]\s*/i, '')
+        .replace(/^\[\d+\s*BPM\]\s*/i, '')
+        .trim();
+      const nextComment = cleaned ? `${badge} ${cleaned}` : badge;
+      setIfDiff('comment', nextComment);
     }
   }
 
@@ -546,11 +577,22 @@ function fileUriToPath(uri: string): string {
   return out;
 }
 
+export interface RekordboxXmlExportOptions {
+  /** Also write Memory Cues (Num="-1") mirrored from Hot Cues for Pioneer CDJ bar countdowns (default true). */
+  mirrorHotCuesToMemoryCues?: boolean;
+  /** Export Engine DJ Active-on-Load loops as Rekordbox Active Memory Loops (Type="4" Num="-1", default true). */
+  exportActiveLoopsAsMemory?: boolean;
+}
+
 export function exportRekordboxXml(
   lib: EngineLibrary,
   tracks: TrackRow[],
-  playlists: PlaylistRow[]
+  playlists: PlaylistRow[],
+  opts: RekordboxXmlExportOptions = {}
 ): string {
+  const mirrorHotToMemory = opts.mirrorHotCuesToMemoryCues !== false;
+  const exportActiveMemoryLoops = opts.exportActiveLoopsAsMemory !== false;
+  const memoryCuesByTrack = loadMemoryCuesMap(lib.dbPath);
   const lines: string[] = [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<DJ_PLAYLISTS Version="1.0.0">',
@@ -624,16 +666,50 @@ export function exportRekordboxXml(
     }
 
     // Export Hot Cues (Type="0", Num 0..7)
+    const emittedMemoryPositions: number[] = [];
+    const storedMem = memoryCuesByTrack[String(t.id)] || [];
+
+    // Export stored Memory Cues (Num="-1") first so Pioneer CDJs get exact Memory Call & Bar Countdown markers
+    for (const mc of storedMem) {
+      if (!Number.isFinite(mc.posSec) || mc.posSec < 0) continue;
+      const [r, g, b] = hexToRgbTuple(mc.colour);
+      const startSec = Math.max(0, mc.posSec).toFixed(3);
+      if (mc.endSec !== undefined && mc.endSec > mc.posSec) {
+        const endSec = Math.max(0, mc.endSec).toFixed(3);
+        lines.push(
+          `      <POSITION_MARK Name="${escapeXml(mc.label || 'Memory Loop')}" Type="4" Start="${startSec}" End="${endSec}" Num="-1" Red="${r}" Green="${g}" Blue="${b}"/>`
+        );
+      } else {
+        lines.push(
+          `      <POSITION_MARK Name="${escapeXml(mc.label || 'Memory Cue')}" Type="0" Start="${startSec}" Num="-1" Red="${r}" Green="${g}" Blue="${b}"/>`
+        );
+      }
+      emittedMemoryPositions.push(mc.posSec);
+    }
+
     if (qc) {
       qc.cues.forEach((c, idx) => {
         if (c.pos < 0 || Number.isNaN(c.pos)) return;
-        const sec = Math.max(0, c.pos / sr).toFixed(3);
+        const posSecNum = Math.max(0, c.pos / sr);
+        const sec = posSecNum.toFixed(3);
         const r = c.colour?.[1] ?? DEFAULT_COLOURS[idx][1];
         const g = c.colour?.[2] ?? DEFAULT_COLOURS[idx][2];
         const b = c.colour?.[3] ?? DEFAULT_COLOURS[idx][3];
+        const label = c.label || `Cue ${idx + 1}`;
         lines.push(
-          `      <POSITION_MARK Name="${escapeXml(c.label || `Cue ${idx + 1}`)}" Type="0" Start="${sec}" Num="${idx}" Red="${r}" Green="${g}" Blue="${b}"/>`
+          `      <POSITION_MARK Name="${escapeXml(label)}" Type="0" Start="${sec}" Num="${idx}" Red="${r}" Green="${g}" Blue="${b}"/>`
         );
+        // Lexicon/DJCU-style mirror: also emit as Rekordbox Memory Cue (Num="-1") for CDJ phrase countdown
+        if (
+          mirrorHotToMemory &&
+          emittedMemoryPositions.length < MAX_MEMORY_CUES &&
+          !emittedMemoryPositions.some((p) => Math.abs(p - posSecNum) < 0.25)
+        ) {
+          lines.push(
+            `      <POSITION_MARK Name="${escapeXml(label)}" Type="0" Start="${sec}" Num="-1" Red="${r}" Green="${g}" Blue="${b}"/>`
+          );
+          emittedMemoryPositions.push(posSecNum);
+        }
       });
     }
 
@@ -646,9 +722,24 @@ export function exportRekordboxXml(
         const r = lp.colour?.[1] ?? DEFAULT_COLOURS[idx % DEFAULT_COLOURS.length][1];
         const g = lp.colour?.[2] ?? DEFAULT_COLOURS[idx % DEFAULT_COLOURS.length][2];
         const b = lp.colour?.[3] ?? DEFAULT_COLOURS[idx % DEFAULT_COLOURS.length][3];
+        const label = lp.label || `Loop ${idx + 1}`;
         lines.push(
-          `      <POSITION_MARK Name="${escapeXml(lp.label || `Loop ${idx + 1}`)}" Type="4" Start="${startSec}" End="${endSec}" Num="${idx}" Red="${r}" Green="${g}" Blue="${b}"/>`
+          `      <POSITION_MARK Name="${escapeXml(label)}" Type="4" Start="${startSec}" End="${endSec}" Num="${idx}" Red="${r}" Green="${g}" Blue="${b}"/>`
         );
+        if (
+          exportActiveMemoryLoops &&
+          lp.isActiveOnLoad &&
+          !storedMem.some(
+            (m) =>
+              m.endSec !== undefined &&
+              Math.abs(m.posSec - lp.startPos / sr) < 0.15 &&
+              Math.abs(m.endSec - lp.endPos / sr) < 0.15
+          )
+        ) {
+          lines.push(
+            `      <POSITION_MARK Name="${escapeXml(label)}" Type="4" Start="${startSec}" End="${endSec}" Num="-1" Red="${r}" Green="${g}" Blue="${b}"/>`
+          );
+        }
       });
     }
     lines.push('    </TRACK>');
@@ -699,9 +790,16 @@ export interface RekordboxXmlImportPlan {
   unmatchedTracks: number;
   metadataTracks: number;
   cueTracks: number;
+  memoryCueTracks: number;
+  memoryCuesTotal: number;
   loopTracks: number;
   beatgridTracks: number;
   playlistCount: number;
+}
+
+export interface RekordboxXmlImportOptions {
+  /** Also fill empty Engine DJ Hot Cue pads (1–8) from imported Rekordbox Memory Cues (Num="-1", default true). */
+  fillHotCuesFromMemoryCues?: boolean;
 }
 
 interface ParsedXmlTrack {
@@ -916,6 +1014,8 @@ export function previewRekordboxXmlImport(
   let matchedTracks = 0;
   let metadataTracks = 0;
   let cueTracks = 0;
+  let memoryCueTracks = 0;
+  let memoryCuesTotal = 0;
   let loopTracks = 0;
   let beatgridTracks = 0;
 
@@ -935,6 +1035,11 @@ export function previewRekordboxXmlImport(
     if (row.marks.some((mk) => mk.type !== 4 && mk.num >= 0 && mk.num <= 7 && mk.start >= 0)) {
       cueTracks++;
     }
+    const memCount = row.marks.filter((mk) => mk.num === -1 && mk.start >= 0).length;
+    if (memCount > 0) {
+      memoryCueTracks++;
+      memoryCuesTotal += memCount;
+    }
     if (row.marks.some((mk) => mk.type === 4 && mk.start >= 0 && mk.end > mk.start)) {
       loopTracks++;
     }
@@ -952,6 +1057,8 @@ export function previewRekordboxXmlImport(
     unmatchedTracks: Math.max(0, tracks.length - matchedTracks),
     metadataTracks,
     cueTracks,
+    memoryCueTracks,
+    memoryCuesTotal,
     loopTracks,
     beatgridTracks,
     playlistCount: countLeafPlaylists(playlists),
@@ -960,21 +1067,25 @@ export function previewRekordboxXmlImport(
 
 export function importRekordboxXmlIntoLibrary(
   lib: EngineLibrary,
-  xmlText: string
+  xmlText: string,
+  opts: RekordboxXmlImportOptions = {}
 ): {
   matchedTracks: number;
   updatedMetadata: number;
   updatedCues: number;
+  updatedMemoryCueTracks: number;
   updatedLoops: number;
   updatedBeatgrids: number;
   createdPlaylists: number;
   backup: string | null;
 } {
+  const fillHotFromMemory = opts.fillHotCuesFromMemoryCues !== false;
   const { tracks, playlists } = parseRekordboxXmlDom(xmlText);
   const { byTitleArtist, byFilename, byId } = buildTrackMatchers(lib.tracks());
 
   const metaUpdates = new Map<number, Partial<TrackRow>>();
   const cueUpdates = new Map<number, Uint8Array>();
+  const memoryUpdates = new Map<number, MemoryCueItem[]>();
   const loopUpdates = new Map<number, { loops: Uint8Array; activeOnLoadMask: number }>();
   const beatUpdates = new Map<number, { beatData: Uint8Array; bpm?: number }>();
   const xmlTrackIdToEngineId = new Map<string, number>();
@@ -1031,7 +1142,7 @@ export function importRekordboxXmlIntoLibrary(
       }
     }
 
-    // Extract Hot Cues (Type != 4, Num 0..7) AND Saved Loops (Type == 4, End > Start)
+    // Extract Hot Cues (Type != 4, Num 0..7), Rekordbox Memory Cues (Num == -1), AND Saved/Active Loops (Type == 4)
     const cueSlots: QuickCueSlot[] = Array.from({ length: 8 }, (_, idx) => ({
       label: '',
       pos: -1,
@@ -1046,30 +1157,108 @@ export function importRekordboxXmlIntoLibrary(
       isActiveOnLoad: false,
       colour: new Uint8Array(DEFAULT_COLOURS[idx]),
     }));
+    const importedMemCues: MemoryCueItem[] = [];
     let hasAnyCue = false;
     let hasAnyLoop = false;
     let nextFreeLoopSlot = 0;
 
     for (const mk of row.marks) {
-      const col =
-        Number.isFinite(mk.r) && Number.isFinite(mk.g) && Number.isFinite(mk.b)
-          ? new Uint8Array([0xff, mk.r & 0xff, mk.g & 0xff, mk.b & 0xff])
-          : new Uint8Array(DEFAULT_COLOURS[Math.max(0, mk.num) % DEFAULT_COLOURS.length]);
+      const hasRgb = Number.isFinite(mk.r) && Number.isFinite(mk.g) && Number.isFinite(mk.b);
+      const col = hasRgb
+        ? new Uint8Array([0xff, mk.r & 0xff, mk.g & 0xff, mk.b & 0xff])
+        : new Uint8Array(DEFAULT_COLOURS[Math.max(0, mk.num) % DEFAULT_COLOURS.length]);
+      const hexColour = hasRgb
+        ? `#${(mk.r & 0xff).toString(16).padStart(2, '0')}${(mk.g & 0xff).toString(16).padStart(2, '0')}${(mk.b & 0xff).toString(16).padStart(2, '0')}`
+        : '#ef4444';
 
       if (mk.type === 4 && Number.isFinite(mk.start) && Number.isFinite(mk.end) && mk.start >= 0 && mk.end > mk.start) {
-        const slotIdx = mk.num >= 0 && mk.num < 8 ? mk.num : nextFreeLoopSlot;
-        if (slotIdx >= 0 && slotIdx < 8) {
-          loopSlots[slotIdx] = {
-            label: mk.name || `Loop ${slotIdx + 1}`,
+        const isMemoryLoop = mk.num === -1;
+        const matchIdx = loopSlots.findIndex(
+          (lp) =>
+            lp.isStartSet &&
+            lp.isEndSet &&
+            Math.abs(lp.startPos / sr - mk.start) < 0.15 &&
+            Math.abs(lp.endPos / sr - mk.end) < 0.15
+        );
+        if (isMemoryLoop) {
+          if (matchIdx >= 0) {
+            loopSlots[matchIdx] = {
+              ...loopSlots[matchIdx],
+              isActiveOnLoad: true,
+              label: loopSlots[matchIdx].label || mk.name || `Active Loop ${matchIdx + 1}`,
+            };
+            hasAnyLoop = true;
+          } else {
+            const emptySlot = loopSlots.findIndex((lp) => !lp.isStartSet || !lp.isEndSet);
+            const targetIdx = emptySlot >= 0 ? emptySlot : nextFreeLoopSlot;
+            if (targetIdx >= 0 && targetIdx < 8) {
+              loopSlots[targetIdx] = {
+                label: mk.name || `Active Loop ${targetIdx + 1}`,
+                startPos: mk.start * sr,
+                endPos: mk.end * sr,
+                isStartSet: true,
+                isEndSet: true,
+                isActiveOnLoad: true,
+                colour: col,
+              };
+              hasAnyLoop = true;
+              nextFreeLoopSlot = Math.max(nextFreeLoopSlot, targetIdx + 1);
+            }
+          }
+          if (
+            importedMemCues.length < MAX_MEMORY_CUES &&
+            !importedMemCues.some(
+              (m) =>
+                m.endSec !== undefined &&
+                Math.abs(m.posSec - mk.start) < 0.15 &&
+                Math.abs(m.endSec - mk.end) < 0.15
+            )
+          ) {
+            importedMemCues.push({
+              id: makeMemoryCueId(),
+              label: mk.name || 'Active Loop',
+              posSec: mk.start,
+              endSec: mk.end,
+              isActiveLoop: true,
+              colour: hexColour,
+            });
+          }
+        } else if (mk.num >= 0 && mk.num < 8) {
+          const prevActive = matchIdx >= 0 ? loopSlots[matchIdx].isActiveOnLoad : false;
+          if (matchIdx >= 0 && matchIdx !== mk.num) {
+            loopSlots[matchIdx] = {
+              label: '',
+              startPos: -1,
+              endPos: -1,
+              isStartSet: false,
+              isEndSet: false,
+              isActiveOnLoad: false,
+              colour: new Uint8Array(DEFAULT_COLOURS[matchIdx]),
+            };
+          }
+          loopSlots[mk.num] = {
+            label: mk.name || `Loop ${mk.num + 1}`,
             startPos: mk.start * sr,
             endPos: mk.end * sr,
             isStartSet: true,
             isEndSet: true,
-            isActiveOnLoad: false,
+            isActiveOnLoad: prevActive,
             colour: col,
           };
           hasAnyLoop = true;
-          nextFreeLoopSlot = Math.max(nextFreeLoopSlot, slotIdx + 1);
+          nextFreeLoopSlot = Math.max(nextFreeLoopSlot, mk.num + 1);
+        }
+      } else if (mk.num === -1 && Number.isFinite(mk.start) && mk.start >= 0) {
+        if (
+          importedMemCues.length < MAX_MEMORY_CUES &&
+          !importedMemCues.some((m) => Math.abs(m.posSec - mk.start) < 0.15)
+        ) {
+          importedMemCues.push({
+            id: makeMemoryCueId(),
+            label: mk.name || `Memory ${importedMemCues.length + 1}`,
+            posSec: mk.start,
+            colour: hexColour,
+          });
         }
       } else if (mk.type !== 4 && Number.isInteger(mk.num) && mk.num >= 0 && mk.num < 8 && Number.isFinite(mk.start) && mk.start >= 0) {
         cueSlots[mk.num] = {
@@ -1081,9 +1270,28 @@ export function importRekordboxXmlIntoLibrary(
       }
     }
 
+    if (importedMemCues.length > 0) {
+      importedMemCues.sort((a, b) => a.posSec - b.posSec);
+      memoryUpdates.set(matched.id, importedMemCues);
+      if (fillHotFromMemory) {
+        const { nextSlots, promoted } = promoteMemoryCuesToHotSlots(importedMemCues, cueSlots, sr);
+        if (promoted > 0) {
+          for (let i = 0; i < 8; i++) cueSlots[i] = nextSlots[i];
+          hasAnyCue = true;
+        }
+      }
+    }
+
     if (hasAnyCue) {
-      const firstPos = cueSlots.find((c) => c.pos >= 0)?.pos ?? -1;
-      cueUpdates.set(matched.id, encodeQuickCues(cueSlots, firstPos));
+      const firstMemPos = importedMemCues.length > 0 ? importedMemCues[0].posSec * sr : -1;
+      const firstHotPos = cueSlots.find((c) => c.pos >= 0)?.pos ?? -1;
+      const mainPos = firstMemPos >= 0 ? firstMemPos : firstHotPos;
+      cueUpdates.set(matched.id, encodeQuickCues(cueSlots, mainPos, firstMemPos >= 0 ? 1 : 0));
+    } else if (importedMemCues.length > 0) {
+      // Preserve existing Engine DJ hot cues while setting Main Load Cue from Memory Cue #1
+      const existingQc = decodeQuickCues(lib.performanceData(matched.id)?.quickCues);
+      const firstMemPos = importedMemCues[0].posSec * sr;
+      cueUpdates.set(matched.id, encodeQuickCues(existingQc.cues, firstMemPos, 1));
     }
     if (hasAnyLoop) {
       const enc = encodeLoops(loopSlots);
@@ -1173,10 +1381,13 @@ export function importRekordboxXmlIntoLibrary(
   };
   importNodes(playlists, null);
 
+  const updatedMemoryCueTracks = batchUpdateMemoryCues(lib.dbPath, memoryUpdates);
+
   return {
     matchedTracks: xmlTrackIdToEngineId.size,
     updatedMetadata,
     updatedCues,
+    updatedMemoryCueTracks,
     updatedLoops,
     updatedBeatgrids,
     createdPlaylists,
@@ -1205,6 +1416,7 @@ export interface DexiconJsonSnapshot {
     length: number;
     path: string;
     cues: { pad: number; label: string; seconds: number }[];
+    memoryCues?: MemoryCueItem[];
   }[];
   playlists: {
     id: number;
@@ -1219,9 +1431,10 @@ export function exportDexiconJson(
   tracks: TrackRow[],
   playlists: PlaylistRow[]
 ): string {
+  const memMap = loadMemoryCuesMap(lib.dbPath);
   const payload: DexiconJsonSnapshot = {
     format: 'rollin-dexicon-library',
-    version: 1,
+    version: 2,
     exportedAt: new Date().toISOString(),
     tracks: tracks.map((t) => {
       const pd = lib.performanceData(t.id);
@@ -1234,6 +1447,7 @@ export function exportDexiconJson(
           seconds: c.pos >= 0 ? Math.round((c.pos / sr) * 1000) / 1000 : -1,
         }))
         .filter((c) => c.seconds >= 0);
+      const memoryCues = memMap[String(t.id)];
 
       return {
         id: t.id,
@@ -1252,6 +1466,7 @@ export function exportDexiconJson(
         length: t.length || 0,
         path: t.path || '',
         cues,
+        ...(memoryCues && memoryCues.length > 0 ? { memoryCues } : {}),
       };
     }),
     playlists: playlists.map((p) => ({
@@ -1270,6 +1485,7 @@ export function importDexiconJsonIntoLibrary(
 ): {
   updatedMetadata: number;
   updatedCues: number;
+  updatedMemoryCues: number;
   createdPlaylists: number;
   backup: string | null;
 } {
@@ -1287,6 +1503,7 @@ export function importDexiconJsonIntoLibrary(
 
   const metaUpdates = new Map<number, Partial<TrackRow>>();
   const cueUpdates = new Map<number, Uint8Array>();
+  const memoryUpdates = new Map<number, MemoryCueItem[]>();
   const oldToNewId = new Map<number, number>();
 
   for (const row of parsed.tracks) {
@@ -1334,6 +1551,9 @@ export function importDexiconJsonIntoLibrary(
         cueUpdates.set(hit.id, encodeQuickCues(slots, firstPos));
       }
     }
+    if (Array.isArray(row.memoryCues) && row.memoryCues.length > 0) {
+      memoryUpdates.set(hit.id, row.memoryCues);
+    }
   }
 
   let backup: string | null = null;
@@ -1348,6 +1568,10 @@ export function importDexiconJsonIntoLibrary(
   if (cueUpdates.size > 0) {
     if (!backup) backup = lib.backup();
     updatedCues = lib.writeQuickCues(cueUpdates);
+  }
+  let updatedMemoryCues = 0;
+  if (memoryUpdates.size > 0) {
+    updatedMemoryCues = batchUpdateMemoryCues(lib.dbPath, memoryUpdates);
   }
 
   let createdPlaylists = 0;
@@ -1372,7 +1596,7 @@ export function importDexiconJsonIntoLibrary(
     }
   }
 
-  return { updatedMetadata, updatedCues, createdPlaylists, backup };
+  return { updatedMetadata, updatedCues, updatedMemoryCues, createdPlaylists, backup };
 }
 
 export function exportM3u8(playlistName: string, tracks: TrackRow[]): string {
