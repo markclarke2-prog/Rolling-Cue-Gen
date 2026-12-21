@@ -1,8 +1,10 @@
 {
   "version": "3.3.10",
-  "buildTime": "2026-12-20T23:18:34.249Z",
-  "url": "Rollin Cue Generator Setup 3.3.10.exe",
-  "sha256": "482c94b0a51c230d45c5118e0f5da2a72d5ba3e019c05e142ec6038b80a491eb",
-  "size": 1006214,
-  "notes": "Rollin Cue Generator v3.3.10 — High-accuracy Beatgrid & BPM analyzer upgrade (20–1500Hz drum-body crossover, kick-recall sub-harmonic guard, sub-millisecond phase locking & energetic-core tracking across 35 verified test cases), Web Original BPM Search integrated directly into Check BPM (with DJ BPM/Camelot filename parsing & native Windows Desktop IPC support), and mouse drag Bulk Select."
+  "buildTime": "12/21/2026 07:55:11",
+  "url": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/download/v3.3.10/Rollin.Cue.Generator.Setup.3.3.10.exe",
+  "sha256": "6f07d68a9bafea01dcd415a83a34d661aa8bfc8168a71c9d72f264b2e1c34b00",
+  "size": 88823135,
+  "releasePage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v3.3.10",
+  "notes": "Rollin Cue Generator v3.3.10 — Full Memory Cues workflow (Hot Cues, Memory Cues, or Both in Cue Generator, Memory Cues workspace with direct Engine DJ m.db sync, Main Load Cue, Live CDJ Bar Countdown, Rekordbox XML Memory Cue round-trip & Cue Normalizer), PerformanceData upsert & CueCanvas stability fixes, streamlined logical workspace flow with global Save m.db access, and fixed update manifest/version syncing."
 }
+
