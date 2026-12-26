@@ -177,7 +177,7 @@ export default defineConfig(() => {
             // Only update update.json to point at the .zip if a Windows .exe installer isn't already present here
             const hasExe = fs.existsSync(path.join(targetDir, exeName));
             const manifestPath = path.join(targetDir, 'update.json');
-            const defaultNotes = `Rollin Cue Generator v${appVersion} — Full Memory Cues workflow (Hot Cues, Memory Cues, or Both in Cue Generator, Memory Cues workspace with direct Engine DJ m.db sync, Engine DJ Main Load Cue, Live CDJ Bar Countdown, Rekordbox XML Memory Cue round-trip & Cue Normalizer), PerformanceData upsert & CueCanvas stability fixes, streamlined logical workspace layout with global Save m.db access, and automatic manifest/version syncing.`;
+            const defaultNotes = `Rollin Cue Generator v${appVersion} — Engine DJ m.db reliability overhaul (fixed PerformanceData.loops little-endian binary format, WAL/SHM lock-safe atomic fsync saving with active m.db-wal warnings, two-phase UNIQUE-safe playlist relinking, NULL performance blob normalization, and built-in Check & Repair Database tool) plus full Memory Cues workflow (Hot Cues, Memory Cues, or Both in Cue Generator, Memory Cues workspace with direct Engine DJ m.db sync, Live CDJ Bar Countdown, and Rekordbox XML round-trip).`;
             let resolvedNotes = defaultNotes;
             for (const candidatePath of [
               path.resolve(__dirname, 'updates/update.json'),

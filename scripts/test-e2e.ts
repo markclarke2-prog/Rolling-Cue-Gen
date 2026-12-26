@@ -121,6 +121,7 @@ import {
   decodeQuickCues,
   encodeLoops,
   encodeQuickCues,
+  isLegacyBigEndianLoopsBlob,
 } from '../src/core/engineLib';
 import {
   MAX_MEMORY_CUES,
@@ -560,6 +561,226 @@ async function main() {
       loops1.some((l) => l.isStartSet && /mix-in/i.test(l.label)),
       'Mix-In intro loop must be written to Engine DJ m.db'
     );
+  });
+
+  test('9. encodeLoops writes true Engine DJ little-endian layout & detects legacy big-endian blobs', () => {
+    const sr = 44100;
+    const { blob, activeOnLoadMask } = encodeLoops([
+      {
+        label: 'Mix',
+        startPos: 10 * sr,
+        endPos: 20 * sr,
+        isStartSet: true,
+        isEndSet: true,
+        isActiveOnLoad: true,
+        colour: new Uint8Array([0xff, 0x10, 0x20, 0x30]),
+      },
+    ]);
+    assert.equal(activeOnLoadMask, 1);
+    const dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+    // 8-byte uint64 LE count = 8 -> [08 00 00 00 00 00 00 00]
+    assert.equal(dv.getUint32(0, true), 8, 'Loop count low uint32 LE must be 8');
+    assert.equal(dv.getUint32(4, true), 0, 'Loop count high uint32 LE must be 0');
+    assert.equal(isLegacyBigEndianLoopsBlob(blob), false, 'New LE blob must not be flagged as legacy BE');
+    // Slot 0: [1B len=3]['Mix'][f64 LE start][f64 LE end][1B startSet=1][1B endSet=1][4B ARGB]
+    assert.equal(blob[8], 3);
+    assert.equal(dv.getFloat64(12, true), 10 * sr);
+    assert.equal(dv.getFloat64(20, true), 20 * sr);
+    assert.equal(blob[28], 1);
+    assert.equal(blob[29], 1);
+    assert.deepEqual(Array.from(blob.slice(30, 34)), [0xff, 0x10, 0x20, 0x30]);
+
+    // Build a legacy big-endian flag-first blob (the pre-fix bug) and verify detection + decode
+    const legacy = new Uint8Array(8 + 8 * 23);
+    const ldv = new DataView(legacy.buffer);
+    ldv.setUint32(0, 0, false);
+    ldv.setUint32(4, 8, false); // big-endian 8!
+    let p = 8;
+    // Slot 0: len=0, startSet=1, endSet=1, startPos BE, endPos BE, ARGB
+    legacy[p++] = 0;
+    legacy[p++] = 1;
+    legacy[p++] = 1;
+    ldv.setFloat64(p, 5 * sr, false);
+    p += 8;
+    ldv.setFloat64(p, 15 * sr, false);
+    p += 8;
+    legacy.set([0xff, 0xaa, 0xbb, 0xcc], p);
+    p += 4;
+    for (let i = 1; i < 8; i++) {
+      legacy[p++] = 0;
+      legacy[p++] = 0;
+      legacy[p++] = 0;
+      ldv.setFloat64(p, -1, false);
+      p += 8;
+      ldv.setFloat64(p, -1, false);
+      p += 8;
+      legacy.set([0xff, 0, 0, 0], p);
+      p += 4;
+    }
+    assert.equal(isLegacyBigEndianLoopsBlob(legacy), true, 'Legacy BE blob must be detected');
+    const decLegacy = decodeLoops(legacy, 0);
+    assert.equal(decLegacy[0].isStartSet, true);
+    assert.equal(Math.round(decLegacy[0].startPos), 5 * sr);
+    assert.equal(Math.round(decLegacy[0].endPos), 15 * sr);
+  });
+
+  // Strict Engine DJ schema with real UNIQUE constraints & triggers
+  const SQL = await initSqlJs({
+    locateFile: (file) => path.resolve('node_modules/sql.js/dist', file),
+  });
+
+  test('10. Two-phase relinking survives Engine DJ UNIQUE(listId, nextEntityId) & triggers', () => {
+    const sdb = new SQL.Database();
+    sdb.run(`
+      CREATE TABLE Information (id INTEGER PRIMARY KEY, uuid TEXT, schemaVersionMajor INTEGER, schemaVersionMinor INTEGER, schemaVersionPatch INTEGER);
+      INSERT INTO Information VALUES (1, 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', 2, 20, 3);
+      CREATE TABLE Track (id INTEGER PRIMARY KEY AUTOINCREMENT, length INTEGER, bpm INTEGER, path TEXT, filename TEXT, title TEXT, artist TEXT, lastEditTime INTEGER);
+      CREATE TABLE PerformanceData (trackId INTEGER PRIMARY KEY, trackData BLOB, beatData BLOB, quickCues BLOB, overviewWaveFormData BLOB, loops BLOB, activeOnLoadLoops INTEGER);
+      CREATE TABLE Playlist (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT,
+        parentListId INTEGER,
+        isPersisted INTEGER,
+        nextListId INTEGER,
+        lastEditTime DATETIME,
+        isExplicitlyExported INTEGER,
+        UNIQUE(parentListId, nextListId)
+      );
+      CREATE TABLE PlaylistEntity (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        listId INTEGER,
+        trackId INTEGER,
+        databaseUuid TEXT,
+        nextEntityId INTEGER,
+        membershipReference INTEGER,
+        UNIQUE(listId, nextEntityId)
+      );
+      CREATE TRIGGER trigger_after_delete_PlaylistEntity AFTER DELETE ON PlaylistEntity
+      BEGIN
+        UPDATE PlaylistEntity SET nextEntityId = OLD.nextEntityId WHERE listId = OLD.listId AND nextEntityId = OLD.id;
+      END;
+      INSERT INTO Track (id, length, bpm, path, filename, title, artist) VALUES
+        (1, 200, 128, 'a.mp3', 'a.mp3', 'A', 'Art'),
+        (2, 200, 128, 'b.mp3', 'b.mp3', 'B', 'Art'),
+        (3, 200, 128, 'c.mp3', 'c.mp3', 'C', 'Art'),
+        (4, 200, 128, 'd.mp3', 'd.mp3', 'D', 'Art');
+      INSERT INTO Playlist (id, title, parentListId, isPersisted, nextListId, isExplicitlyExported) VALUES
+        (1, 'Set 1', 0, 1, 2, 1),
+        (2, 'Set 2', 0, 1, 3, 1),
+        (3, 'Folder', 0, 1, 0, 1);
+      INSERT INTO PlaylistEntity (id, listId, trackId, databaseUuid, nextEntityId, membershipReference) VALUES
+        (10, 1, 1, 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', 11, 0),
+        (11, 1, 2, 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', 12, 0),
+        (12, 1, 3, 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', 13, 0),
+        (13, 1, 4, 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', 0, 0);
+    `);
+
+    const slib = new EngineLibrary(sdb, '/strict/m.db');
+    assert.deepEqual(slib.playlistTracks(1), [1, 2, 3, 4]);
+
+    // Reorder [1,2,3,4] -> [4,2,1,3] under UNIQUE(listId, nextEntityId)
+    slib.reorderPlaylistTracks(1, [4, 2, 1, 3]);
+    assert.deepEqual(slib.playlistTracks(1), [4, 2, 1, 3]);
+    assert.equal(slib.diagnoseDatabase().ok, true, 'Reorder must leave valid linked list');
+
+    // Remove track 2 from playlist under UNIQUE + AFTER DELETE trigger
+    slib.removeTracksFromPlaylist(1, [2]);
+    assert.deepEqual(slib.playlistTracks(1), [4, 1, 3]);
+    assert.equal(slib.diagnoseDatabase().ok, true, 'removeTracksFromPlaylist must leave valid linked list');
+
+    // Delete track 1 from library completely under UNIQUE + trigger
+    slib.deleteTracks([1]);
+    assert.deepEqual(slib.playlistTracks(1), [4, 3]);
+    assert.equal(slib.diagnoseDatabase().ok, true, 'deleteTracks must leave valid linked list');
+
+    // Move playlist 2 into folder 3, then delete playlist 1 under UNIQUE(parentListId, nextListId)
+    slib.movePlaylist(2, 3);
+    assert.equal(slib.diagnoseDatabase().ok, true, 'movePlaylist must leave valid folder chains');
+    slib.deletePlaylists([1]);
+    assert.equal(slib.diagnoseDatabase().ok, true, 'deletePlaylists must leave valid folder chains');
+    assert.equal(slib.validateBeforeExport().ok, true);
+  });
+
+  test('11. diagnoseDatabase & repairDatabase heal broken chains, orphans, 0-byte blobs, and legacy BE loops', () => {
+    const bdb = new SQL.Database();
+    bdb.run(`
+      CREATE TABLE Information (id INTEGER PRIMARY KEY, uuid TEXT, schemaVersionMajor INTEGER, schemaVersionMinor INTEGER, schemaVersionPatch INTEGER);
+      INSERT INTO Information VALUES (1, '11111111-2222-3333-4444-555555555555', 2, 20, 3);
+      CREATE TABLE Track (id INTEGER PRIMARY KEY AUTOINCREMENT, length INTEGER, bpm INTEGER, path TEXT, filename TEXT, title TEXT, artist TEXT, lastEditTime INTEGER);
+      CREATE TABLE PerformanceData (trackId INTEGER PRIMARY KEY, trackData BLOB, beatData BLOB, quickCues BLOB, overviewWaveFormData BLOB, loops BLOB, activeOnLoadLoops INTEGER);
+      CREATE TABLE Playlist (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, parentListId INTEGER, isPersisted INTEGER, nextListId INTEGER, lastEditTime DATETIME, isExplicitlyExported INTEGER);
+      CREATE TABLE PlaylistEntity (id INTEGER PRIMARY KEY AUTOINCREMENT, listId INTEGER, trackId INTEGER, databaseUuid TEXT, nextEntityId INTEGER, membershipReference INTEGER);
+      INSERT INTO Track (id, length, bpm, path, filename, title, artist) VALUES (1, 180, 126, 't1.mp3', 't1.mp3', 'T1', 'A1');
+      INSERT INTO Playlist (id, title, parentListId, isPersisted, nextListId, isExplicitlyExported) VALUES
+        (1, 'Broken Pl', 0, 1, 999, 1);
+      INSERT INTO PlaylistEntity (id, listId, trackId, databaseUuid, nextEntityId, membershipReference) VALUES
+        (1, 1, 1, '11111111-2222-3333-4444-555555555555', 777, 0),
+        (2, 1, 999, '11111111-2222-3333-4444-555555555555', 0, 0);
+    `);
+
+    // Legacy big-endian loops blob + 0-byte beatData on track 1 + orphan PerformanceData for track 999
+    const legacy = new Uint8Array(8 + 8 * 23);
+    const ldv = new DataView(legacy.buffer);
+    ldv.setUint32(4, 8, false);
+    let p = 8;
+    legacy[p++] = 0;
+    legacy[p++] = 1;
+    legacy[p++] = 1;
+    ldv.setFloat64(p, 44100 * 12, false);
+    p += 8;
+    ldv.setFloat64(p, 44100 * 24, false);
+    p += 8;
+    legacy.set([0xff, 0x11, 0x22, 0x33], p);
+    p += 4;
+    for (let i = 1; i < 8; i++) {
+      legacy[p++] = 0;
+      legacy[p++] = 0;
+      legacy[p++] = 0;
+      ldv.setFloat64(p, -1, false);
+      p += 8;
+      ldv.setFloat64(p, -1, false);
+      p += 8;
+      legacy.set([0xff, 0, 0, 0], p);
+      p += 4;
+    }
+
+    bdb.run(
+      `INSERT INTO PerformanceData (trackId, trackData, beatData, quickCues, loops, activeOnLoadLoops) VALUES (1, ?, ?, ?, ?, 1)`,
+      [buildTrackData(44100, 180 * 44100), new Uint8Array(0), encodeQuickCues([], -1, 0), legacy]
+    );
+    bdb.run(
+      `INSERT INTO PerformanceData (trackId, trackData, beatData, quickCues, loops, activeOnLoadLoops) VALUES (999, ?, NULL, NULL, NULL, 0)`,
+      [buildTrackData(44100, 180 * 44100)]
+    );
+
+    const blib = new EngineLibrary(bdb, '/broken/m.db');
+    const before = blib.diagnoseDatabase();
+    assert.equal(before.ok, false, 'Broken DB must fail health check');
+    assert.equal(before.orphanedEntities, 1);
+    assert.equal(before.orphanedPerformanceRows, 1);
+    assert.equal(before.brokenEntityChains, 1);
+    assert.equal(before.brokenPlaylistChains, 1);
+    assert.equal(before.zeroByteBlobs, 1);
+    assert.equal(before.legacyBigEndianLoops, 1);
+
+    const rep = blib.repairDatabase();
+    assert.equal(rep.repaired, true, 'repairDatabase should report repaired=true');
+    assert.ok(rep.summary.length >= 4, `Expected >=4 repair actions, got: ${rep.summary.join('; ')}`);
+    assert.equal(rep.after.ok, true, `Repaired DB must pass health check: ${rep.after.issues.join('; ')}`);
+
+    // Verify repaired track 1 loop is now true LE and preserved start/end positions!
+    const pd1 = blib.performanceData(1)!;
+    assert.equal(pd1.beatData, null, '0-byte beatData should be normalized to NULL');
+    assert.equal(isLegacyBigEndianLoopsBlob(pd1.loops), false, 'Loops blob should now be true LE');
+    const dec = decodeLoops(pd1.loops, pd1.activeOnLoadLoops);
+    assert.equal(Math.round(dec[0].startPos), 44100 * 12);
+    assert.equal(Math.round(dec[0].endPos), 44100 * 24);
+    assert.equal(dec[0].isActiveOnLoad, true);
+
+    // Verify exportBytes passes SQLite header + quick_check validation
+    const outBytes = blib.exportBytes();
+    assert.ok(outBytes.length >= 4096);
+    assert.equal(new TextDecoder().decode(outBytes.slice(0, 15)), 'SQLite format 3');
   });
 
   console.log(`\nE2E Summary: ${passed} passed, ${failed} failed.\n`);

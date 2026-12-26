@@ -1,10 +1,9 @@
 {
   "version": "3.3.10",
-  "buildTime": "12/21/2026 07:55:11",
-  "url": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/download/v3.3.10/Rollin.Cue.Generator.Setup.3.3.10.exe",
-  "sha256": "6f07d68a9bafea01dcd415a83a34d661aa8bfc8168a71c9d72f264b2e1c34b00",
-  "size": 88823135,
+  "buildTime": "2026-12-25T07:57:40.776Z",
+  "url": "Rollin-Cue-Generator-3.3.10.zip",
+  "sha256": "685768ae7d42bee0eeeed2e542a98472a1895a8f3ead2187143864acf652133e",
+  "size": 1012327,
   "releasePage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v3.3.10",
   "notes": "Rollin Cue Generator v3.3.10 — Full Memory Cues workflow (Hot Cues, Memory Cues, or Both in Cue Generator, Memory Cues workspace with direct Engine DJ m.db sync, Main Load Cue, Live CDJ Bar Countdown, Rekordbox XML Memory Cue round-trip & Cue Normalizer), PerformanceData upsert & CueCanvas stability fixes, streamlined logical workspace flow with global Save m.db access, and fixed update manifest/version syncing."
 }
-

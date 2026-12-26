@@ -311,7 +311,7 @@ export async function addFilesToLibrary(
           overviewWaveFormData: null,
           beatData: buildBeatData(sampleRate, lengthSamples, bpm, info.originSamples || 0),
           quickCues: encodeQuickCues(emptyCues(), -1.0, 0),
-          loops: new Uint8Array(0),
+          loops: null,
           thirdPartySourceId: null,
           activeOnLoadLoops: 0,
         };

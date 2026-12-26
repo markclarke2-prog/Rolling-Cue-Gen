@@ -330,21 +330,47 @@ export function emptyLoops(): LoopSlot[] {
   }));
 }
 
+/**
+ * Returns true if a PerformanceData.loops blob was written in our pre-v3.3.11
+ * big-endian format (header 00 00 00 00 00 00 00 08 instead of Engine DJ's
+ * little-endian 08 00 00 00 00 00 00 00). Used to auto-heal existing tracks.
+ */
+export function isLegacyBigEndianLoopsBlob(blob: Uint8Array | null | undefined): boolean {
+  if (!blob || blob.length < 8) return false;
+  const d = qUncompress(blob);
+  const raw = d && d.length >= 8 ? d : blob;
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const countLe = Number(dv.getBigUint64(0, true));
+  const countBe = Number(dv.getBigUint64(0, false));
+  return !(countLe >= 1 && countLe <= 64) && countBe >= 1 && countBe <= 64;
+}
+
 export function decodeLoops(
   blob: Uint8Array | null | undefined,
   activeOnLoadMask = 0
 ): LoopSlot[] {
   if (!blob || blob.length < 8) return emptyLoops();
-  // Engine DJ stores loops uncompressed in newer builds and qCompressed in some schemas
+  // Engine DJ v2/v3/v4 stores loops uncompressed with a uint64 LE count header,
+  // and per-slot layout: [1B labelLen][label][8B float64 LE startPos][8B float64 LE endPos][1B isStartSet][1B isEndSet][4B ARGB colour].
+  // Older or legacy blobs may be qCompressed or big-endian flag-first; detect and decode both cleanly.
   let d = qUncompress(blob);
   if (!d || d.length < 8) {
     d = blob;
   }
   const dv = new DataView(d.buffer, d.byteOffset, d.byteLength);
   const decoder = new TextDecoder('utf-8');
-  let o = 8; // uint64 BE loop count
+  const countLe = Number(dv.getBigUint64(0, true));
+  const countBe = Number(dv.getBigUint64(0, false));
+  const isEngineLittleEndian = countLe >= 1 && countLe <= 64;
+  const isLegacyBigEndian = !isEngineLittleEndian && countBe >= 1 && countBe <= 64;
+  if (!isEngineLittleEndian && !isLegacyBigEndian) {
+    return emptyLoops();
+  }
+  const slotCount = Math.min(LOOP_COUNT, isEngineLittleEndian ? countLe : countBe);
+
+  let o = 8;
   const loops: LoopSlot[] = [];
-  for (let i = 0; i < LOOP_COUNT; i++) {
+  for (let i = 0; i < slotCount; i++) {
     if (o >= d.length) {
       loops.push({
         label: '',
@@ -373,20 +399,38 @@ export function decodeLoops(
     }
     const label = decoder.decode(d.subarray(o, o + len));
     o += len;
-    const isStartSet = d[o] !== 0;
-    const isEndSet = d[o + 1] !== 0;
-    o += 2;
-    const startPos = dv.getFloat64(o, false);
-    const endPos = dv.getFloat64(o + 8, false);
-    o += 16;
+
+    let startPos = -1.0;
+    let endPos = -1.0;
+    let isStartSet = false;
+    let isEndSet = false;
+
+    if (isEngineLittleEndian) {
+      // True Engine DJ (libdjinterop v2/v3/v4) layout: startPos(LE), endPos(LE), isStartSet, isEndSet, colour(ARGB)
+      startPos = dv.getFloat64(o, true);
+      endPos = dv.getFloat64(o + 8, true);
+      o += 16;
+      isStartSet = d[o] !== 0;
+      isEndSet = d[o + 1] !== 0;
+      o += 2;
+    } else {
+      // Legacy big-endian flag-first layout (for seamless migration / auto-repair)
+      isStartSet = d[o] !== 0;
+      isEndSet = d[o + 1] !== 0;
+      o += 2;
+      startPos = dv.getFloat64(o, false);
+      endPos = dv.getFloat64(o + 8, false);
+      o += 16;
+    }
+
     const colour = new Uint8Array(d.subarray(o, o + 4));
     o += 4;
     loops.push({
       label,
       startPos: Number.isFinite(startPos) ? startPos : -1.0,
       endPos: Number.isFinite(endPos) ? endPos : -1.0,
-      isStartSet: isStartSet && startPos >= 0,
-      isEndSet: isEndSet && endPos >= 0,
+      isStartSet: isStartSet && Number.isFinite(startPos) && startPos >= 0,
+      isEndSet: isEndSet && Number.isFinite(endPos) && endPos >= 0,
       isActiveOnLoad: Boolean((activeOnLoadMask >> i) & 1),
       colour,
     });
@@ -413,8 +457,9 @@ export function encodeLoops(loops: LoopSlot[]): {
   const encoder = new TextEncoder();
   const chunks: Uint8Array[] = [];
 
+  // Engine DJ (libdjinterop v2/v3/v4) stores loop count as uint64 LITTLE-ENDIAN (8 slots)
   const header = new Uint8Array(8);
-  new DataView(header.buffer).setBigUint64(0, BigInt(LOOP_COUNT), false);
+  new DataView(header.buffer).setBigUint64(0, BigInt(LOOP_COUNT), true);
   chunks.push(header);
 
   let activeOnLoadMask = 0;
@@ -430,13 +475,14 @@ export function encodeLoops(loops: LoopSlot[]): {
       l.endPos > l.startPos;
 
     if (!valid) {
+      // Unset slot: [1B labelLen=0][8B LE -1.0][8B LE -1.0][1B isStartSet=0][1B isEndSet=0][4B ARGB 0,0,0,0]
       const empty = new Uint8Array(23);
       empty[0] = 0;
-      empty[1] = 0;
-      empty[2] = 0;
       const dv = new DataView(empty.buffer);
-      dv.setFloat64(3, -1.0, false);
-      dv.setFloat64(11, -1.0, false);
+      dv.setFloat64(1, -1.0, true);
+      dv.setFloat64(9, -1.0, true);
+      empty[17] = 0;
+      empty[18] = 0;
       chunks.push(empty);
       continue;
     }
@@ -449,16 +495,16 @@ export function encodeLoops(loops: LoopSlot[]): {
       l.colour && l.colour.length === 4
         ? l.colour
         : new Uint8Array(DEFAULT_COLOURS[i % DEFAULT_COLOURS.length]);
-    const slot = new Uint8Array(1 + labelBytes.length + 2 + 16 + 4);
+    const slot = new Uint8Array(1 + labelBytes.length + 16 + 2 + 4);
     slot[0] = labelBytes.length;
     slot.set(labelBytes, 1);
-    const flagOff = 1 + labelBytes.length;
-    slot[flagOff] = 1;
-    slot[flagOff + 1] = 1;
+    const numOff = 1 + labelBytes.length;
     const dv = new DataView(slot.buffer);
-    dv.setFloat64(flagOff + 2, Number(l.startPos), false);
-    dv.setFloat64(flagOff + 10, Number(l.endPos), false);
-    slot.set(colour, flagOff + 18);
+    dv.setFloat64(numOff, Number(l.startPos), true);
+    dv.setFloat64(numOff + 8, Number(l.endPos), true);
+    slot[numOff + 16] = 1; // isStartSet
+    slot[numOff + 17] = 1; // isEndSet
+    slot.set(colour, numOff + 18);
     chunks.push(slot);
   }
 
@@ -1478,17 +1524,615 @@ export class EngineLibrary {
     this.dirty = true;
   }
 
+  /**
+   * Two-phase relinking of PlaylistEntity.nextEntityId inside an active transaction.
+   * Prevents SQLite UNIQUE(listId, nextEntityId) constraint failures and broken chains.
+   */
+  private relinkPlaylistEntitiesInTx(listId: number, orderedEntityIds: number[]): void {
+    if (!orderedEntityIds.length) return;
+    const existing = this.queryAll(
+      `SELECT id, nextEntityId FROM PlaylistEntity WHERE listId=?`,
+      [listId]
+    );
+    const hasZeroTail = existing.some((r) => Number(r.nextEntityId ?? 0) === 0);
+    const hasNegOneTail = existing.some((r) => Number(r.nextEntityId ?? 0) === -1);
+    const tailSentinel = !hasZeroTail && hasNegOneTail ? -1 : 0;
+
+    const maxIdRow = this.queryOne(`SELECT COALESCE(MAX(id), 0) AS mx FROM PlaylistEntity`);
+    const maxNextRow = this.queryOne(
+      `SELECT COALESCE(MAX(nextEntityId), 0) AS mx FROM PlaylistEntity`
+    );
+    let tempBase =
+      Math.max(1000000, Number(maxIdRow?.mx ?? 0), Number(maxNextRow?.mx ?? 0)) + 2000;
+
+    // Phase 1: park every entity in this playlist on a unique temporary nextEntityId
+    for (let i = 0; i < orderedEntityIds.length; i++) {
+      tempBase += 1;
+      this.db.run(`UPDATE PlaylistEntity SET nextEntityId=? WHERE id=?`, [
+        tempBase,
+        orderedEntityIds[i],
+      ]);
+    }
+    // Phase 2: link exact final chain ending with tailSentinel
+    for (let i = 0; i < orderedEntityIds.length; i++) {
+      const nxt = i + 1 < orderedEntityIds.length ? orderedEntityIds[i + 1] : tailSentinel;
+      this.db.run(`UPDATE PlaylistEntity SET nextEntityId=? WHERE id=?`, [
+        nxt,
+        orderedEntityIds[i],
+      ]);
+    }
+  }
+
+  /**
+   * Two-phase relinking of Playlist.nextListId for all siblings under a parentListId.
+   * Prevents SQLite UNIQUE(parentListId, nextListId) constraint failures and broken chains.
+   */
+  private relinkPlaylistSiblingsInTx(
+    parentListId: number | null,
+    orderedListIds: number[]
+  ): void {
+    if (!orderedListIds.length) return;
+    const siblings = this.queryAll(
+      parentListId === null
+        ? `SELECT id, nextListId FROM Playlist WHERE parentListId IS NULL`
+        : `SELECT id, nextListId FROM Playlist WHERE parentListId=?`,
+      parentListId === null ? [] : [parentListId]
+    );
+    const hasZeroTail = siblings.some((r) => Number(r.nextListId ?? 0) === 0);
+    const hasNegOneTail = siblings.some((r) => Number(r.nextListId ?? 0) === -1);
+    const tailSentinel = !hasZeroTail && hasNegOneTail ? -1 : 0;
+
+    const maxIdRow = this.queryOne(`SELECT COALESCE(MAX(id), 0) AS mx FROM Playlist`);
+    const maxNextRow = this.queryOne(`SELECT COALESCE(MAX(nextListId), 0) AS mx FROM Playlist`);
+    let tempBase =
+      Math.max(1000000, Number(maxIdRow?.mx ?? 0), Number(maxNextRow?.mx ?? 0)) + 2000;
+
+    for (let i = 0; i < orderedListIds.length; i++) {
+      tempBase += 1;
+      this.db.run(`UPDATE Playlist SET nextListId=? WHERE id=?`, [
+        tempBase,
+        orderedListIds[i],
+      ]);
+    }
+    for (let i = 0; i < orderedListIds.length; i++) {
+      const nxt = i + 1 < orderedListIds.length ? orderedListIds[i + 1] : tailSentinel;
+      this.db.run(`UPDATE Playlist SET nextListId=? WHERE id=?`, [nxt, orderedListIds[i]]);
+    }
+  }
+
+  private estimateTrackSamples(trackId: number): number {
+    try {
+      const row = this.queryOne(`SELECT length FROM Track WHERE id=?`, [trackId]);
+      const sec = Number(row?.length ?? 0);
+      if (Number.isFinite(sec) && sec > 0) return Math.round(sec * 44100);
+    } catch {
+      // ignore
+    }
+    return 0;
+  }
+
+  private markTrackPerformanceChanged(trackId: number, nowSec: number): void {
+    try {
+      const tCols = this.tableColumns('Track');
+      const sets: string[] = [];
+      const params: (number | null)[] = [];
+      const editCol = tCols.get('lastedittime');
+      if (editCol) {
+        sets.push(`${editCol}=?`);
+        params.push(nowSec);
+      }
+      const perfCol = tCols.get('isperfomancedataofpackedtrackchanged');
+      if (perfCol) {
+        sets.push(`${perfCol}=1`);
+      }
+      if (sets.length > 0) {
+        params.push(trackId);
+        this.db.run(`UPDATE Track SET ${sets.join(', ')} WHERE id=?`, params);
+      }
+    } catch {
+      // ignore optional columns
+    }
+  }
+
+  /**
+   * Run comprehensive SQLite + Engine DJ logical & binary integrity diagnostics.
+   */
+  diagnoseDatabase(): {
+    ok: boolean;
+    sqliteIntegrity: string[];
+    brokenPlaylistChains: number;
+    brokenEntityChains: number;
+    orphanedEntities: number;
+    orphanedPerformanceRows: number;
+    zeroByteBlobs: number;
+    legacyBigEndianLoops: number;
+    issues: string[];
+  } {
+    const issues: string[] = [];
+    const sqliteIntegrity: string[] = [];
+    try {
+      const rows = this.queryAll(`PRAGMA integrity_check`);
+      for (const r of rows) {
+        const msg = String(Object.values(r)[0] ?? '');
+        if (msg) sqliteIntegrity.push(msg);
+      }
+      if (!(sqliteIntegrity.length === 1 && sqliteIntegrity[0].toLowerCase() === 'ok')) {
+        issues.push(`SQLite integrity_check reported: ${sqliteIntegrity.slice(0, 5).join('; ')}`);
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      sqliteIntegrity.push(msg);
+      issues.push(`SQLite integrity_check failed: ${msg}`);
+    }
+
+    // Check orphaned PlaylistEntity rows (missing Track or missing Playlist)
+    let orphanedEntities = 0;
+    try {
+      const r = this.queryOne(`
+        SELECT COUNT(*) AS c FROM PlaylistEntity pe
+        WHERE pe.trackId NOT IN (SELECT id FROM Track)
+           OR pe.listId NOT IN (SELECT id FROM Playlist)
+      `);
+      orphanedEntities = Number(r?.c ?? 0);
+      if (orphanedEntities > 0) {
+        issues.push(`${orphanedEntities} orphaned PlaylistEntity row(s) referencing missing tracks or playlists.`);
+      }
+    } catch {
+      // minimal schema
+    }
+
+    // Check orphaned PerformanceData rows
+    let orphanedPerformanceRows = 0;
+    try {
+      const r = this.queryOne(`
+        SELECT COUNT(*) AS c FROM PerformanceData pd
+        WHERE pd.trackId NOT IN (SELECT id FROM Track)
+      `);
+      orphanedPerformanceRows = Number(r?.c ?? 0);
+      if (orphanedPerformanceRows > 0) {
+        issues.push(`${orphanedPerformanceRows} orphaned PerformanceData row(s) referencing deleted tracks.`);
+      }
+    } catch {
+      // minimal schema
+    }
+
+    // Check Playlist sibling linked lists for broken/dangling/duplicate nextListId pointers
+    let brokenPlaylistChains = 0;
+    try {
+      const allPl = this.queryAll(`SELECT id, parentListId, nextListId FROM Playlist`).map((r) => ({
+        id: Number(r.id),
+        parentListId: r.parentListId === null || r.parentListId === undefined ? null : Number(r.parentListId),
+        nextListId: r.nextListId === null || r.nextListId === undefined ? 0 : Number(r.nextListId),
+      }));
+      const byParent = new Map<string, typeof allPl>();
+      for (const p of allPl) {
+        const key = p.parentListId === null ? 'null' : String(p.parentListId);
+        const list = byParent.get(key) || [];
+        list.push(p);
+        byParent.set(key, list);
+      }
+      for (const group of byParent.values()) {
+        const idSet = new Set(group.map((g) => g.id));
+        const nextCounts = new Map<number, number>();
+        let tails = 0;
+        let broken = false;
+        for (const g of group) {
+          nextCounts.set(g.nextListId, (nextCounts.get(g.nextListId) || 0) + 1);
+          if (g.nextListId === 0 || g.nextListId === -1) {
+            tails += 1;
+          } else if (!idSet.has(g.nextListId)) {
+            broken = true;
+          }
+        }
+        if (tails !== 1) broken = true;
+        for (const cnt of nextCounts.values()) {
+          if (cnt > 1) broken = true;
+        }
+        if (!broken && group.length > 1) {
+          const targets = new Set(group.map((g) => g.nextListId));
+          const heads = group.filter((g) => !targets.has(g.id));
+          if (heads.length !== 1) broken = true;
+        }
+        if (broken) brokenPlaylistChains += 1;
+      }
+      if (brokenPlaylistChains > 0) {
+        issues.push(`${brokenPlaylistChains} Playlist folder group(s) have broken nextListId links.`);
+      }
+    } catch {
+      // ignore
+    }
+
+    // Check PlaylistEntity linked lists per playlist
+    let brokenEntityChains = 0;
+    try {
+      const allPe = this.queryAll(`SELECT id, listId, nextEntityId FROM PlaylistEntity`).map((r) => ({
+        id: Number(r.id),
+        listId: Number(r.listId),
+        nextEntityId: r.nextEntityId === null || r.nextEntityId === undefined ? 0 : Number(r.nextEntityId),
+      }));
+      const byList = new Map<number, typeof allPe>();
+      for (const pe of allPe) {
+        const list = byList.get(pe.listId) || [];
+        list.push(pe);
+        byList.set(pe.listId, list);
+      }
+      for (const group of byList.values()) {
+        const idSet = new Set(group.map((g) => g.id));
+        const nextCounts = new Map<number, number>();
+        let tails = 0;
+        let broken = false;
+        for (const g of group) {
+          nextCounts.set(g.nextEntityId, (nextCounts.get(g.nextEntityId) || 0) + 1);
+          if (g.nextEntityId === 0 || g.nextEntityId === -1) {
+            tails += 1;
+          } else if (!idSet.has(g.nextEntityId)) {
+            broken = true;
+          }
+        }
+        if (tails !== 1) broken = true;
+        for (const cnt of nextCounts.values()) {
+          if (cnt > 1) broken = true;
+        }
+        if (!broken && group.length > 1) {
+          const targets = new Set(group.map((g) => g.nextEntityId));
+          const heads = group.filter((g) => !targets.has(g.id));
+          if (heads.length !== 1) broken = true;
+        }
+        if (broken) brokenEntityChains += 1;
+      }
+      if (brokenEntityChains > 0) {
+        issues.push(`${brokenEntityChains} playlist(s) have broken track order links (PlaylistEntity.nextEntityId).`);
+      }
+    } catch {
+      // ignore
+    }
+
+    // Check PerformanceData blobs (0-byte blobs and legacy big-endian loops blobs)
+    let zeroByteBlobs = 0;
+    let legacyBigEndianLoops = 0;
+    try {
+      const pdCols = this.tableColumns('PerformanceData');
+      const cols = ['trackId'];
+      if (pdCols.has('beatdata')) cols.push('beatData');
+      if (pdCols.has('loops')) cols.push('loops');
+      if (pdCols.has('quickcues')) cols.push('quickCues');
+      if (pdCols.has('overviewwaveformdata')) cols.push('overviewWaveFormData');
+      const rows = this.queryAll(`SELECT ${cols.join(', ')} FROM PerformanceData`);
+      for (const r of rows) {
+        for (const k of ['beatData', 'loops', 'quickCues', 'overviewWaveFormData']) {
+          const v = r[k];
+          if (v instanceof Uint8Array && v.length === 0) {
+            zeroByteBlobs += 1;
+          }
+        }
+        if (r.loops instanceof Uint8Array && r.loops.length >= 8 && isLegacyBigEndianLoopsBlob(r.loops)) {
+          legacyBigEndianLoops += 1;
+        }
+      }
+      if (zeroByteBlobs > 0) {
+        issues.push(`${zeroByteBlobs} empty 0-byte PerformanceData blob(s) (should be NULL for Engine DJ).`);
+      }
+      if (legacyBigEndianLoops > 0) {
+        issues.push(`${legacyBigEndianLoops} track(s) have legacy big-endian loops blobs incompatible with Engine DJ's little-endian loop reader.`);
+      }
+    } catch {
+      // ignore
+    }
+
+    return {
+      ok: issues.length === 0,
+      sqliteIntegrity,
+      brokenPlaylistChains,
+      brokenEntityChains,
+      orphanedEntities,
+      orphanedPerformanceRows,
+      zeroByteBlobs,
+      legacyBigEndianLoops,
+      issues,
+    };
+  }
+
+  /**
+   * Repairs Engine DJ logical & binary issues (broken Playlist/PlaylistEntity chains,
+   * orphaned rows, 0-byte blobs, and legacy big-endian loops blobs) in one atomic transaction.
+   */
+  repairDatabase(): {
+    repaired: boolean;
+    backup: string | null;
+    summary: string[];
+    after: ReturnType<EngineLibrary['diagnoseDatabase']>;
+  } {
+    const before = this.diagnoseDatabase();
+    const summary: string[] = [];
+    const bak = this.backup('Pre-repair snapshot');
+
+    this.db.run('BEGIN');
+    try {
+      // 1. Remove orphaned PlaylistEntity rows
+      try {
+        const r = this.queryOne(`
+          SELECT COUNT(*) AS c FROM PlaylistEntity pe
+          WHERE pe.trackId NOT IN (SELECT id FROM Track)
+             OR pe.listId NOT IN (SELECT id FROM Playlist)
+        `);
+        const cnt = Number(r?.c ?? 0);
+        if (cnt > 0) {
+          this.db.run(`
+            DELETE FROM PlaylistEntity
+            WHERE trackId NOT IN (SELECT id FROM Track)
+               OR listId NOT IN (SELECT id FROM Playlist)
+          `);
+          summary.push(`Removed ${cnt} orphaned PlaylistEntity row(s).`);
+        }
+      } catch {
+        // ignore
+      }
+
+      // 2. Remove orphaned PerformanceData rows
+      try {
+        const r = this.queryOne(`
+          SELECT COUNT(*) AS c FROM PerformanceData pd
+          WHERE pd.trackId NOT IN (SELECT id FROM Track)
+        `);
+        const cnt = Number(r?.c ?? 0);
+        if (cnt > 0) {
+          this.db.run(`DELETE FROM PerformanceData WHERE trackId NOT IN (SELECT id FROM Track)`);
+          summary.push(`Removed ${cnt} orphaned PerformanceData row(s).`);
+        }
+      } catch {
+        // ignore
+      }
+
+      // 3. Rebuild all Playlist sibling chains cleanly
+      try {
+        const allPl = this.queryAll(`SELECT id, parentListId, nextListId FROM Playlist ORDER BY id`).map((r) => ({
+          id: Number(r.id),
+          parentListId: r.parentListId === null || r.parentListId === undefined ? null : Number(r.parentListId),
+          nextListId: r.nextListId === null || r.nextListId === undefined ? 0 : Number(r.nextListId),
+        }));
+        const byParent = new Map<number | null, typeof allPl>();
+        for (const p of allPl) {
+          const list = byParent.get(p.parentListId) || [];
+          list.push(p);
+          byParent.set(p.parentListId, list);
+        }
+        let fixedGroups = 0;
+        for (const [parentVal, group] of byParent.entries()) {
+          const idSet = new Set(group.map((g) => g.id));
+          const byId = new Map(group.map((g) => [g.id, g]));
+          const targets = new Set(group.map((g) => g.nextListId).filter((n) => idSet.has(n)));
+          const heads = group.filter((g) => !targets.has(g.id));
+          const order: number[] = [];
+          const seen = new Set<number>();
+          for (const h of heads.length ? heads : [group[0]]) {
+            let cur = h.id;
+            while (byId.has(cur) && !seen.has(cur)) {
+              seen.add(cur);
+              order.push(cur);
+              cur = byId.get(cur)!.nextListId;
+            }
+          }
+          for (const g of group) {
+            if (!seen.has(g.id)) {
+              seen.add(g.id);
+              order.push(g.id);
+            }
+          }
+          let needsFix = false;
+          for (let i = 0; i < order.length; i++) {
+            const expected = i + 1 < order.length ? order[i + 1] : 0;
+            const curNext = byId.get(order[i])!.nextListId;
+            if (curNext !== expected && !(i === order.length - 1 && (curNext === 0 || curNext === -1))) {
+              needsFix = true;
+              break;
+            }
+          }
+          if (needsFix) {
+            this.relinkPlaylistSiblingsInTx(parentVal, order);
+            fixedGroups += 1;
+          }
+        }
+        if (fixedGroups > 0) {
+          summary.push(`Rebuilt nextListId links for ${fixedGroups} playlist group(s).`);
+        }
+      } catch {
+        // ignore
+      }
+
+      // 4. Rebuild all PlaylistEntity chains cleanly
+      try {
+        const listRows = this.queryAll(`SELECT DISTINCT listId FROM PlaylistEntity`);
+        let fixedLists = 0;
+        for (const lr of listRows) {
+          const lid = Number(lr.listId);
+          const rows = this.queryAll(
+            `SELECT id, nextEntityId FROM PlaylistEntity WHERE listId=? ORDER BY id`,
+            [lid]
+          ).map((r) => ({
+            id: Number(r.id),
+            nextEntityId: r.nextEntityId === null || r.nextEntityId === undefined ? 0 : Number(r.nextEntityId),
+          }));
+          if (!rows.length) continue;
+          const idSet = new Set(rows.map((r) => r.id));
+          const byId = new Map(rows.map((r) => [r.id, r]));
+          const targets = new Set(rows.map((r) => r.nextEntityId).filter((n) => idSet.has(n)));
+          const heads = rows.filter((r) => !targets.has(r.id));
+          const order: number[] = [];
+          const seen = new Set<number>();
+          for (const h of heads.length ? heads : [rows[0]]) {
+            let cur = h.id;
+            while (byId.has(cur) && !seen.has(cur)) {
+              seen.add(cur);
+              order.push(cur);
+              cur = byId.get(cur)!.nextEntityId;
+            }
+          }
+          for (const r of rows) {
+            if (!seen.has(r.id)) {
+              seen.add(r.id);
+              order.push(r.id);
+            }
+          }
+          let needsFix = false;
+          for (let i = 0; i < order.length; i++) {
+            const expected = i + 1 < order.length ? order[i + 1] : 0;
+            const curNext = byId.get(order[i])!.nextEntityId;
+            if (curNext !== expected && !(i === order.length - 1 && (curNext === 0 || curNext === -1))) {
+              needsFix = true;
+              break;
+            }
+          }
+          if (needsFix) {
+            this.relinkPlaylistEntitiesInTx(lid, order);
+            fixedLists += 1;
+          }
+        }
+        if (fixedLists > 0) {
+          summary.push(`Rebuilt track order links (nextEntityId) for ${fixedLists} playlist(s).`);
+        }
+      } catch {
+        // ignore
+      }
+
+      // 5. Fix 0-byte PerformanceData blobs & migrate legacy big-endian loops blobs to Engine DJ LE
+      try {
+        const pdCols = this.tableColumns('PerformanceData');
+        const cols = ['trackId'];
+        if (pdCols.has('beatdata')) cols.push('beatData');
+        if (pdCols.has('loops')) cols.push('loops');
+        if (pdCols.has('quickcues')) cols.push('quickCues');
+        if (pdCols.has('overviewwaveformdata')) cols.push('overviewWaveFormData');
+        if (pdCols.has('activeonloadloops')) cols.push('activeOnLoadLoops');
+        const rows = this.queryAll(`SELECT ${cols.join(', ')} FROM PerformanceData`);
+        let fixedZero = 0;
+        let fixedLoops = 0;
+        for (const r of rows) {
+          const tid = Number(r.trackId);
+          const sets: string[] = [];
+          const params: (Uint8Array | number | null)[] = [];
+          for (const col of ['beatData', 'quickCues', 'overviewWaveFormData']) {
+            const v = r[col];
+            if (v instanceof Uint8Array && v.length === 0) {
+              sets.push(`${col}=?`);
+              params.push(null);
+              fixedZero += 1;
+            }
+          }
+          const loopsVal = r.loops;
+          if (loopsVal instanceof Uint8Array && loopsVal.length === 0) {
+            sets.push(`loops=?`);
+            params.push(null);
+            fixedZero += 1;
+          } else if (loopsVal instanceof Uint8Array && isLegacyBigEndianLoopsBlob(loopsVal)) {
+            const mask = Number(r.activeOnLoadLoops ?? 0);
+            const decoded = decodeLoops(loopsVal, mask);
+            const reencoded = encodeLoops(decoded);
+            sets.push(`loops=?`);
+            params.push(reencoded.blob);
+            if (pdCols.has('activeonloadloops')) {
+              sets.push(`activeOnLoadLoops=?`);
+              params.push(reencoded.activeOnLoadMask);
+            }
+            fixedLoops += 1;
+          }
+          if (sets.length > 0) {
+            params.push(tid);
+            this.db.run(`UPDATE PerformanceData SET ${sets.join(', ')} WHERE trackId=?`, params);
+          }
+        }
+        if (fixedZero > 0) {
+          summary.push(`Normalized ${fixedZero} empty 0-byte PerformanceData blob(s) to NULL.`);
+        }
+        if (fixedLoops > 0) {
+          summary.push(`Converted ${fixedLoops} legacy big-endian loops blob(s) to Engine DJ little-endian format.`);
+        }
+      } catch {
+        // ignore
+      }
+
+      this.db.run('COMMIT');
+      if (summary.length > 0) {
+        this.dirty = true;
+      }
+    } catch (e) {
+      try {
+        this.db.run('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw e;
+    }
+
+    const after = this.diagnoseDatabase();
+    return {
+      repaired: summary.length > 0 || (before.ok && after.ok),
+      backup: summary.length > 0 ? bak : null,
+      summary,
+      after,
+    };
+  }
+
+  validateBeforeExport(): { ok: boolean; error?: string } {
+    try {
+      const checkRows = this.queryAll(`PRAGMA quick_check`);
+      const msgs = checkRows.map((r) => String(Object.values(r)[0] ?? ''));
+      if (!(msgs.length === 1 && msgs[0].toLowerCase() === 'ok')) {
+        return {
+          ok: false,
+          error: `Database integrity check failed (${msgs.slice(0, 3).join('; ')}). Refusing to overwrite m.db.`,
+        };
+      }
+    } catch (e) {
+      return {
+        ok: false,
+        error: `SQLite validation failed: ${e instanceof Error ? e.message : String(e)}`,
+      };
+    }
+    return { ok: true };
+  }
+
   exportBytes(): Uint8Array {
-    return this.db.export();
+    const bytes = this.db.export();
+    if (bytes.length < 100) {
+      throw new Error('Exported SQLite database is unexpectedly small; refusing to write.');
+    }
+    // Verify 16-byte SQLite header magic ("SQLite format 3\0")
+    const magic = 'SQLite format 3\0';
+    for (let i = 0; i < magic.length; i++) {
+      if (bytes[i] !== magic.charCodeAt(i)) {
+        throw new Error('Exported database is missing a valid SQLite header; refusing to write.');
+      }
+    }
+    return bytes;
   }
 
   async saveToDisk(backupFilename?: string | null): Promise<{
     saved: boolean;
     mode: 'desktop' | 'browser-handle' | 'memory';
     backupPath?: string;
+    walWarning?: string;
     error?: string;
   }> {
-    const bytes = this.exportBytes();
+    const check = this.validateBeforeExport();
+    if (!check.ok) {
+      return {
+        saved: false,
+        mode: this.desktopDbPath ? 'desktop' : this.fileHandle ? 'browser-handle' : 'memory',
+        error: check.error,
+      };
+    }
+
+    let bytes: Uint8Array;
+    try {
+      bytes = this.exportBytes();
+    } catch (e) {
+      return {
+        saved: false,
+        mode: this.desktopDbPath ? 'desktop' : this.fileHandle ? 'browser-handle' : 'memory',
+        error: e instanceof Error ? e.message : String(e),
+      };
+    }
+
     const bakEntry = backupFilename
       ? this.backups.find((b) => b.filename === backupFilename)
       : undefined;
@@ -1535,6 +2179,7 @@ export class EngineLibrary {
             }
           }
         }
+        let clearedWalSidecars = false;
         if (this.dbDirHandle) {
           const dirHandle = this.dbDirHandle as DirHandleWithPerm & {
             removeEntry?: (name: string) => Promise<void>;
@@ -1559,13 +2204,20 @@ export class EngineLibrary {
                 // ignore if absent
               }
             }
+            clearedWalSidecars = true;
           }
         }
         const writable = await fh.createWritable();
         await writable.write(new Blob([new Uint8Array(bytes)]));
         await writable.close();
         this.dirty = false;
-        return { saved: true, mode: 'browser-handle' };
+        return {
+          saved: true,
+          mode: 'browser-handle',
+          walWarning: clearedWalSidecars
+            ? undefined
+            : 'Saved m.db directly. Make sure Engine DJ is closed and delete any leftover m.db-wal / m.db-shm files in Database2/ (or use "Choose Engine Library folder..." so Rollin Cue Generator clears them automatically).',
+        };
       } catch (e) {
         return {
           saved: false,
@@ -1644,18 +2296,15 @@ export class EngineLibrary {
           if (!seen.has(r.id)) order.push(r);
         }
         const left = order.filter((r) => !gone.has(r.id));
-        for (let i = 0; i < left.length; i++) {
-          const nxt = i + 1 < left.length ? left[i + 1].id : 0;
-          if (left[i].nextEntityId !== nxt) {
-            this.db.run(`UPDATE PlaylistEntity SET nextEntityId=? WHERE id=?`, [
-              nxt,
-              left[i].id,
-            ]);
-          }
-        }
+        // Delete duplicates FIRST (allowing any Engine DJ AFTER DELETE triggers to fire),
+        // then two-phase relink the exact surviving order cleanly.
         for (const eid of gone) {
           this.db.run(`DELETE FROM PlaylistEntity WHERE id=?`, [eid]);
         }
+        this.relinkPlaylistEntitiesInTx(
+          lid,
+          left.map((r) => r.id)
+        );
         removed += gone.size;
       }
       this.db.run('COMMIT');
@@ -1671,7 +2320,7 @@ export class EngineLibrary {
     if (!uniqueIds.length) return 0;
     const doomedSet = new Set(uniqueIds);
 
-    // 1. Gather all affected playlists BEFORE removing entities so nextEntityId chains relink cleanly
+    // 1. Capture affected playlists and their surviving entity order BEFORE deletion
     const affectedListIds = new Set<number>();
     for (let start = 0; start < uniqueIds.length; start += 500) {
       const chunk = uniqueIds.slice(start, start + 500);
@@ -1690,21 +2339,16 @@ export class EngineLibrary {
       }
     }
 
+    const survivingOrderByList = new Map<number, number[]>();
     for (const lid of affectedListIds) {
       try {
         const chain = this.playlistEntityChain(lid);
-        const survivors = chain.filter((e) => !doomedSet.has(e.trackId));
-        for (let i = 0; i < survivors.length; i++) {
-          const nxt = i + 1 < survivors.length ? survivors[i + 1].id : 0;
-          if (survivors[i].nextEntityId !== nxt) {
-            this.db.run(`UPDATE PlaylistEntity SET nextEntityId=? WHERE id=?`, [
-              nxt,
-              survivors[i].id,
-            ]);
-          }
-        }
+        survivingOrderByList.set(
+          lid,
+          chain.filter((e) => !doomedSet.has(e.trackId)).map((e) => e.id)
+        );
       } catch {
-        // Ignore if list chain repair encounters non-standard schema
+        // Ignore if minimal schema lacks PlaylistEntity
       }
     }
 
@@ -1756,6 +2400,13 @@ export class EngineLibrary {
         // Optional
       }
       this.db.run(`DELETE FROM Track WHERE id IN (${q})`, chunk);
+    }
+
+    // 3b. Two-phase relink every affected playlist AFTER deletion so Engine DJ triggers & UNIQUE constraints stay 100% valid
+    for (const [lid, survivorIds] of survivingOrderByList.entries()) {
+      if (survivorIds.length > 0) {
+        this.relinkPlaylistEntitiesInTx(lid, survivorIds);
+      }
     }
 
     // 4. Clean up orphaned AlbumArt entries no longer used by any Track
@@ -1936,20 +2587,35 @@ export class EngineLibrary {
       ? this.playlistTrackIdsRecursive(Array.from(doomed))
       : [];
 
-    const relink: [number, number][] = [];
+    // Identify affected parent groups so surviving sibling chains are cleanly two-phase relinked AFTER deletion
+    const affectedParents = new Set<number | null>();
     for (const lid of doomed) {
       const row = rows.find((r) => r.id === lid);
-      if (!row) continue;
-      const siblings = kids.get(row.parentListId) || [];
-      const order = new Map(siblings.map((r) => [r.id, r]));
-      const prev = siblings.find((r) => r.nextListId === lid);
-      let nxt = row.nextListId;
-      while (doomed.has(nxt)) {
-        nxt = order.has(nxt) ? order.get(nxt)!.nextListId : 0;
+      if (row && (row.parentListId === null || !doomed.has(row.parentListId))) {
+        affectedParents.add(row.parentListId);
       }
-      if (prev) {
-        relink.push([prev.id, nxt]);
+    }
+
+    const survivingSiblingsByParent = new Map<number | null, number[]>();
+    for (const parentVal of affectedParents) {
+      const siblings = kids.get(parentVal) || [];
+      const byId = new Map(siblings.map((s) => [s.id, s]));
+      const nextTargets = new Set(siblings.map((s) => s.nextListId));
+      const head = siblings.find((s) => !nextTargets.has(s.id)) || siblings[0];
+      const chain: number[] = [];
+      const seen = new Set<number>();
+      if (head) {
+        let cur = head.id;
+        while (byId.has(cur) && !seen.has(cur)) {
+          seen.add(cur);
+          if (!doomed.has(cur)) chain.push(cur);
+          cur = byId.get(cur)!.nextListId;
+        }
       }
+      for (const s of siblings) {
+        if (!seen.has(s.id) && !doomed.has(s.id)) chain.push(s.id);
+      }
+      survivingSiblingsByParent.set(parentVal, chain);
     }
 
     const bak = this.backup();
@@ -1959,9 +2625,9 @@ export class EngineLibrary {
         this.db.run(`DELETE FROM PlaylistEntity WHERE listId=?`, [lid]);
         this.db.run(`DELETE FROM Playlist WHERE id=?`, [lid]);
       }
-      for (const [pid, nxt] of relink) {
-        if (!doomed.has(pid)) {
-          this.db.run(`UPDATE Playlist SET nextListId=? WHERE id=?`, [nxt, pid]);
+      for (const [parentVal, survivingIds] of survivingSiblingsByParent.entries()) {
+        if (survivingIds.length > 0) {
+          this.relinkPlaylistSiblingsInTx(parentVal, survivingIds);
         }
       }
       let tracksDeleted = 0;
@@ -1993,6 +2659,7 @@ export class EngineLibrary {
   ): number {
     if (updates.size === 0) return 0;
     const pdCols = this.tableColumns('PerformanceData');
+    const nowSec = Math.floor(Date.now() / 1000);
     const total = updates.size;
     let done = 0;
     this.db.run('BEGIN');
@@ -2004,14 +2671,15 @@ export class EngineLibrary {
           [trackId]
         );
         if (!existingPd && pdCols.size > 0) {
+          const estSamples = this.estimateTrackSamples(trackId);
           const insertMap: [string, string | number | Uint8Array | null][] = [
             ['trackId', trackId],
           ];
           if (pdCols.has('trackdata')) {
-            insertMap.push(['trackData', buildTrackData(44100, 0)]);
+            insertMap.push(['trackData', estSamples > 0 ? buildTrackData(44100, estSamples) : null]);
           }
           if (pdCols.has('beatdata')) {
-            insertMap.push(['beatData', new Uint8Array(0)]);
+            insertMap.push(['beatData', null]);
           }
           if (pdCols.has('quickcues')) {
             insertMap.push(['quickCues', blob]);
@@ -2020,7 +2688,7 @@ export class EngineLibrary {
             insertMap.push(['overviewWaveFormData', null]);
           }
           if (pdCols.has('loops')) {
-            insertMap.push(['loops', new Uint8Array(0)]);
+            insertMap.push(['loops', null]);
           }
           if (pdCols.has('activeonloadloops')) {
             insertMap.push(['activeOnLoadLoops', 0]);
@@ -2035,6 +2703,7 @@ export class EngineLibrary {
             trackId,
           ]);
         }
+        this.markTrackPerformanceChanged(trackId, nowSec);
         done += 1;
         if (progress) progress(done, total);
       }
@@ -2067,11 +2736,12 @@ export class EngineLibrary {
           [trackId]
         );
         if (!existingPd && pdCols.size > 0) {
+          const estSamples = this.estimateTrackSamples(trackId);
           const insertMap: [string, string | number | Uint8Array | null][] = [
             ['trackId', trackId],
           ];
           if (pdCols.has('trackdata')) {
-            insertMap.push(['trackData', buildTrackData(44100, 0)]);
+            insertMap.push(['trackData', estSamples > 0 ? buildTrackData(44100, estSamples) : null]);
           }
           if (pdCols.has('beatdata')) {
             insertMap.push(['beatData', payload.beatData]);
@@ -2083,7 +2753,7 @@ export class EngineLibrary {
             insertMap.push(['overviewWaveFormData', null]);
           }
           if (pdCols.has('loops')) {
-            insertMap.push(['loops', new Uint8Array(0)]);
+            insertMap.push(['loops', null]);
           }
           if (pdCols.has('activeonloadloops')) {
             insertMap.push(['activeOnLoadLoops', 0]);
@@ -2154,23 +2824,26 @@ export class EngineLibrary {
     const loopsCol = pdCols.get('loops');
     if (!loopsCol) return 0;
     const activeCol = pdCols.get('activeonloadloops');
+    const nowSec = Math.floor(Date.now() / 1000);
     let done = 0;
     this.db.run('BEGIN');
     try {
       for (const [trackId, payload] of updates.entries()) {
+        const safeLoopBlob = payload.loops && payload.loops.length >= 8 ? payload.loops : null;
         const existingPd = this.queryOne(
           `SELECT trackId FROM PerformanceData WHERE trackId=?`,
           [trackId]
         );
         if (!existingPd && pdCols.size > 0) {
+          const estSamples = this.estimateTrackSamples(trackId);
           const insertMap: [string, string | number | Uint8Array | null][] = [
             ['trackId', trackId],
           ];
           if (pdCols.has('trackdata')) {
-            insertMap.push(['trackData', buildTrackData(44100, 0)]);
+            insertMap.push(['trackData', estSamples > 0 ? buildTrackData(44100, estSamples) : null]);
           }
           if (pdCols.has('beatdata')) {
-            insertMap.push(['beatData', new Uint8Array(0)]);
+            insertMap.push(['beatData', null]);
           }
           if (pdCols.has('quickcues')) {
             insertMap.push(['quickCues', encodeQuickCues(emptyCues(), -1.0, 0)]);
@@ -2178,7 +2851,7 @@ export class EngineLibrary {
           if (pdCols.has('overviewwaveformdata')) {
             insertMap.push(['overviewWaveFormData', null]);
           }
-          insertMap.push([loopsCol, payload.loops]);
+          insertMap.push([loopsCol, safeLoopBlob]);
           if (activeCol) {
             insertMap.push([activeCol, payload.activeOnLoadMask ?? 0]);
           }
@@ -2189,14 +2862,15 @@ export class EngineLibrary {
         } else if (activeCol) {
           this.db.run(
             `UPDATE PerformanceData SET ${loopsCol}=?, ${activeCol}=? WHERE trackId=?`,
-            [payload.loops, payload.activeOnLoadMask ?? 0, trackId]
+            [safeLoopBlob, payload.activeOnLoadMask ?? 0, trackId]
           );
         } else {
           this.db.run(
             `UPDATE PerformanceData SET ${loopsCol}=? WHERE trackId=?`,
-            [payload.loops, trackId]
+            [safeLoopBlob, trackId]
           );
         }
+        this.markTrackPerformanceChanged(trackId, nowSec);
         done += 1;
       }
       this.db.run('COMMIT');
@@ -2309,14 +2983,21 @@ export class EngineLibrary {
           [trackId]
         );
         if (!existingPd && pdCols.size > 0) {
+          const estSamples = this.estimateTrackSamples(trackId);
           const insertMap: [string, string | number | Uint8Array | null][] = [
             ['trackId', trackId],
           ];
           if (pdCols.has('trackdata')) {
-            insertMap.push(['trackData', payload.trackData ?? buildTrackData(44100, 0)]);
+            insertMap.push([
+              'trackData',
+              payload.trackData ?? (estSamples > 0 ? buildTrackData(44100, estSamples) : null),
+            ]);
           }
           if (pdCols.has('beatdata')) {
-            insertMap.push(['beatData', payload.beatData ?? buildBeatData(44100, 0, payload.bpm || 128)]);
+            insertMap.push([
+              'beatData',
+              payload.beatData ?? (estSamples > 0 ? buildBeatData(44100, estSamples, payload.bpm || 128) : null),
+            ]);
           }
           if (pdCols.has('quickcues')) {
             insertMap.push(['quickCues', payload.quickCues ?? encodeQuickCues(emptyCues(), -1.0, 0)]);
@@ -2325,7 +3006,7 @@ export class EngineLibrary {
             insertMap.push(['overviewWaveFormData', payload.overviewWaveFormData ?? null]);
           }
           if (pdCols.has('loops')) {
-            insertMap.push(['loops', new Uint8Array(0)]);
+            insertMap.push(['loops', null]);
           }
           if (pdCols.has('activeonloadloops')) {
             insertMap.push(['activeOnLoadLoops', 0]);
@@ -2769,15 +3450,13 @@ export class EngineLibrary {
       for (const r of removedRows) {
         this.db.run(`DELETE FROM PlaylistEntity WHERE id=?`, [r.id]);
       }
-      for (let i = 0; i < survivors.length; i++) {
-        const nxt = i + 1 < survivors.length ? survivors[i + 1].id : 0;
-        if (survivors[i].nextEntityId !== nxt) {
-          this.db.run(`UPDATE PlaylistEntity SET nextEntityId=? WHERE id=?`, [
-            nxt,
-            survivors[i].id,
-          ]);
-        }
+      if (survivors.length > 0) {
+        this.relinkPlaylistEntitiesInTx(
+          listId,
+          survivors.map((s) => s.id)
+        );
       }
+      this.touchPlaylistMeta(listId);
       this.db.run('COMMIT');
       this.dirty = true;
       return { removed: removedRows.length, backup: bak };
@@ -2819,13 +3498,11 @@ export class EngineLibrary {
     const bak = this.backup();
     this.db.run('BEGIN');
     try {
-      for (let i = 0; i < nextOrder.length; i++) {
-        const nxt = i + 1 < nextOrder.length ? nextOrder[i + 1].id : 0;
-        this.db.run(`UPDATE PlaylistEntity SET nextEntityId=? WHERE id=?`, [
-          nxt,
-          nextOrder[i].id,
-        ]);
-      }
+      this.relinkPlaylistEntitiesInTx(
+        listId,
+        nextOrder.map((r) => r.id)
+      );
+      this.touchPlaylistMeta(listId);
       this.db.run('COMMIT');
       this.dirty = true;
       return { reordered: true, backup: bak };
@@ -2909,13 +3586,22 @@ export class EngineLibrary {
     this.db.run('BEGIN');
     try {
       const oldParent = selfRow.parentListId;
+      const oldParentDbVal = oldParent !== null ? oldParent : usesZeroRoot ? 0 : null;
       const oldSiblingsWithSelf = allPl.filter((p) => p.parentListId === oldParent);
       const oldChain = orderedChainIds(oldSiblingsWithSelf).filter(
         (id) => id !== listId
       );
-      for (let i = 0; i < oldChain.length; i++) {
-        const nxt = i + 1 < oldChain.length ? oldChain[i + 1] : 0;
-        this.db.run(`UPDATE Playlist SET nextListId=? WHERE id=?`, [nxt, oldChain[i]]);
+
+      // Park moved listId on a unique temp nextListId before changing parentListId
+      // so UNIQUE(parentListId, nextListId) never collides with any sibling in destination parent.
+      const maxIdRow = this.queryOne(`SELECT COALESCE(MAX(id), 0) AS mx FROM Playlist`);
+      const maxNextRow = this.queryOne(`SELECT COALESCE(MAX(nextListId), 0) AS mx FROM Playlist`);
+      const tempSelfNext =
+        Math.max(1000000, Number(maxIdRow?.mx ?? 0), Number(maxNextRow?.mx ?? 0)) + 1500;
+      this.db.run(`UPDATE Playlist SET nextListId=? WHERE id=?`, [tempSelfNext, listId]);
+
+      if (oldParent !== newParentId && oldChain.length > 0) {
+        this.relinkPlaylistSiblingsInTx(oldParentDbVal, oldChain);
       }
 
       const dbParentVal =
@@ -2934,10 +3620,7 @@ export class EngineLibrary {
       } else {
         destChain.push(listId);
       }
-      for (let i = 0; i < destChain.length; i++) {
-        const nxt = i + 1 < destChain.length ? destChain[i + 1] : 0;
-        this.db.run(`UPDATE Playlist SET nextListId=? WHERE id=?`, [nxt, destChain[i]]);
-      }
+      this.relinkPlaylistSiblingsInTx(dbParentVal, destChain);
 
       this.db.run('COMMIT');
       this.dirty = true;

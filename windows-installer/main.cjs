@@ -333,12 +333,31 @@ function registerEngineIpc() {
 
     const dbPath = path.resolve(res.filePaths[0]);
     const buf = await fs.promises.readFile(dbPath);
+    const walInfo = detectActiveWal(dbPath);
     return {
       dbPath,
       libraryRoot: libraryRootFromDb(dbPath),
       bytes: new Uint8Array(buf),
+      ...walInfo,
     };
   });
+
+  function detectActiveWal(absDbPath) {
+    try {
+      const walPath = `${absDbPath}-wal`;
+      if (fs.existsSync(walPath)) {
+        const st = fs.statSync(walPath);
+        if (st.isFile() && st.size > 32) {
+          return { hasActiveWal: true, walSize: st.size };
+        }
+      }
+    } catch {
+      // ignore stat errors
+    }
+    return { hasActiveWal: false, walSize: 0 };
+  }
+
+  const SQLITE_MAGIC_BUF = Buffer.from('SQLite format 3\0', 'ascii');
 
   ipcMain.handle('engine:browseFolder', async (_event, defaultPath) => {
     const musicDir = path.join(os.homedir(), 'Music');
@@ -368,13 +387,15 @@ function registerEngineIpc() {
     for (const cand of dbCandidates) {
       try {
         if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
-          const buf = await fs.promises.readFile(cand);
+          const resolvedCand = path.resolve(cand);
+          const buf = await fs.promises.readFile(resolvedCand);
           return {
             kind: 'library',
             folderPath: chosenDir,
-            dbPath: path.resolve(cand),
-            libraryRoot: libraryRootFromDb(cand),
+            dbPath: resolvedCand,
+            libraryRoot: libraryRootFromDb(resolvedCand),
             bytes: new Uint8Array(buf),
+            ...detectActiveWal(resolvedCand),
           };
         }
       } catch {
@@ -395,13 +416,15 @@ function registerEngineIpc() {
           const sub = path.join(dir, ent.name);
           const db2 = path.join(sub, 'm.db');
           if (low === 'database2' && fs.existsSync(db2) && fs.statSync(db2).isFile()) {
-            const buf = await fs.promises.readFile(db2);
+            const resolvedDb2 = path.resolve(db2);
+            const buf = await fs.promises.readFile(resolvedDb2);
             return {
               kind: 'library',
               folderPath: chosenDir,
-              dbPath: path.resolve(db2),
-              libraryRoot: libraryRootFromDb(db2),
+              dbPath: resolvedDb2,
+              libraryRoot: libraryRootFromDb(resolvedDb2),
               bytes: new Uint8Array(buf),
+              ...detectActiveWal(resolvedDb2),
             };
           }
           queue.push({ dir: sub, depth: depth + 1 });
@@ -443,6 +466,7 @@ function registerEngineIpc() {
       dbPath: abs,
       libraryRoot: libraryRootFromDb(abs),
       bytes: new Uint8Array(buf),
+      ...detectActiveWal(abs),
     };
   });
 
@@ -454,8 +478,55 @@ function registerEngineIpc() {
     const abs = path.resolve(String(dbPath));
     const dir = path.dirname(abs);
     const dataBuf = Buffer.from(bytes);
-    let backupPath;
 
+    // 1. Refuse to write truncated or non-SQLite payloads to disk
+    if (
+      dataBuf.length < 4096 ||
+      !dataBuf.subarray(0, SQLITE_MAGIC_BUF.length).equals(SQLITE_MAGIC_BUF)
+    ) {
+      throw new Error(
+        `Refused to save "${abs}": exported database failed SQLite header/size validation (${dataBuf.length} bytes).`
+      );
+    }
+
+    // 2. Clear any SQLite WAL/SHM/journal sidecars BEFORE replacing m.db.
+    //    If Engine DJ Desktop is open and locking m.db-wal or m.db-shm, ABORT cleanly
+    //    instead of replacing m.db next to a stale WAL (which corrupts SQLite!).
+    const retryDelays = [120, 220, 350, 500, 750];
+    for (const suffix of ['-wal', '-shm', '-journal']) {
+      const sidecar = `${abs}${suffix}`;
+      if (!fs.existsSync(sidecar)) continue;
+      let removed = false;
+      let lastErr = null;
+      for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+        try {
+          await fs.promises.unlink(sidecar);
+          removed = true;
+          break;
+        } catch (err) {
+          lastErr = err;
+          const code = err && err.code ? String(err.code) : '';
+          if (code === 'ENOENT') {
+            removed = true;
+            break;
+          }
+          if (attempt < retryDelays.length && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')) {
+            await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+            continue;
+          }
+          break;
+        }
+      }
+      if (!removed) {
+        const code = lastErr && lastErr.code ? String(lastErr.code) : 'LOCKED';
+        throw new Error(
+          `Cannot save "${abs}" because "${path.basename(sidecar)}" is locked (${code}). ` +
+            'Close Engine DJ Desktop completely so it finishes writing to the database, then try saving again.'
+        );
+      }
+    }
+
+    let backupPath;
     if (backupFilename && backupBytes) {
       try {
         const safeName = path.basename(String(backupFilename));
@@ -466,12 +537,21 @@ function registerEngineIpc() {
       }
     }
 
+    // 3. Write temp file and fsync to disk before atomic rename (protects USB/SD drives from torn writes)
     const tmpPath = path.join(dir, `${path.basename(abs)}.tmp-${Date.now()}`);
-    await fs.promises.writeFile(tmpPath, dataBuf);
+    let fh = null;
+    try {
+      fh = await fs.promises.open(tmpPath, 'w');
+      await fh.writeFile(dataBuf);
+      await fh.sync();
+    } finally {
+      if (fh) {
+        await fh.close().catch(() => {});
+      }
+    }
 
     let replaced = false;
     let lastRenameErr = null;
-    const retryDelays = [120, 220, 350, 500, 750];
     for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
       try {
         await fs.promises.rename(tmpPath, abs);
@@ -489,38 +569,36 @@ function registerEngineIpc() {
     }
 
     if (!replaced) {
-      // Fallback: overwrite m.db directly (handles Windows Defender rename locks / EXDEV)
-      try {
-        await fs.promises.writeFile(abs, dataBuf);
-        replaced = true;
-      } catch (directErr) {
+      const renameCode = lastRenameErr && lastRenameErr.code ? String(lastRenameErr.code) : '';
+      // Only allow copy-fallback on EXDEV (cross-device link); NEVER overwrite in place on EBUSY/EPERM/EACCES
+      if (renameCode === 'EXDEV') {
         try {
-          await fs.promises.unlink(tmpPath);
-        } catch {
-          // ignore
+          await fs.promises.writeFile(abs, dataBuf);
+          replaced = true;
+        } catch (directErr) {
+          await fs.promises.unlink(tmpPath).catch(() => {});
+          throw directErr || lastRenameErr;
+        } finally {
+          await fs.promises.unlink(tmpPath).catch(() => {});
         }
-        const code = directErr && directErr.code ? String(directErr.code) : '';
-        if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') {
+      } else {
+        await fs.promises.unlink(tmpPath).catch(() => {});
+        if (renameCode === 'EBUSY' || renameCode === 'EPERM' || renameCode === 'EACCES') {
           throw new Error(
-            `Cannot write to "${abs}" (${code}). Close Engine DJ Desktop if it is running, then try saving again.`
+            `Cannot write to "${abs}" (${renameCode}) because another app is holding a lock on it. ` +
+              'Close Engine DJ Desktop completely, then try saving again.'
           );
         }
-        throw directErr || lastRenameErr;
-      } finally {
-        try {
-          if (fs.existsSync(tmpPath)) await fs.promises.unlink(tmpPath);
-        } catch {
-          // ignore
-        }
+        throw lastRenameErr || new Error(`Failed to atomically replace "${abs}".`);
       }
     }
 
-    // Clear stale SQLite WAL/SHM/journal files so Engine DJ never replays old rows
+    // 4. Final sweep to ensure no stale SQLite WAL/SHM/journal sidecar remains alongside the freshly written m.db
     for (const suffix of ['-wal', '-shm', '-journal']) {
       try {
         await fs.promises.unlink(`${abs}${suffix}`);
       } catch {
-        // ignore ENOENT or locked sidecars
+        // ignore ENOENT
       }
     }
 

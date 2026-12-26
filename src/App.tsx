@@ -590,6 +590,8 @@ export default function App() {
         audioByName?: Map<string, FileHandleWithPerm>;
         statusPrefix?: string;
         rememberPlaylistId?: number | null;
+        hasActiveWal?: boolean;
+        walSize?: number;
       }
     ) => {
       const opened = await EngineLibrary.fromBytes(
@@ -666,9 +668,21 @@ export default function App() {
       setStatus(
         `${prefix}Loaded ${allTracks.length} tracks in ${allPlaylists.length} playlist(s) from ${name}`
       );
+      if (opts?.hasActiveWal) {
+        const walKb = Math.max(1, Math.round((opts.walSize || 0) / 1024));
+        showAlert(
+          'Engine DJ Active WAL Detected (m.db-wal)',
+          `Found an uncheckpointed SQLite write-ahead log (m.db-wal, ~${walKb} KB) next to:\n${name}\n\n` +
+            'This usually means Engine DJ Desktop is currently open or did not finish closing.\n\n' +
+            'Before saving any edits:\n' +
+            '1. Close Engine DJ Desktop completely so it merges m.db-wal into m.db.\n' +
+            '2. Reload this database here before editing, to prevent database corruption or lost recent changes.',
+          'warning'
+        );
+      }
       return opened;
     },
-    [cfg.last_playlist, refreshLibraryState]
+    [cfg.last_playlist, refreshLibraryState, showAlert]
   );
 
   // Auto-locate Engine DJ database on startup
@@ -842,6 +856,8 @@ export default function App() {
                 libraryRoot: loaded.libraryRoot,
                 statusPrefix: 'Auto-opened',
                 rememberPlaylistId: startupCfg.last_playlist,
+                hasActiveWal: loaded.hasActiveWal,
+                walSize: loaded.walSize,
               });
               findDesktopLibraries()
                 .then((allFound) => {
@@ -870,6 +886,8 @@ export default function App() {
                     ? `Auto-located (${found.length} libraries found):`
                     : 'Auto-located:',
                 rememberPlaylistId: startupCfg.last_playlist,
+                hasActiveWal: loaded.hasActiveWal,
+                walSize: loaded.walSize,
               });
               return;
             }
@@ -2399,6 +2417,8 @@ export default function App() {
       audioByRelPath?: Map<string, FileHandleWithPerm>;
       audioByName?: Map<string, FileHandleWithPerm>;
       statusPrefix?: string;
+      hasActiveWal?: boolean;
+      walSize?: number;
     }
   ) => {
     try {
@@ -2412,6 +2432,8 @@ export default function App() {
         audioByName: extra?.audioByName,
         statusPrefix: extra?.statusPrefix,
         rememberPlaylistId: null,
+        hasActiveWal: extra?.hasActiveWal,
+        walSize: extra?.walSize,
       });
     } catch (e) {
       showAlert(
@@ -2430,6 +2452,8 @@ export default function App() {
         await handleOpenDbBytes(res.bytes, res.dbPath, null, {
           desktopDbPath: res.dbPath,
           libraryRoot: res.libraryRoot,
+          hasActiveWal: res.hasActiveWal,
+          walSize: res.walSize,
         });
       } catch (e) {
         showAlert(
@@ -2478,6 +2502,8 @@ export default function App() {
           desktopDbPath: picked.dbPath,
           libraryRoot: picked.libraryRoot,
           statusPrefix: 'Located:',
+          hasActiveWal: picked.hasActiveWal,
+          walSize: picked.walSize,
         });
         return;
       }
@@ -2591,6 +2617,8 @@ export default function App() {
               desktopDbPath: loaded.dbPath,
               libraryRoot: loaded.libraryRoot,
               statusPrefix: 'Auto-located:',
+              hasActiveWal: loaded.hasActiveWal,
+              walSize: loaded.walSize,
             });
           }
         };
@@ -2681,6 +2709,8 @@ export default function App() {
             await handleOpenDbBytes(loaded.bytes, loaded.dbPath, null, {
               desktopDbPath: loaded.dbPath,
               libraryRoot: loaded.libraryRoot,
+              hasActiveWal: loaded.hasActiveWal,
+              walSize: loaded.walSize,
             });
             return;
           }
@@ -2710,6 +2740,7 @@ export default function App() {
     mode: string;
     backupPath?: string;
     error?: string;
+    walWarning?: string;
   }> => {
     if (!lib) {
       return { saved: false, downloaded: false, mode: 'memory' };
@@ -2717,14 +2748,38 @@ export default function App() {
     const diskRes = await lib.saveToDisk(backupFilename);
     if (diskRes.saved) {
       setStatus(`Saved changes directly to ${lib.dbPath}`);
-      if (!opts?.quiet) {
+      if (diskRes.walWarning) {
+        showAlert(
+          'Saved — Check m.db-wal Sidecar',
+          `Wrote Engine DJ database to ${lib.dbPath}.\n\n${diskRes.walWarning}`,
+          'warning'
+        );
+      } else if (!opts?.quiet) {
         showAlert('Saved', `Wrote Engine DJ database directly to ${lib.dbPath}.`, 'info');
       }
       return { ...diskRes, downloaded: false };
     }
 
+    if (diskRes.error) {
+      setStatus(`Save blocked: ${diskRes.error}`);
+      showAlert(
+        'Save Blocked — Database Not Written',
+        `${diskRes.error}\n\nYour original m.db on disk was left untouched.`,
+        'warning'
+      );
+      return { ...diskRes, downloaded: false };
+    }
+
     if (opts?.downloadFallbackOnReadonly && !lib.isDemo) {
-      const bytes = lib.exportBytes();
+      let bytes: Uint8Array;
+      try {
+        bytes = lib.exportBytes();
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        setStatus(`Export blocked: ${msg}`);
+        showAlert('Export Blocked', msg, 'error');
+        return { ...diskRes, downloaded: false, error: msg };
+      }
       const blob = new Blob([new Uint8Array(bytes)], { type: 'application/x-sqlite3' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -2733,7 +2788,9 @@ export default function App() {
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 5000);
       lib.dirty = false;
-      setStatus('Exported updated m.db - replace your Engine Library/Database2/m.db (with Engine DJ closed).');
+      setStatus(
+        'Exported updated m.db - close Engine DJ, remove any m.db-wal/m.db-shm files, and replace Engine Library/Database2/m.db.'
+      );
       return { ...diskRes, downloaded: true };
     }
 
@@ -2751,7 +2808,7 @@ export default function App() {
         label: 'Saving Database',
         done: 1,
         total: 2,
-        detail: 'Writing updated Engine DJ m.db to disk...',
+        detail: 'Validating & writing updated Engine DJ m.db to disk...',
       });
       await new Promise((r) => setTimeout(r, 12));
     }
@@ -2764,6 +2821,99 @@ export default function App() {
       if (!opts?.quiet) {
         setProgressState((p) => ({ ...p, active: false }));
       }
+    }
+  };
+
+  const handleDiagnoseAndRepairDb = async () => {
+    if (!lib) {
+      showAlert('No database loaded', 'Open an Engine DJ m.db database first to check or repair it.', 'warning');
+      return;
+    }
+
+    const diag = lib.diagnoseDatabase();
+    if (diag.ok) {
+      showAlert(
+        'Database Health Check — OK',
+        `SQLite PRAGMA integrity_check: ok\n` +
+          `No orphaned rows, broken playlist links, empty performance blobs, or malformed loop blobs were found in:\n${lib.dbPath}\n\n` +
+          'Tip: If Engine DJ still reports corruption on launch, close Engine DJ Desktop and delete any leftover m.db-wal or m.db-shm files next to m.db.',
+        'info'
+      );
+      setStatus(`Database health check passed (integrity_check: ok).`);
+      return;
+    }
+
+    const summaryLines = [
+      `SQLite integrity_check: ${diag.sqliteIntegrity.join(', ') || 'unknown'}`,
+      ...diag.issues.map((item) => `• ${item}`),
+    ];
+
+    const proceed = await askConfirm(
+      `Database Issues Detected (${diag.issues.length})`,
+      `${summaryLines.join('\n')}\n\n` +
+        'Would you like to automatically repair these Engine DJ database issues and save a clean m.db?\n' +
+        '(An automatic m.db.bak-* backup will be saved first.)',
+      { confirmLabel: 'Repair & Save m.db', cancelLabel: 'Cancel' }
+    );
+    if (!proceed) return;
+
+    setProgressState({
+      active: true,
+      label: 'Repairing Database',
+      done: 1,
+      total: 3,
+      detail: 'Healing playlist chains, performance blobs, and loop records...',
+    });
+    await new Promise((r) => setTimeout(r, 12));
+
+    try {
+      const repair = lib.repairDatabase();
+      refreshLibraryState(lib, currentList);
+
+      setProgressState({
+        active: true,
+        label: 'Repairing Database',
+        done: 2,
+        total: 3,
+        detail: 'Validating & saving repaired m.db to disk...',
+      });
+      await new Promise((r) => setTimeout(r, 12));
+
+      const saveRes = await persistDbChanges(repair.backup, {
+        quiet: true,
+        downloadFallbackOnReadonly: true,
+      });
+
+      const fixList = repair.summary.map((item) => `• ${item}`);
+
+      const postStatus = repair.after.ok
+        ? 'Post-repair health check: OK (integrity_check: ok).'
+        : `Remaining issues after repair:\n${repair.after.issues.map((i) => `• ${i}`).join('\n')}`;
+
+      const saveNote = saveRes.saved
+        ? `Saved repaired database to ${lib.dbPath}${saveRes.backupPath ? `\nBackup saved: ${saveRes.backupPath}` : ''}.`
+        : saveRes.downloaded
+        ? 'Downloaded repaired m.db. Close Engine DJ, delete any m.db-wal / m.db-shm files, and replace Engine Library/Database2/m.db.'
+        : 'Repaired in memory (not saved to disk yet).';
+
+      showAlert(
+        repair.after.ok ? 'Database Repaired' : 'Database Partially Repaired',
+        `${fixList.length ? fixList.join('\n') : '• Re-validated SQLite structure'}\n\n${postStatus}\n\n${saveNote}`,
+        repair.after.ok ? 'info' : 'warning'
+      );
+      setStatus(
+        repair.after.ok
+          ? `Database repaired cleanly (${fixList.length} repair action(s)).`
+          : `Database repair finished with ${repair.after.issues.length} remaining issue(s).`
+      );
+    } catch (e) {
+      showAlert(
+        'Database Repair Failed',
+        e instanceof Error ? e.message : String(e),
+        'error'
+      );
+    } finally {
+      setProgressState((p) => ({ ...p, active: false }));
     }
   };
 
@@ -5587,6 +5737,17 @@ export default function App() {
                 Show / open update folder location...
               </button>
               <div className="my-1 h-px bg-[#e2e8f0] dark:bg-slate-800" />
+              <button
+                type="button"
+                onClick={() => {
+                  setShowUpdateMenu(false);
+                  handleDiagnoseAndRepairDb();
+                }}
+                className="w-full text-left px-3 py-1.5 hover:bg-[#e0f2fe] dark:hover:bg-cyan-950/60 hover:text-[#0c4a6e] dark:hover:text-cyan-300 flex items-center gap-2 cursor-pointer"
+              >
+                <CheckCircle2 size={13} />
+                Check &amp; Repair Database (m.db)...
+              </button>
               <button
                 type="button"
                 onClick={() => {

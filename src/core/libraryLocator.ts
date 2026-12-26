@@ -18,6 +18,8 @@ export interface DesktopDbReadResult {
   dbPath: string;
   libraryRoot: string;
   bytes: Uint8Array;
+  hasActiveWal?: boolean;
+  walSize?: number;
 }
 
 export interface DesktopTrackAudioResult {
@@ -33,6 +35,8 @@ export type DesktopFolderBrowseResult =
       dbPath: string;
       libraryRoot: string;
       bytes: Uint8Array;
+      hasActiveWal?: boolean;
+      walSize?: number;
     }
   | {
       kind: 'folder';
@@ -51,7 +55,7 @@ export interface ElectronEngineAPI {
     bytes: Uint8Array,
     backupFilename?: string,
     backupBytes?: Uint8Array
-  ) => Promise<{ ok: boolean; backupPath?: string }>;
+  ) => Promise<{ ok: boolean; backupPath?: string; error?: string }>;
   readTrackAudio: (
     libraryRoot: string,
     trackPath: string
