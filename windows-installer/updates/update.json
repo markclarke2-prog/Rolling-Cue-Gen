@@ -1,8 +1,10 @@
 {
-  "version": "3.3.10",
-  "buildTime": "2026-12-25T07:57:40.776Z",
-  "url": "Rollin-Cue-Generator-3.3.10.zip",
-  "sha256": "685768ae7d42bee0eeeed2e542a98472a1895a8f3ead2187143864acf652133e",
-  "size": 1012327,
-  "notes": "Rollin Cue Generator v3.3.10 — Full Memory Cues workflow (Hot Cues, Memory Cues, or Both in Cue Generator, Memory Cues workspace with direct Engine DJ m.db sync, Main Load Cue, Live CDJ Bar Countdown, Rekordbox XML Memory Cue round-trip & Cue Normalizer), PerformanceData upsert & CueCanvas stability fixes, streamlined logical workspace flow with global Save m.db access, and fixed update manifest/version syncing."
+  "version": "4.0.0",
+  "buildTime": "12/26/2026 11:16:26",
+  "url": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/download/v4.0.0/Rollin.Cue.Generator.Setup.4.0.0.exe",
+  "sha256": "f854cad7f60e13b14b0a0976d12e4e1680111fd1c7c92f5d37aaa6da5febb67d",
+  "size": 88818505,
+  "releasePage": "https://github.com/markclarke2-prog/Rolling-Cue-Gen/releases/tag/v4.0.0",
+  "notes": "Rollin Cue Generator v4.0.0 — Engine DJ m.db reliability overhaul (fixed PerformanceData.loops little-endian binary format, WAL/SHM lock-safe atomic fsync saving with active m.db-wal warnings, two-phase UNIQUE-safe playlist relinking, NULL performance blob normalization, and built-in Check & Repair Database tool) plus full Memory Cues workflow (Hot Cues, Memory Cues, or Both in Cue Generator, Memory Cues workspace with direct Engine DJ m.db sync, Live CDJ Bar Countdown, and Rekordbox XML round-trip)."
 }
+
